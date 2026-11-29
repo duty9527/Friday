@@ -35,6 +35,7 @@ export interface XiaoaiApiOptions {
   kwsChime: boolean;
   speakerVerify?: boolean;
   speakerThreshold?: number;
+  liveCall?: boolean;
 }
 
 export const SSH_POLL_COMMAND =
@@ -234,6 +235,9 @@ export function parseXiaoaiApiOptions(apiBase?: string): XiaoaiApiOptions {
   const speakerThreshold = Number.isFinite(parsedThreshold) && parsedThreshold >= 0.20 && parsedThreshold <= 0.90
     ? parsedThreshold
     : undefined;
+  const liveCall = params.has('liveCall')
+    ? parseBoolParam(params.get('liveCall'), true)
+    : undefined;
   return {
     prefix,
     passthroughNative,
@@ -242,6 +246,7 @@ export function parseXiaoaiApiOptions(apiBase?: string): XiaoaiApiOptions {
     kwsChime,
     ...(speakerVerify !== undefined ? { speakerVerify } : {}),
     ...(speakerThreshold !== undefined ? { speakerThreshold } : {}),
+    ...(liveCall !== undefined ? { liveCall } : {}),
   };
 }
 

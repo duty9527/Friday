@@ -23,6 +23,7 @@ export {
   type XiaoaiKwsWorkerMode,
   type XiaoaiKwsWorkerStatus,
   type XiaoaiKwsMonitorOptions,
+  type XiaoaiLiveCallStartParams,
 } from './xiaoai/kws-monitor.js';
 
 export type { XiaoaiMatchedSpeaker } from './im/types.js';

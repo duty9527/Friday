@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { notifyCs80Scene as pushCs80Scene, notifyCs80Voice as pushCs80Voice } from '../../cs80-scene.js';
+import { resolveEnv } from '../../paths.js';
 import type { VoiceFastpathRequest, VoiceFastpathResult } from '../../plugin.js';
 import type { ImChannelConfig } from '../../store.js';
 import type { ChatMessage, MessageOrigin } from '../../view.js';
@@ -8,7 +9,14 @@ import {
   parseXiaoaiWebhookPayload,
   pollXiaoaiChannel,
 } from '../../xiaoai/cloud-auth.js';
-import { XiaoaiKwsMonitor } from '../../xiaoai/kws-monitor.js';
+import { XiaoaiKwsMonitor, type XiaoaiLiveCallStartParams } from '../../xiaoai/kws-monitor.js';
+import {
+  createGeminiLiveCallSession,
+  DEFAULT_GEMINI_LIVE_CALL_MODEL,
+  DEFAULT_GEMINI_LIVE_CALL_VOICE,
+  XiaoaiLiveCallController,
+} from '../../xiaoai/live-call.js';
+import { XiaoaiLivePcmPlayer } from '../../xiaoai/live-player.js';
 import {
   parseSpeakerVoiceCommand,
   XiaoaiSpeakerEnrollController,
@@ -50,6 +58,7 @@ import {
   type ImSendOptions,
   type ImWebhookResponse,
   type XiaoaiDeps,
+  type XiaoaiMatchedSpeaker,
 } from '../types.js';
 
 const DEFAULT_CONTINUOUS_IDLE_TTL_MS = 60_000;
@@ -98,10 +107,20 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   private readonly announcedMeasureSessions = new BoundedMap<string, number>(64);
   private readonly laifenMonitorWatches = new Map<string, { sessionId: string; stop: () => void }>();
   private readonly announcedBrushSessions = new BoundedMap<string, number>(64);
+  private readonly activeLiveCalls = new Map<string, XiaoaiLiveCallController>();
+  private readonly liveCallReplyWaiters = new Map<string, { resolve: (text: string) => void }>();
 
   constructor(private readonly ctx: ImGatewayContext) {}
 
   async close(): Promise<void> {
+    for (const call of [...this.activeLiveCalls.values()]) {
+      call.close('adapter_closed');
+    }
+    this.activeLiveCalls.clear();
+    for (const waiter of [...this.liveCallReplyWaiters.values()]) {
+      waiter.resolve('');
+    }
+    this.liveCallReplyWaiters.clear();
     for (const watch of [...this.healthMeasureWatches.values()]) {
       watch.stop();
     }
@@ -278,6 +297,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         resolveGoogleCredentials: () => this.ctx.coordinator.modelHub.resolveGoogleApiCredentials(),
         asrFetchImpl: this.deps?.fetchImpl,
         preferFastLocalForTarget: (chId, targetId) => this.isContinuousFastpathActive(chId, targetId),
+        shouldStartLiveCall: (event) => this.isLiveCallEnabledForChannel(event.channel),
+        startLiveCall: (params) => this.startXiaoaiLiveCall(params),
         speakerGate: {
           isActive: ch => this.isSpeakerGateEnforced(ch),
           isBypassed: (chId, targetId) => this.speakerEnroll.isActive(chId, targetId),
@@ -408,6 +429,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     if (isXiaoaiSilenceCommand(inbound.text)) {
       const targetId = inbound.target ?? inbound.senderId;
       const sshTarget = resolveSshTarget(channel, targetId);
+      this.kwsMonitor?.stopLiveCall(channel.id, targetId, 'silence_command');
       bumpXiaoaiSpeechEpoch(channel.id, targetId);
       this.clearFastpathSession(channel.id, targetId);
       this.notifyCs80Voice({ phase: 'idle' });
@@ -443,6 +465,9 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   ): void {
     const text = stripXiaoaiDialogDirective(noticeText).text;
     if (!text) return;
+    if (this.activeLiveCalls.has(`${channelId}:${targetId}`)) {
+      return;
+    }
     this.enqueueTargetTask(channelId, targetId, async ({ channel, sshTarget }) => {
       const continuous = this.isContinuousFastpathActive(channel.id, targetId);
       await this.ctx.sendToChannel(channel.id, text, {
@@ -466,8 +491,19 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     bodyText: string,
     route: MessageOrigin,
   ): void {
+    if (msg.replyTo && this.liveCallReplyWaiters.has(msg.replyTo)) {
+      if (msg.status === 'completed' || msg.status === 'failed' || msg.status === 'interrupted') {
+        const waiter = this.liveCallReplyWaiters.get(msg.replyTo);
+        this.liveCallReplyWaiters.delete(msg.replyTo);
+        waiter?.resolve(stripXiaoaiDialogDirective(bodyText).text);
+      }
+      return;
+    }
     const targetId = route.conversationId ?? route.senderId;
     if (!targetId) return;
+    if (this.activeLiveCalls.has(`${channelId}:${targetId}`)) {
+      return;
+    }
     this.enqueueTargetTask(channelId, targetId, async ({ channel, sshTarget }) => {
       if (channel.platform !== route.channel || channel.accountId !== route.accountId) return;
       if (this.hasNewerSpeakerUserMessage(msg) && !this.isBackgroundTaskDeliveryMessage(msg)) return;
@@ -1798,6 +1834,365 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         return false;
       }
     });
+  }
+
+  private isLiveCallEnabledForChannel(channel: ImChannelConfig): boolean {
+    if (!channel.enabled || channel.platform !== 'xiaoai') return false;
+    const opts = parseXiaoaiApiOptions(channel.apiBase);
+    if (opts.liveCall === false) return false;
+    const envRaw = resolveEnv('FRIDAY_XIAOAI_LIVE_CALL')?.trim().toLowerCase();
+    if (envRaw === '0' || envRaw === 'false' || envRaw === 'off') return false;
+    if (this.deps?.kwsRecognizerFactory && !this.deps?.liveCallSessionFactory) {
+      return false;
+    }
+    return true;
+  }
+
+  private buildLiveCallSystemPrompt(speaker?: XiaoaiMatchedSpeaker): string {
+    const nowText = new Date().toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      hour12: false,
+    });
+    const speakerLine = speaker
+      ? `当前对话用户：${speaker.name}（${speaker.role === 'owner' ? '主人' : '家庭成员'}）。`
+      : '当前对话用户：主人。';
+    const contextLines: string[] = [];
+    try {
+      const memories = this.ctx.coordinator?.store?.listMemories?.({ includeSuperseded: false, limit: 5 }) ?? [];
+      for (const m of memories.slice(0, 4)) {
+        const snippet = String(m.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 72);
+        if (snippet) {
+          contextLines.push(`- [记忆/${m.topic}] ${snippet}`);
+        }
+      }
+      const hist = this.ctx.coordinator?.store?.conversation?.history?.(undefined, 8)?.items ?? [];
+      for (const item of hist.slice(-4)) {
+        if (item.role !== 'user' && item.role !== 'assistant') continue;
+        const clean = stripXiaoaiDialogDirective(item.text).text.replace(/\s+/g, ' ').trim().slice(0, 72);
+        if (clean) {
+          contextLines.push(`- [${item.role === 'user' ? '用户' : '星期五'}] ${clean}`);
+        }
+      }
+    } catch {
+      // Ignore context lookup failures in minimal test stubs
+    }
+    const contextBlock = contextLines.length > 0
+      ? `\n近期背景参考（总览）：\n${contextLines.join('\n').slice(0, 800)}`
+      : '';
+    return [
+      '你是“星期五”（Friday），主人的本地个人 AI 助手，正在通过客厅小爱音箱与用户进行实时全双工语音通话。',
+      `当前本地时间：${nowText}。`,
+      speakerLine,
+      '回复要求：',
+      '1. 使用自然简洁的中文口语回答，通常 1 到 3 句话，不念 Markdown 符号、代码块、网址或多余客套。',
+      '2. 需要控制智能家居（灯、空调、鱼缸灯、电视、体脂秤、牙刷、九号电动车、音乐播放等）、读写长期记忆、设置提醒、查天气或执行系统任务时，调用 `run_friday_command` 工具并把用户的完整要求传入 `command`。',
+      '3. 若听到的音频像电视对白、旁人闲聊或非对你的指令，保持静默不接茬。',
+      '4. 当用户明确表示退下、挂断、结束通话、没事了、不用了、再见，或只说一句简短确认已说完时，简短告别后立即调用 `end_voice_call` 工具。',
+      contextBlock,
+    ].filter(Boolean).join('\n');
+  }
+
+  private async executeLiveCallCommand(
+    channel: ImChannelConfig,
+    target: XiaoaiSshTarget,
+    command: string,
+    speaker?: XiaoaiMatchedSpeaker,
+  ): Promise<{ ok: boolean; result: string; endCall?: boolean }> {
+    const cleanCmd = command.trim();
+    if (!cleanCmd) {
+      return { ok: false, result: '指令不能为空' };
+    }
+    if (isXiaoaiSilenceCommand(cleanCmd)) {
+      await this.ctx.runVoiceFastpath({
+        text: '停止播放',
+        channelId: channel.id,
+        platform: channel.platform,
+        targetId: target.id,
+        senderId: target.id,
+        explicitWake: true,
+        allowedPlugins: ['music'],
+      }).catch(() => undefined);
+      const sshRunner = this.deps?.sshRunner ?? defaultSshRunner;
+      await sshRunner(target, SSH_PAUSE_COMMAND, { timeoutMs: 4_000 }).catch(() => {});
+      return { ok: true, result: '已停止播放', endCall: true };
+    }
+
+    const prevEntry = this.getActiveFastpathSession(channel.id, target.id);
+    const request: VoiceFastpathRequest = {
+      text: cleanCmd,
+      channelId: channel.id,
+      platform: channel.platform,
+      targetId: target.id,
+      senderId: target.id,
+      ...(speaker
+        ? { speakerId: speaker.id, speakerName: speaker.name, speakerRole: speaker.role }
+        : {}),
+      explicitWake: true,
+      ...(prevEntry ? { sessionState: prevEntry.state } : {}),
+    };
+
+    const startedAt = Date.now();
+    const fastRes = await this.ctx.runVoiceFastpath(request).catch(() => undefined);
+    if (fastRes?.handled) {
+      if (speaker?.role === 'member' && (!fastRes.plugin || !MEMBER_ALLOWED_PLUGINS.has(fastRes.plugin))) {
+        return { ok: false, result: '成员账号暂无权操作该设备或功能' };
+      }
+      this.applyFastpathResultState(channel.id, target.id, prevEntry, fastRes);
+      this.handleFastpathMeasureHooks(channel.id, target.id, fastRes);
+      const speech = fastRes.speech?.trim() || '已执行完成';
+      if (this.ctx.coordinator?.recordFastpathTurn) {
+        const replyId = randomUUID();
+        this.ctx.markMessageDelivered(replyId, Number.MAX_SAFE_INTEGER);
+        const inboundOrigin: MessageOrigin = {
+          channel: channel.platform,
+          channelId: channel.id,
+          accountId: channel.accountId,
+          conversationId: target.id,
+          senderId: target.id,
+          ...(speaker ? { speakerId: speaker.id, speakerName: speaker.name, speakerRole: speaker.role } : {}),
+        };
+        try {
+          const recorded = await Promise.resolve(this.ctx.coordinator.recordFastpathTurn({
+            channelId: channel.id,
+            senderId: target.id,
+            senderName: target.id,
+            userText: cleanCmd,
+            replyText: `${speech} [[END]]`,
+            pluginName: fastRes.plugin ?? prevEntry?.pluginName ?? 'voice-fastpath',
+            action: fastRes.action ?? 'handled',
+            latencyMs: Math.max(0, Date.now() - startedAt),
+            requestId: `live-cmd:${randomUUID()}`,
+            replyId,
+            origin: inboundOrigin,
+          }));
+          if (recorded?.replyMessage?.id) {
+            this.ctx.markMessageDelivered(recorded.replyMessage.id, Number.MAX_SAFE_INTEGER);
+          }
+        } catch {
+          this.ctx.clearMessageDelivered(replyId);
+        }
+      }
+      return {
+        ok: fastRes.ok ?? true,
+        result: speech,
+        ...(fastRes.sessionState?.tvRemoteActive ? { endCall: true } : {}),
+      };
+    }
+
+    if (typeof this.ctx.coordinator?.chat !== 'function') {
+      return { ok: false, result: '主脑调度器暂不可用' };
+    }
+
+    const inboundOrigin: MessageOrigin = {
+      channel: channel.platform,
+      channelId: channel.id,
+      accountId: channel.accountId,
+      conversationId: target.id,
+      senderId: target.id,
+      ...(speaker ? { speakerId: speaker.id, speakerName: speaker.name, speakerRole: speaker.role } : {}),
+    };
+    const userMsg = this.ctx.coordinator.chat(`live-cmd:${randomUUID()}`, cleanCmd, [], inboundOrigin);
+    if (!userMsg?.id) {
+      return { ok: false, result: '指令提交失败' };
+    }
+
+    return await new Promise<{ ok: boolean; result: string }>((resolve) => {
+      let settled = false;
+      let unsubscribe: (() => void) | undefined;
+      const finish = (text: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.liveCallReplyWaiters.delete(userMsg.id);
+        try {
+          unsubscribe?.();
+        } catch {
+          // Ignore
+        }
+        const clean = text.trim();
+        resolve(clean ? { ok: true, result: clean } : { ok: false, result: '主脑处理超时，未返回结果' });
+      };
+      this.liveCallReplyWaiters.set(userMsg.id, { resolve: finish });
+
+      if (typeof this.ctx.coordinator?.subscribeOutbound === 'function') {
+        unsubscribe = this.ctx.coordinator.subscribeOutbound(() => {
+          if (settled) return;
+          const items = this.ctx.coordinator.store?.conversation?.history?.(undefined, 12)?.items ?? [];
+          const reply = items.find(
+            (m) => m.replyTo === userMsg.id && (m.status === 'completed' || m.status === 'failed' || m.status === 'interrupted'),
+          );
+          if (!reply) return;
+          const fallbackTimer = setTimeout(() => {
+            if (settled) return;
+            this.ctx.markMessageDelivered(reply.id, Number.MAX_SAFE_INTEGER);
+            const raw = (reply.text || reply.reason || '').trim();
+            finish(stripXiaoaiDialogDirective(raw).text);
+          }, 15);
+          fallbackTimer.unref?.();
+        });
+      }
+
+      const timer = setTimeout(() => finish(''), 25_000);
+      timer.unref?.();
+    });
+  }
+
+  private async startXiaoaiLiveCall(params: XiaoaiLiveCallStartParams): Promise<XiaoaiLiveCallController | undefined> {
+    if (this.ctx.isClosing() || !this.isLiveCallEnabledForChannel(params.channel)) {
+      return undefined;
+    }
+    const creds = await this.ctx.coordinator?.modelHub?.resolveGoogleApiCredentials?.().catch(() => undefined);
+    if (!creds?.apiKey && !this.deps?.liveCallSessionFactory) {
+      return undefined;
+    }
+
+    const systemPrompt = this.buildLiveCallSystemPrompt(params.wakeSpeaker);
+    const model = resolveEnv('FRIDAY_XIAOAI_LIVE_MODEL')?.trim() || DEFAULT_GEMINI_LIVE_CALL_MODEL;
+    const voiceName = resolveEnv('FRIDAY_XIAOAI_LIVE_VOICE')?.trim() || DEFAULT_GEMINI_LIVE_CALL_VOICE;
+    const session = this.deps?.liveCallSessionFactory
+      ? this.deps.liveCallSessionFactory({
+          apiKey: creds?.apiKey ?? 'test-live-key',
+          ...(creds?.baseUrl ? { baseUrl: creds.baseUrl } : {}),
+          model,
+          voiceName,
+          systemPrompt,
+        })
+      : createGeminiLiveCallSession({
+          apiKey: creds!.apiKey,
+          ...(creds?.baseUrl ? { baseUrl: creds.baseUrl } : {}),
+          model,
+          voiceName,
+          systemPrompt,
+        });
+
+    const player = this.deps?.livePlayerFactory
+      ? this.deps.livePlayerFactory({ channelId: params.channel.id, target: params.target })
+      : new XiaoaiLivePcmPlayer({
+          channelId: params.channel.id,
+          target: params.target,
+          homeDir: this.ctx.homeDir,
+          sshRunner: this.deps?.sshRunner,
+          onLogError: (msg) => console.warn(`[xiaoai-live-player] ${params.channel.id}/${params.target.id}: ${msg}`),
+        });
+
+    const ready = await session.waitUntilReady(3_500);
+    if (!ready || this.ctx.isClosing()) {
+      session.close();
+      player.close();
+      console.warn(`[xiaoai-live] ${params.channel.id}/${params.target.id}: handshake failed, falling back to standard ASR+TTS`);
+      return undefined;
+    }
+
+    const key = `${params.channel.id}:${params.target.id}`;
+    const prevCall = this.activeLiveCalls.get(key);
+    if (prevCall) {
+      prevCall.close('superseded');
+    }
+
+    const cs80Opts = { skipWhenMocked: Boolean(this.deps?.sshRunner) };
+    let lastPhase: 'listening' | 'thinking' | 'speaking' | 'idle' = 'idle';
+    let controller!: XiaoaiLiveCallController;
+
+    controller = new XiaoaiLiveCallController({
+      channel: params.channel,
+      target: params.target,
+      session,
+      player,
+      speakerGate: params.speakerGate,
+      denoiserManager: params.denoiserManager,
+      vad: params.vad,
+      speechRmsThreshold: params.speechRmsThreshold,
+      wakeDoa: params.wakeDoa,
+      wakeSpeaker: params.wakeSpeaker,
+      ambientRms: params.ambientRms,
+      ...this.deps?.liveCallTimeouts,
+      onLog: (msg) => console.log(`[xiaoai-live] ${params.channel.id}/${params.target.id}: ${msg}`),
+      onPhaseChange: (phase) => {
+        if (phase === lastPhase) return;
+        const wasSpeaking = lastPhase === 'speaking';
+        lastPhase = phase;
+        if (wasSpeaking && phase !== 'speaking') {
+          pushCs80Scene({ scene: 'speaking', phase: 'end', tailSec: 0 }, cs80Opts);
+        }
+        if (phase === 'listening') {
+          this.notifyCs80Voice({
+            phase: 'listening',
+            keyword: params.keyword,
+            speakerName: params.wakeSpeaker?.name,
+            followUp: true,
+          });
+          void setXiaoaiSpeakerLed(params.target, 'listen', this.deps?.sshRunner);
+        } else if (phase === 'thinking') {
+          this.notifyCs80Voice({ phase: 'transcribing', keyword: params.keyword });
+          void setXiaoaiSpeakerLed(params.target, 'think', this.deps?.sshRunner);
+        } else if (phase === 'speaking') {
+          pushCs80Scene(
+            { scene: 'speaking', phase: 'start', channel: 'xiaoai', holdSec: 12, caption: '星期五正在实时语音通话…' },
+            cs80Opts,
+          );
+        } else {
+          this.notifyCs80Voice({ phase: 'idle' });
+        }
+      },
+      onRunCommand: (command) => this.executeLiveCallCommand(params.channel, params.target, command, params.wakeSpeaker),
+      onTurnTranscript: async ({ userText, assistantText, speaker }) => {
+        if (!userText && !assistantText) return;
+        if (!this.ctx.coordinator?.recordFastpathTurn) return;
+        const replyId = randomUUID();
+        this.ctx.markMessageDelivered(replyId, Number.MAX_SAFE_INTEGER);
+        const inboundOrigin: MessageOrigin = {
+          channel: params.channel.platform,
+          channelId: params.channel.id,
+          accountId: params.channel.accountId,
+          conversationId: params.target.id,
+          senderId: params.target.id,
+          ...(speaker ? { speakerId: speaker.id, speakerName: speaker.name, speakerRole: speaker.role } : {}),
+        };
+        try {
+          const recorded = await Promise.resolve(this.ctx.coordinator.recordFastpathTurn({
+            channelId: params.channel.id,
+            senderId: params.target.id,
+            senderName: params.target.id,
+            userText: userText || '[实时语音]',
+            replyText: `${assistantText || '[实时语音回复]'} [[END]]`,
+            pluginName: 'xiaoai-live',
+            action: 'voice_call',
+            requestId: `live-turn:${randomUUID()}`,
+            replyId,
+            origin: inboundOrigin,
+          }));
+          if (recorded?.replyMessage?.id) {
+            this.ctx.markMessageDelivered(recorded.replyMessage.id, Number.MAX_SAFE_INTEGER);
+          }
+        } catch {
+          this.ctx.clearMessageDelivered(replyId);
+        }
+      },
+      onEnded: (reason) => {
+        if (this.activeLiveCalls.get(key) === controller) {
+          this.activeLiveCalls.delete(key);
+        }
+        pushCs80Scene({ scene: 'speaking', phase: 'end', tailSec: 0 }, cs80Opts);
+        this.notifyCs80Voice({ phase: 'idle' });
+        params.onEnded(reason);
+        if (!this.ctx.isClosing()) {
+          if (this.isContinuousFastpathActive(params.channel.id, params.target.id)) {
+            queueMicrotask(() => {
+              void this.armContinuousCapture(params.channel.id, params.target, {
+                discardMs: 0,
+                refreshLed: true,
+                allowDuringTranscribe: true,
+              });
+            });
+          } else {
+            void setXiaoaiSpeakerLed(params.target, 'off', this.deps?.sshRunner);
+          }
+        }
+      },
+    });
+
+    this.activeLiveCalls.set(key, controller);
+    return controller;
   }
 
   private hasPendingWorkerQuestion(msg: ChatMessage): boolean {

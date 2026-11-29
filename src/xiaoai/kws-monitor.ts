@@ -46,6 +46,7 @@ import {
 } from './asr-engine.js';
 import { handleXiaoaiKeywordWake, isXiaoaiSpeakingSelfEcho } from './tts-player.js';
 import { measureWakeSpeechDurationMs } from './speaker-verify.js';
+import type { XiaoaiLiveCallController } from './live-call.js';
 import {
   cleanXiaoaiAsrUtterance,
   extractLeadingXiaoaiWakeKeyword,
@@ -266,7 +267,21 @@ export interface XiaoaiKwsUtteranceEvent {
   sampleRate?: number;
 }
 
-export type XiaoaiKwsWorkerMode = 'kws' | 'probing' | 'chime_wait' | 'capturing';
+export type XiaoaiKwsWorkerMode = 'kws' | 'probing' | 'chime_wait' | 'capturing' | 'live_call';
+
+export interface XiaoaiLiveCallStartParams {
+  channel: ImChannelConfig;
+  target: XiaoaiSshTarget;
+  keyword: string;
+  wakeSpeaker?: XiaoaiMatchedSpeaker;
+  wakeDoa?: number;
+  ambientRms: number;
+  speechRmsThreshold: number;
+  vad?: XiaoaiSpeechDetector;
+  speakerGate?: XiaoaiKwsSpeakerGate;
+  denoiserManager?: XiaoaiSpeechDenoiserManager;
+  onEnded: (reason: string) => void;
+}
 
 export interface XiaoaiKwsWorkerStatus {
   channelId: string;
@@ -319,6 +334,8 @@ export interface XiaoaiKwsMonitorOptions {
   vadFactory?: (config: { vadModelPath: string; speechRmsThreshold: number }) => XiaoaiSpeechDetector;
   denoiserFactory?: (config: { modelPath: string }) => XiaoaiAudioDenoiser;
   liveAsrSessionFactory?: (params: { hotwords: readonly string[]; sampleRate: number }) => LiveAsrSession | undefined;
+  shouldStartLiveCall?: (event: { channel: ImChannelConfig; target: XiaoaiSshTarget; keyword: string }) => boolean;
+  startLiveCall?: (params: XiaoaiLiveCallStartParams) => Promise<XiaoaiLiveCallController | undefined>;
 }
 
 interface SherpaOnlineStream {
@@ -519,6 +536,10 @@ interface ActiveWorker {
   lastSpeechRms: number;
   lastOwnerDoa?: number;
   lastOwnerDoaAt: number;
+  liveCall?: XiaoaiLiveCallController;
+  pendingLiveController?: XiaoaiLiveCallController;
+  liveCallEpoch: number;
+  liveCallPending: boolean;
 }
 
 interface CaptureMeta {
@@ -1449,10 +1470,42 @@ export class XiaoaiKwsMonitor {
         lastSpeechRms: 0,
         lastOwnerDoa: undefined,
         lastOwnerDoaAt: 0,
+        liveCall: undefined,
+        pendingLiveController: undefined,
+        liveCallEpoch: 0,
+        liveCallPending: false,
       };
       this.workers.set(key, worker);
       this.startWorkerStream(worker, spotter);
     }
+  }
+
+  /** Stop an active full-duplex live call session on matching worker(s) and return to KWS listening. */
+  stopLiveCall(channelId: string, targetId?: string, reason = 'manual_stop'): boolean {
+    let stoppedAny = false;
+    for (const worker of this.workers.values()) {
+      if (worker.channel.id !== channelId) continue;
+      if (targetId && worker.target.id !== targetId) continue;
+      if (worker.mode !== 'live_call' && !worker.liveCall && !worker.liveCallPending && !worker.pendingLiveController) {
+        continue;
+      }
+      worker.liveCallEpoch++;
+      worker.liveCallPending = false;
+      const pending = worker.pendingLiveController;
+      worker.pendingLiveController = undefined;
+      pending?.close(reason);
+      const active = worker.liveCall;
+      worker.liveCall = undefined;
+      active?.close(reason);
+      worker.onlineBeamformer?.setPreferredAzimuth(undefined);
+      if (worker.mode === 'live_call') {
+        worker.captureEpoch++;
+        worker.lastWakeAt = Date.now();
+        this.resetWorkerCapture(worker, this.spotter);
+      }
+      stoppedAny = true;
+    }
+    return stoppedAny;
   }
 
   hasActiveWorker(channelId: string, targetId?: string): boolean {
@@ -1703,8 +1756,141 @@ export class XiaoaiKwsMonitor {
     };
   }
 
-  private startLiveAsrSession(worker: ActiveWorker): void {
+  private shouldUseLiveCall(worker: ActiveWorker, keyword: string): boolean {
+    if (!this.options.startLiveCall || this.closed || worker.stopped) return false;
+    return this.options.shouldStartLiveCall?.({
+      channel: worker.channel,
+      target: worker.target,
+      keyword,
+    }) ?? true;
+  }
+
+  private createLiveCallOnEndedHandler(worker: ActiveWorker, callEpoch: number): (reason: string) => void {
+    return () => {
+      if (worker.liveCallEpoch !== callEpoch) return;
+      worker.liveCall = undefined;
+      worker.pendingLiveController = undefined;
+      worker.liveCallPending = false;
+      worker.onlineBeamformer?.setPreferredAzimuth(undefined);
+      if (!this.closed && !worker.stopped && worker.mode === 'live_call') {
+        worker.lastWakeAt = Date.now();
+        worker.captureEpoch++;
+        this.resetWorkerCapture(worker, this.spotter);
+      }
+    };
+  }
+
+  private promoteControllerToLiveCall(
+    worker: ActiveWorker,
+    controller: XiaoaiLiveCallController,
+    options?: {
+      preVerifiedChunks?: readonly Float32Array[];
+      initialText?: string;
+    },
+  ): void {
+    worker.liveCallPending = false;
+    worker.pendingLiveController = undefined;
+    worker.liveCall = controller;
+    worker.mode = 'live_call';
+    worker.onlineBeamformer?.setPreferredAzimuth(worker.activeWakeDoa, 45);
+    worker.audioChunks = [];
+    worker.captureMultiMics = createEmptyMicArrays();
+    worker.captureMultiRef = [];
+    worker.preRollChunks = [];
+    worker.preRollMultiMics = createEmptyMicArrays();
+    worker.preRollMultiRef = [];
+    worker.preRollSamples = 0;
+    worker.preRollMultiSamples = 0;
+    controller.seedInitialTurn(options);
+  }
+
+  private launchPendingLiveCall(
+    worker: ActiveWorker,
+    keyword: string,
+    expectedCaptureEpoch: number,
+  ): void {
+    const startFn = this.options.startLiveCall;
+    if (!startFn) return;
+    const callEpoch = ++worker.liveCallEpoch;
+    worker.liveCallPending = true;
+    worker.pendingLiveController = undefined;
+    const wakeDoa = worker.activeWakeDoa;
+    const wakeSpeaker = worker.activeWakeSpeaker;
+    const ambientRms = worker.ambientRms;
+
+    void startFn({
+      channel: worker.channel,
+      target: worker.target,
+      keyword,
+      ...(wakeSpeaker ? { wakeSpeaker } : {}),
+      ...(wakeDoa !== undefined ? { wakeDoa } : {}),
+      ambientRms,
+      speechRmsThreshold: this.speechRmsThreshold,
+      vad: worker.vad,
+      speakerGate: this.options.speakerGate,
+      denoiserManager: this.denoiserManager,
+      onEnded: this.createLiveCallOnEndedHandler(worker, callEpoch),
+    })
+      .then((controller) => {
+        if (!controller) {
+          if (worker.liveCallEpoch === callEpoch) {
+            worker.liveCallPending = false;
+          }
+          if (
+            !this.closed
+            && !worker.stopped
+            && worker.mode === 'capturing'
+            && worker.captureEpoch === expectedCaptureEpoch
+            && !worker.liveAsrSession
+          ) {
+            this.startLiveAsrSession(worker, { skipLiveCallGuard: true });
+            if (worker.speechStarted && worker.audioChunks.length > 0) {
+              this.pushChunksToLiveAsr(worker, worker.audioChunks);
+            }
+          }
+          return;
+        }
+
+        if (
+          this.closed
+          || worker.stopped
+          || worker.liveCallEpoch !== callEpoch
+          || worker.captureEpoch !== expectedCaptureEpoch
+        ) {
+          controller.close('stale_start');
+          return;
+        }
+
+        if (worker.mode === 'chime_wait') {
+          worker.pendingLiveController = controller;
+          return;
+        }
+
+        if (worker.mode === 'capturing') {
+          const buffered = worker.speechStarted && worker.audioChunks.length > 0
+            ? [...worker.audioChunks]
+            : undefined;
+          this.promoteControllerToLiveCall(
+            worker,
+            controller,
+            buffered ? { preVerifiedChunks: buffered } : undefined,
+          );
+          return;
+        }
+
+        controller.close('capture_moved_on');
+      })
+      .catch((err) => {
+        if (worker.liveCallEpoch === callEpoch) {
+          worker.liveCallPending = false;
+        }
+        this.options.onError?.(worker.channel.id, err);
+      });
+  }
+
+  private startLiveAsrSession(worker: ActiveWorker, opts?: { skipLiveCallGuard?: boolean }): void {
     if (this.closed || worker.stopped) return;
+    if (!opts?.skipLiveCallGuard && this.shouldUseLiveCall(worker, worker.activeKeyword)) return;
     const preferFastLocal = this.options.preferFastLocalForTarget?.(worker.channel.id, worker.target.id) ?? false;
     if (preferFastLocal) return;
     if (worker.liveAsrSession?.isUsable()) return;
@@ -1789,6 +1975,15 @@ export class XiaoaiKwsMonitor {
   }
 
   private resetWorkerCapture(worker: ActiveWorker, spotter?: XiaoaiKwsSpotter): void {
+    worker.liveCallEpoch++;
+    worker.liveCallPending = false;
+    const stalePending = worker.pendingLiveController;
+    worker.pendingLiveController = undefined;
+    stalePending?.close('capture_reset');
+    const activeCall = worker.liveCall;
+    worker.liveCall = undefined;
+    activeCall?.close('capture_reset');
+    worker.onlineBeamformer?.setPreferredAzimuth(undefined);
     worker.mode = 'kws';
     worker.activeKeyword = '';
     worker.activeProbeDurationMs = this.probeDurationMs;
@@ -1967,9 +2162,10 @@ export class XiaoaiKwsMonitor {
               `[xiaoai-aec] ${worker.channel.id}/${worker.target.id}: hardware loopback active (refRms=${chunkRefRms.toFixed(4)})`,
             );
           }
-          const beamOut = worker.onlineBeamformer
-            ? worker.onlineBeamformer.process(chunkMics).samples
-            : chunkMics[0]!;
+          const beamRes = worker.onlineBeamformer
+            ? worker.onlineBeamformer.process(chunkMics)
+            : undefined;
+          const beamOut = beamRes ? beamRes.samples : chunkMics[0]!;
           const frameSamples = worker.onlineAec && chunkRef.length > 0
             ? worker.onlineAec.process(beamOut, chunkRef)
             : beamOut;
@@ -1978,7 +2174,7 @@ export class XiaoaiKwsMonitor {
               mics: chunkMics,
               ref: chunkRef,
               refRms: chunkRefRms,
-            });
+            }, beamRes?.dominantAzimuthDeg);
           } catch (error) {
             this.options.onError?.(worker.channel.id, error);
           }
@@ -2077,9 +2273,31 @@ export class XiaoaiKwsMonitor {
     spotter: XiaoaiKwsSpotter,
     samples: Float32Array,
     multiChunk?: MultiChannelAudioChunk,
+    dominantAzimuthDeg?: number,
   ): void {
     if (worker.mode === 'chime_wait') {
       // Discard microphone frames while chime playback/SSH trigger executes
+      return;
+    }
+
+    if (worker.mode === 'live_call') {
+      let frameSamples = samples;
+      let frameMulti = multiChunk;
+      if (worker.chimeDiscardSamples > 0) {
+        if (frameSamples.length <= worker.chimeDiscardSamples) {
+          worker.chimeDiscardSamples -= frameSamples.length;
+          return;
+        }
+        frameMulti = sliceMultiChunk(frameMulti, worker.chimeDiscardSamples);
+        frameSamples = frameSamples.subarray(worker.chimeDiscardSamples);
+        worker.chimeDiscardSamples = 0;
+      }
+      if (frameSamples.length === 0) return;
+      worker.liveCall?.pushFrame(frameSamples, {
+        refRms: frameMulti?.refRms ?? 0,
+        ...(dominantAzimuthDeg !== undefined ? { dominantAzimuthDeg } : {}),
+        ...(frameMulti ? { multiChunk: frameMulti } : {}),
+      });
       return;
     }
 
@@ -2926,11 +3144,15 @@ export class XiaoaiKwsMonitor {
           worker.captureMaxRms = burstMaxRms;
           worker.captureMaxRefRms = 0;
           worker.liveAsrSampleCount = 0;
-          this.startLiveAsrSession(worker);
-          this.pushChunksToLiveAsr(worker, worker.audioChunks);
+          if (this.shouldUseLiveCall(worker, match.keyword)) {
+            this.launchPendingLiveCall(worker, match.keyword, epoch);
+          } else {
+            this.startLiveAsrSession(worker);
+            this.pushChunksToLiveAsr(worker, worker.audioChunks);
+          }
           void this.invokeWake(worker, match.keyword, false, wakeMeta)
             .then((res) => {
-              if (res.suppressed && worker.captureEpoch === epoch && worker.mode === 'capturing') {
+              if (res.suppressed && worker.captureEpoch === epoch && (worker.mode === 'capturing' || worker.mode === 'live_call')) {
                 worker.captureEpoch++;
                 this.resetWorkerCapture(worker, spotter);
               }
@@ -2999,6 +3221,42 @@ export class XiaoaiKwsMonitor {
       worker.lastSpeechRms = burstMaxRms;
       spotter.reset(worker.kwsStream);
       this.resetKwsIdleGate(worker);
+      if (this.shouldUseLiveCall(worker, match.keyword) && this.options.startLiveCall) {
+        const callEpoch = ++worker.liveCallEpoch;
+        worker.activeWakeDoa = rescueDoa;
+        worker.activeWakeSpeaker = matchedSpeaker;
+        const controller = await this.options.startLiveCall({
+          channel: worker.channel,
+          target: worker.target,
+          keyword: match.keyword,
+          ...(matchedSpeaker ? { wakeSpeaker: matchedSpeaker } : {}),
+          ...(rescueDoa !== undefined ? { wakeDoa: rescueDoa } : {}),
+          ambientRms: worker.ambientRms,
+          speechRmsThreshold: this.speechRmsThreshold,
+          vad: worker.vad,
+          speakerGate: this.options.speakerGate,
+          denoiserManager: this.denoiserManager,
+          onEnded: this.createLiveCallOnEndedHandler(worker, callEpoch),
+        }).catch(() => undefined);
+        if (controller) {
+          if (!isRescueValid() || worker.liveCallEpoch !== callEpoch) {
+            controller.close('stale_rescue');
+            return;
+          }
+          const wakeRes = await this.invokeWake(
+            worker,
+            match.keyword,
+            false,
+            matchedSpeaker ? { speaker: matchedSpeaker } : undefined,
+          ).catch(() => ({ woken: true, suppressed: false }));
+          if (wakeRes.suppressed || !isRescueValid() || worker.liveCallEpoch !== callEpoch) {
+            controller.close('wake_suppressed');
+            return;
+          }
+          this.promoteControllerToLiveCall(worker, controller, { initialText: match.remainder });
+          return;
+        }
+      }
       await this.invokeWake(worker, match.keyword, false).catch((err) => {
         this.options.onError?.(worker.channel.id, err);
       });
@@ -3205,6 +3463,9 @@ export class XiaoaiKwsMonitor {
       worker.chimeDiscardSamples = 0;
       worker.chimeTailGuardSamples = 0;
       resetTwoStepVad();
+      if (this.shouldUseLiveCall(worker, keyword)) {
+        this.launchPendingLiveCall(worker, keyword, epoch);
+      }
       void this.invokeWake(worker, keyword, false, meta).catch((error) => {
         this.options.onError?.(worker.channel.id, error);
       });
@@ -3212,6 +3473,9 @@ export class XiaoaiKwsMonitor {
     }
 
     worker.mode = 'chime_wait';
+    if (this.shouldUseLiveCall(worker, keyword)) {
+      this.launchPendingLiveCall(worker, keyword, epoch);
+    }
     void this.invokeWake(worker, keyword, true, meta)
       .then((res) => {
         if (this.closed || worker.stopped || worker.captureEpoch !== epoch || worker.mode !== 'chime_wait') {
@@ -3226,11 +3490,16 @@ export class XiaoaiKwsMonitor {
           return;
         }
         worker.lastWakeAt = Date.now();
-        worker.mode = 'capturing';
-        this.resetLiveCaptureTracking(worker, false);
         worker.chimeDiscardSamples = msToSamples(this.chimeDiscardMs);
         worker.chimeTailGuardSamples = msToSamples(650);
         resetTwoStepVad();
+        if (worker.pendingLiveController) {
+          const pending = worker.pendingLiveController;
+          this.promoteControllerToLiveCall(worker, pending);
+          return;
+        }
+        worker.mode = 'capturing';
+        this.resetLiveCaptureTracking(worker, false);
       })
       .catch((error) => {
         this.options.onError?.(worker.channel.id, error);
@@ -3335,11 +3604,15 @@ export class XiaoaiKwsMonitor {
       worker.probeMultiMics = createEmptyMicArrays();
       worker.probeMultiRef = [];
       worker.probeSamples = 0;
-      this.pushChunksToLiveAsr(worker, worker.audioChunks);
+      if (this.shouldUseLiveCall(worker, keyword)) {
+        this.launchPendingLiveCall(worker, keyword, epoch);
+      } else {
+        this.pushChunksToLiveAsr(worker, worker.audioChunks);
+      }
 
       void this.invokeWake(worker, keyword, false, wakeMeta)
         .then((res) => {
-          if (res.suppressed && worker.captureEpoch === epoch && worker.mode === 'capturing') {
+          if (res.suppressed && worker.captureEpoch === epoch && (worker.mode === 'capturing' || worker.mode === 'live_call')) {
             worker.captureEpoch++;
             this.resetWorkerCapture(worker, spotter);
           }

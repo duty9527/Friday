@@ -1,0 +1,1469 @@
+import { sanitizeImError } from '../im/types.js';
+import { resolveEnv } from '../paths.js';
+import type { XiaoaiMatchedSpeaker } from '../im/types.js';
+import type { ImChannelConfig } from '../store.js';
+import {
+  resolveGeminiLiveTranscribeWsUrl,
+  StreamingPcmEncoder,
+  type LiveAsrWebSocketLike,
+} from './asr-engine.js';
+import { circularAzimuthDiffDeg, computeRms, type MultiChannelAudioChunk } from './audio-frontend.js';
+import type { XiaoaiLivePcmPlayerLike } from './live-player.js';
+import type { XiaoaiSshTarget } from './ssh.js';
+import { isXiaoaiSilenceCommand, stripTrailingPunctuation } from './utterance-utils.js';
+
+export const DEFAULT_GEMINI_LIVE_CALL_MODEL = 'gemini-3.8-live';
+export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'Aoede';
+const LIVE_CALL_INPUT_SAMPLE_RATE = 16_000;
+const MAX_PRE_SETUP_AUDIO_QUEUE = 150;
+
+export interface GeminiLiveCallFunctionCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface GeminiLiveCallFunctionResponse {
+  id: string;
+  name: string;
+  response: Record<string, unknown>;
+  scheduling?: 'INTERRUPT' | 'WHEN_IDLE' | 'SILENT';
+}
+
+export interface XiaoaiLiveCallSessionEvents {
+  onAudioChunk?: (pcm24kMono: Buffer) => void;
+  onInputTranscription?: (text: string) => void;
+  onOutputTranscription?: (text: string) => void;
+  onInterrupted?: () => void;
+  onTurnComplete?: () => void;
+  onToolCall?: (calls: GeminiLiveCallFunctionCall[]) => void;
+  onToolCallCancellation?: (ids: string[]) => void;
+  onGoAway?: (timeLeft?: string) => void;
+  onError?: (message: string) => void;
+  onClose?: (code?: number, reason?: string) => void;
+}
+
+export interface XiaoaiLiveCallSessionLike {
+  waitUntilReady: (timeoutMs?: number) => Promise<boolean>;
+  isUsable: () => boolean;
+  sendActivityStart: () => void;
+  sendAudioPcm16: (pcm16kMono: Buffer) => void;
+  sendActivityEnd: () => void;
+  sendClientText: (text: string, turnComplete?: boolean) => void;
+  sendToolResponse: (functionResponses: GeminiLiveCallFunctionResponse[]) => void;
+  setHandlers: (events: XiaoaiLiveCallSessionEvents) => void;
+  close: () => void;
+}
+
+export interface CreateGeminiLiveCallSessionParams {
+  apiKey: string;
+  baseUrl?: string;
+  model?: string;
+  voiceName?: string;
+  systemPrompt: string;
+  connectTimeoutMs?: number;
+  webSocketFactory?: (url: string) => LiveAsrWebSocketLike;
+}
+
+async function decodeLiveWsMessage(data: unknown): Promise<string | undefined> {
+  if (typeof data === 'string') return data;
+  if (Buffer.isBuffer(data)) return data.toString('utf8');
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+  }
+  if (data && typeof (data as { text?: unknown }).text === 'function') {
+    return await (data as { text: () => Promise<string> }).text();
+  }
+  return undefined;
+}
+
+function createNoopLiveCallSession(): XiaoaiLiveCallSessionLike {
+  return {
+    waitUntilReady: async () => false,
+    isUsable: () => false,
+    sendActivityStart: () => {},
+    sendAudioPcm16: () => {},
+    sendActivityEnd: () => {},
+    sendClientText: () => {},
+    sendToolResponse: () => {},
+    setHandlers: () => {},
+    close: () => {},
+  };
+}
+
+/**
+ * Create a raw WebSocket session to `gemini-3.8-live` with manual VAD (`activityStart`/`activityEnd`),
+ * proactive audio filtering, audio transcription, and `NON_BLOCKING` Friday tools.
+ */
+export function createGeminiLiveCallSession(
+  params: CreateGeminiLiveCallSessionParams,
+): XiaoaiLiveCallSessionLike {
+  const apiKey = params.apiKey?.trim();
+  const WsCtor = (globalThis as { WebSocket?: new (url: string) => LiveAsrWebSocketLike }).WebSocket;
+  const createWs = params.webSocketFactory ?? (WsCtor ? (url: string) => new WsCtor(url) : undefined);
+  if (!apiKey || !createWs) {
+    return createNoopLiveCallSession();
+  }
+
+  const secrets = [apiKey];
+  const sanitize = (err: unknown) => sanitizeImError(err, secrets);
+  const rawModel = params.model?.trim() || DEFAULT_GEMINI_LIVE_CALL_MODEL;
+  const modelPath = rawModel.startsWith('models/') ? rawModel : `models/${rawModel}`;
+  const voiceName = params.voiceName?.trim() || DEFAULT_GEMINI_LIVE_CALL_VOICE;
+
+  let handlers: XiaoaiLiveCallSessionEvents = {};
+  let ws: LiveAsrWebSocketLike;
+  try {
+    ws = createWs(resolveGeminiLiveTranscribeWsUrl(params.baseUrl, apiKey));
+  } catch (err) {
+    handlers.onError?.(`Gemini Live 连接创建失败: ${sanitize(err)}`);
+    return createNoopLiveCallSession();
+  }
+
+  let setupComplete = false;
+  let closed = false;
+  let errored = false;
+  let msgChain: Promise<void> = Promise.resolve();
+  let readyWaiters: Array<(ok: boolean) => void> = [];
+  const pendingPayloads: Array<{ kind: 'control' | 'audio'; payload: Record<string, unknown> }> = [];
+
+  const resolveReady = (ok: boolean) => {
+    const waiters = readyWaiters;
+    readyWaiters = [];
+    for (const resolve of waiters) resolve(ok);
+  };
+
+  const rawSend = (payload: Record<string, unknown>): boolean => {
+    if (closed || errored || ws.readyState !== 1) return false;
+    try {
+      ws.send(JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      errored = true;
+      handlers.onError?.(`Gemini Live 发送失败: ${sanitize(err)}`);
+      resolveReady(false);
+      return false;
+    }
+  };
+
+  const enqueueOrSend = (kind: 'control' | 'audio', payload: Record<string, unknown>) => {
+    if (closed || errored) return;
+    if (setupComplete && ws.readyState === 1) {
+      rawSend(payload);
+      return;
+    }
+    if (kind === 'audio') {
+      let audioCount = 0;
+      for (const item of pendingPayloads) {
+        if (item.kind === 'audio') audioCount++;
+      }
+      if (audioCount >= MAX_PRE_SETUP_AUDIO_QUEUE) {
+        const idx = pendingPayloads.findIndex((item) => item.kind === 'audio');
+        if (idx >= 0) pendingPayloads.splice(idx, 1);
+      }
+    }
+    pendingPayloads.push({ kind, payload });
+  };
+
+  const flushPending = () => {
+    while (pendingPayloads.length > 0 && !closed && !errored && ws.readyState === 1) {
+      const next = pendingPayloads.shift();
+      if (next) rawSend(next.payload);
+    }
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    pendingPayloads.length = 0;
+    resolveReady(false);
+    try {
+      if (ws.readyState === 0 || ws.readyState === 1) {
+        ws.close(1000, 'done');
+      }
+    } catch {
+      // Ignore WebSocket close error
+    }
+  };
+
+  const handleOpen = () => {
+    if (closed || errored) return;
+    rawSend({
+      setup: {
+        model: modelPath,
+        generationConfig: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+        },
+        systemInstruction: {
+          parts: [{ text: params.systemPrompt }],
+        },
+        realtimeInputConfig: {
+          automaticActivityDetection: { disabled: true },
+          activityHandling: 'START_OF_ACTIVITY_INTERRUPTS',
+        },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        proactivity: { proactiveAudio: true },
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'run_friday_command',
+                description: '执行智能家居控制、音乐播放、电视遥控、查询或写入 Friday 记忆、管理日程或执行系统后台任务。',
+                behavior: 'NON_BLOCKING',
+                parameters: {
+                  type: 'OBJECT',
+                  properties: {
+                    command: {
+                      type: 'STRING',
+                      description: '要转交给 Friday 执行的完整自然语言指令。',
+                    },
+                  },
+                  required: ['command'],
+                },
+              },
+              {
+                name: 'end_voice_call',
+                description: '当用户明确表示结束通话、退下、挂断、没事了、再见，或仅发出简短确认且无需继续对话时调用。',
+                behavior: 'NON_BLOCKING',
+                parameters: {
+                  type: 'OBJECT',
+                  properties: {
+                    reason: {
+                      type: 'STRING',
+                      description: '结束原因，例如 user_goodbye 或 task_completed。',
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+  };
+
+  const handleParsedMessage = (raw: string) => {
+    if (closed || !raw) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.error !== undefined) {
+      errored = true;
+      const errDetail = typeof msg.error === 'string'
+        ? msg.error
+        : JSON.stringify(msg.error).slice(0, 260);
+      handlers.onError?.(`Gemini Live 服务端错误: ${sanitize(errDetail)}`);
+      resolveReady(false);
+      return;
+    }
+
+    if (msg.setupComplete !== undefined && !setupComplete) {
+      setupComplete = true;
+      flushPending();
+      resolveReady(true);
+    }
+
+    const goAway = msg.goAway as { timeLeft?: unknown } | undefined;
+    if (goAway && typeof goAway === 'object') {
+      handlers.onGoAway?.(typeof goAway.timeLeft === 'string' ? goAway.timeLeft : undefined);
+    }
+
+    const toolCall = msg.toolCall as {
+      functionCalls?: Array<{ id?: unknown; name?: unknown; args?: unknown }>;
+    } | undefined;
+    if (toolCall && Array.isArray(toolCall.functionCalls) && toolCall.functionCalls.length > 0) {
+      const parsedCalls: GeminiLiveCallFunctionCall[] = [];
+      for (const call of toolCall.functionCalls) {
+        if (!call || typeof call.name !== 'string') continue;
+        const id = typeof call.id === 'string' ? call.id : `${call.name}_${Date.now()}`;
+        const args = call.args && typeof call.args === 'object' && !Array.isArray(call.args)
+          ? (call.args as Record<string, unknown>)
+          : {};
+        parsedCalls.push({ id, name: call.name, args });
+      }
+      if (parsedCalls.length > 0) {
+        handlers.onToolCall?.(parsedCalls);
+      }
+    }
+
+    const toolCancel = msg.toolCallCancellation as { ids?: unknown } | undefined;
+    if (toolCancel && Array.isArray(toolCancel.ids)) {
+      const ids = toolCancel.ids.filter((id): id is string => typeof id === 'string');
+      if (ids.length > 0) {
+        handlers.onToolCallCancellation?.(ids);
+      }
+    }
+
+    const sc = msg.serverContent as {
+      interrupted?: unknown;
+      turnComplete?: unknown;
+      inputTranscription?: { text?: unknown };
+      outputTranscription?: { text?: unknown };
+      modelTurn?: { parts?: Array<{ inlineData?: { data?: unknown; mimeType?: unknown }; text?: unknown }> };
+    } | undefined;
+    if (!sc || typeof sc !== 'object') return;
+
+    if (sc.interrupted === true) {
+      handlers.onInterrupted?.();
+    }
+
+    if (typeof sc.inputTranscription?.text === 'string' && sc.inputTranscription.text.length > 0) {
+      handlers.onInputTranscription?.(sc.inputTranscription.text);
+    }
+
+    if (typeof sc.outputTranscription?.text === 'string' && sc.outputTranscription.text.length > 0) {
+      handlers.onOutputTranscription?.(sc.outputTranscription.text);
+    }
+
+    if (Array.isArray(sc.modelTurn?.parts)) {
+      for (const part of sc.modelTurn.parts) {
+        const inline = part?.inlineData;
+        if (inline && typeof inline.data === 'string' && inline.data.length > 0) {
+          const mime = typeof inline.mimeType === 'string' ? inline.mimeType.toLowerCase() : '';
+          if (!mime || mime.startsWith('audio/pcm') || mime.startsWith('audio/')) {
+            handlers.onAudioChunk?.(Buffer.from(inline.data, 'base64'));
+          }
+        }
+      }
+    }
+
+    if (sc.turnComplete === true) {
+      handlers.onTurnComplete?.();
+    }
+  };
+
+  const handleMessage = (ev: unknown) => {
+    const rawData = (ev as { data?: unknown })?.data ?? ev;
+    msgChain = msgChain
+      .then(async () => {
+        const text = await decodeLiveWsMessage(rawData);
+        if (text !== undefined) handleParsedMessage(text);
+      })
+      .catch(() => {});
+  };
+
+  const handleError = (ev: unknown) => {
+    if (errored) return;
+    errored = true;
+    const rawErr = (ev as { error?: unknown; message?: unknown })?.error
+      ?? (ev as { message?: unknown })?.message
+      ?? 'WebSocket error';
+    handlers.onError?.(`Gemini Live 连接异常: ${sanitize(rawErr)}`);
+    resolveReady(false);
+  };
+
+  const handleClose = (ev: unknown) => {
+    const wasClosed = closed;
+    closed = true;
+    pendingPayloads.length = 0;
+    resolveReady(false);
+    const closeEv = ev as { code?: unknown; reason?: unknown } | undefined;
+    const code = typeof closeEv?.code === 'number' ? closeEv.code : undefined;
+    const reason = typeof closeEv?.reason === 'string' ? sanitize(closeEv.reason) : undefined;
+    if (!wasClosed) {
+      handlers.onClose?.(code, reason);
+    }
+  };
+
+  if (typeof ws.addEventListener === 'function') {
+    ws.addEventListener('open', handleOpen);
+    ws.addEventListener('message', handleMessage);
+    ws.addEventListener('error', handleError);
+    ws.addEventListener('close', handleClose);
+  } else {
+    ws.onopen = handleOpen;
+    ws.onmessage = handleMessage;
+    ws.onerror = handleError;
+    ws.onclose = handleClose;
+  }
+
+  return {
+    isUsable: () => !closed && !errored,
+    setHandlers: (events) => {
+      handlers = events;
+    },
+    waitUntilReady: (timeoutMs = params.connectTimeoutMs ?? 3_500) => {
+      if (setupComplete && !closed && !errored) return Promise.resolve(true);
+      if (closed || errored) return Promise.resolve(false);
+      return new Promise<boolean>((resolve) => {
+        const done = (ok: boolean) => {
+          clearTimeout(timer);
+          readyWaiters = readyWaiters.filter((fn) => fn !== done);
+          resolve(ok);
+        };
+        const timer = setTimeout(() => done(false), Math.max(250, timeoutMs));
+        timer.unref?.();
+        readyWaiters.push(done);
+      });
+    },
+    sendActivityStart: () => {
+      enqueueOrSend('control', { realtimeInput: { activityStart: {} } });
+    },
+    sendAudioPcm16: (pcm16kMono: Buffer) => {
+      if (!pcm16kMono || pcm16kMono.length === 0) return;
+      enqueueOrSend('audio', {
+        realtimeInput: {
+          audio: {
+            data: pcm16kMono.toString('base64'),
+            mimeType: `audio/pcm;rate=${LIVE_CALL_INPUT_SAMPLE_RATE}`,
+          },
+        },
+      });
+    },
+    sendActivityEnd: () => {
+      enqueueOrSend('control', { realtimeInput: { activityEnd: {} } });
+    },
+    sendClientText: (text: string, turnComplete = true) => {
+      const clean = text.trim();
+      if (!clean) return;
+      enqueueOrSend('control', {
+        clientContent: {
+          turns: [{ role: 'user', parts: [{ text: clean }] }],
+          turnComplete,
+        },
+      });
+    },
+    sendToolResponse: (functionResponses: GeminiLiveCallFunctionResponse[]) => {
+      if (!functionResponses.length) return;
+      enqueueOrSend('control', {
+        toolResponse: {
+          functionResponses,
+        },
+      });
+    },
+    close,
+  };
+}
+
+const EXIT_PHRASE_RE =
+  /^(?:(?:好(?:的|了|啦)?|行(?:了|吧)?|嗯+|哦+)[，,\s]*)?(?:退一?下|挂断(?:通话)?|挂了|结束(?:通话|对话)|关闭(?:通话|实时语音)|没事了?|没别的事了?|不用了?|不要了?|先这样|就这样|再见|拜拜|别说了|闭嘴|晚安)(?:吧|呗|啦|咯|呀|啊|了)*(?:[，,\s]*(?:谢谢|感谢|辛苦了?))?$/i;
+
+/** Recognize spoken hangup/silence phrases during a live call without tripping on casual acknowledgements. */
+export function isLiveCallExitTranscript(text: string): boolean {
+  const clean = stripTrailingPunctuation(text);
+  if (!clean) return false;
+  if (isXiaoaiSilenceCommand(clean)) return true;
+  return EXIT_PHRASE_RE.test(clean);
+}
+
+export type LiveCallState =
+  | 'listening_idle'
+  | 'verifying_speech'
+  | 'streaming_user'
+  | 'model_responding'
+  | 'closing'
+  | 'closed';
+
+export interface LiveCallSpeakerGateLike {
+  isActive: (channel: ImChannelConfig, target: XiaoaiSshTarget) => boolean;
+  isBypassed?: (channelId: string, targetId: string) => boolean;
+  verifyUtterance: (params: {
+    channel: ImChannelConfig;
+    target: XiaoaiSshTarget;
+    keyword: string;
+    samples: Float32Array;
+    sampleRate: number;
+    wakeVerified?: boolean;
+  }) => {
+    matched: boolean;
+    speaker?: XiaoaiMatchedSpeaker;
+    score: number;
+    threshold: number;
+    samples?: Float32Array;
+    trimmed?: boolean;
+  };
+  verifyUtteranceAsync?: (params: {
+    channel: ImChannelConfig;
+    target: XiaoaiSshTarget;
+    keyword: string;
+    samples: Float32Array;
+    sampleRate: number;
+    wakeVerified?: boolean;
+  }) => Promise<{
+    matched: boolean;
+    speaker?: XiaoaiMatchedSpeaker;
+    score: number;
+    threshold: number;
+    samples?: Float32Array;
+    trimmed?: boolean;
+  }>;
+}
+
+export interface LiveCallVadLike {
+  isSpeech: (samples: Float32Array, sampleRate: number) => boolean;
+  observeAmbient?: (samples: Float32Array, precomputedRms?: number) => void;
+  reset: () => void;
+}
+
+export interface LiveCallDenoiserLike {
+  isModelReady: () => boolean;
+  denoiseAsync: (samples: Float32Array, sampleRate: number) => Promise<Float32Array>;
+}
+
+export interface XiaoaiLiveCallControllerOptions {
+  channel: ImChannelConfig;
+  target: XiaoaiSshTarget;
+  session: XiaoaiLiveCallSessionLike;
+  player: XiaoaiLivePcmPlayerLike;
+  speakerGate?: LiveCallSpeakerGateLike;
+  denoiserManager?: LiveCallDenoiserLike;
+  vad?: LiveCallVadLike;
+  speechRmsThreshold?: number;
+  wakeDoa?: number;
+  wakeSpeaker?: XiaoaiMatchedSpeaker;
+  ambientRms?: number;
+  sampleRate?: number;
+  initialWaitTimeoutMs?: number;
+  idleHangupTimeoutMs?: number;
+  noisyRoomRejectLimit?: number;
+  noisyRoomGraceMs?: number;
+  maxCallDurationMs?: number;
+  maxNoOwnerActivityMs?: number;
+  verifyBufferMs?: number;
+  endSilenceMs?: number;
+  maxUtteranceMs?: number;
+  responseTimeoutMs?: number;
+  bargeInMinThreshold?: number;
+  lockedAzimuthToleranceDeg?: number;
+  midStreamCheckIntervalMs?: number;
+  onRunCommand: (command: string) => Promise<{ ok: boolean; result: string; endCall?: boolean }>;
+  onTurnTranscript?: (event: {
+    userText: string;
+    assistantText: string;
+    speaker?: XiaoaiMatchedSpeaker;
+  }) => void | Promise<void>;
+  onPhaseChange?: (phase: 'listening' | 'thinking' | 'speaking' | 'idle') => void;
+  onEnded?: (reason: string) => void;
+  onLog?: (message: string) => void;
+}
+
+function concatSamples(chunks: readonly Float32Array[]): Float32Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+function concatTrailing(chunks: readonly Float32Array[], maxSamples: number): Float32Array {
+  let total = 0;
+  const selected: Float32Array[] = [];
+  for (let i = chunks.length - 1; i >= 0 && total < maxSamples; i--) {
+    const c = chunks[i]!;
+    selected.unshift(c);
+    total += c.length;
+  }
+  const merged = concatSamples(selected);
+  return merged.length > maxSamples ? merged.subarray(merged.length - maxSamples) : merged;
+}
+
+function resolveEnvMs(name: string, fallbackMs: number, minMs: number, maxMs: number): number {
+  const raw = Number(resolveEnv(name));
+  if (Number.isFinite(raw) && raw >= minMs && raw <= maxMs) {
+    return Math.round(raw);
+  }
+  return fallbackMs;
+}
+
+/**
+ * Full-duplex living-room call controller driving manual Gemini Live activity frames,
+ * local 3D-Speaker voiceprint & DOA gating against TV/strangers, instant barge-in,
+ * noisy-room circuit breaking, and strict idle hangup limits.
+ */
+export class XiaoaiLiveCallController {
+  private readonly channel: ImChannelConfig;
+  private readonly target: XiaoaiSshTarget;
+  private readonly session: XiaoaiLiveCallSessionLike;
+  private readonly player: XiaoaiLivePcmPlayerLike;
+  private readonly speakerGate?: LiveCallSpeakerGateLike;
+  private readonly denoiserManager?: LiveCallDenoiserLike;
+  private readonly vad?: LiveCallVadLike;
+  private readonly speechRmsThreshold: number;
+  private readonly wakeDoa?: number;
+  private readonly sampleRate: number;
+  private readonly initialWaitTimeoutMs: number;
+  private readonly idleHangupTimeoutMs: number;
+  private readonly noisyRoomRejectLimit: number;
+  private readonly noisyRoomGraceMs: number;
+  private readonly maxCallDurationMs: number;
+  private readonly maxNoOwnerActivityMs: number;
+  private readonly verifyBufferSamples: number;
+  private readonly endSilenceSamples: number;
+  private readonly maxUtteranceSamples: number;
+  private readonly preRollSamplesLimit: number;
+  private readonly responseTimeoutMs: number;
+  private readonly bargeInMinThreshold: number;
+  private readonly lockedAzimuthToleranceDeg: number;
+  private readonly midStreamCheckIntervalSamples: number;
+  private readonly midStreamWindowSamples: number;
+  private readonly onRunCommand: XiaoaiLiveCallControllerOptions['onRunCommand'];
+  private readonly onTurnTranscript?: XiaoaiLiveCallControllerOptions['onTurnTranscript'];
+  private readonly onPhaseChange?: XiaoaiLiveCallControllerOptions['onPhaseChange'];
+  private readonly onEnded?: XiaoaiLiveCallControllerOptions['onEnded'];
+  private readonly onLog?: XiaoaiLiveCallControllerOptions['onLog'];
+
+  private readonly encoder: StreamingPcmEncoder;
+  private state: LiveCallState = 'listening_idle';
+  private closed = false;
+  private activeSpeaker?: XiaoaiMatchedSpeaker;
+  private ambientRms: number;
+
+  private preRollChunks: Float32Array[] = [];
+  private preRollSamples = 0;
+
+  private verifyEpoch = 0;
+  private verifyOrigin: 'idle' | 'barge_in' = 'idle';
+  private verifyPreRoll: Float32Array[] = [];
+  private verifyChunks: Float32Array[] = [];
+  private verifySamples = 0;
+  private verifyInFlight = false;
+  private verifyTriggeredRefRms = 0;
+
+  private streamingChunks: Float32Array[] = [];
+  private streamingSamples = 0;
+  private streamingSilenceSamples = 0;
+  private lastMidCheckSamples = 0;
+  private midCheckFailStreak = 0;
+  private midCheckInFlight = false;
+  private noGateBargeInSamples = 0;
+  private noGateBargeInChunks: Float32Array[] = [];
+
+  private consecutiveRejects = 0;
+  private pendingEndCall = false;
+  private inFlightToolCalls = 0;
+  private turnInFlight = false;
+  private currentTurnUserText = '';
+  private currentTurnAssistantText = '';
+  private readonly cancelledToolIds = new Set<string>();
+  private turnCompletionChain: Promise<void> = Promise.resolve();
+
+  private idleTimer?: ReturnType<typeof setTimeout>;
+  private idleDeadlineAt = 0;
+  private maxCallTimer?: ReturnType<typeof setTimeout>;
+  private noOwnerTimer?: ReturnType<typeof setTimeout>;
+  private responseTimer?: ReturnType<typeof setTimeout>;
+  private endCallSafetyTimer?: ReturnType<typeof setTimeout>;
+
+  constructor(options: XiaoaiLiveCallControllerOptions) {
+    this.channel = options.channel;
+    this.target = options.target;
+    this.session = options.session;
+    this.player = options.player;
+    this.speakerGate = options.speakerGate;
+    this.denoiserManager = options.denoiserManager;
+    this.vad = options.vad;
+    this.speechRmsThreshold = options.speechRmsThreshold ?? 0.008;
+    this.wakeDoa = options.wakeDoa;
+    this.activeSpeaker = options.wakeSpeaker;
+    this.ambientRms = options.ambientRms ?? 0;
+    this.sampleRate = Math.max(8_000, Math.round(options.sampleRate ?? LIVE_CALL_INPUT_SAMPLE_RATE));
+
+    const msToSamples = (ms: number) => Math.max(1, Math.round((ms / 1000) * this.sampleRate));
+
+    this.initialWaitTimeoutMs = options.initialWaitTimeoutMs ?? 7_000;
+    this.idleHangupTimeoutMs = options.idleHangupTimeoutMs ?? 10_000;
+    this.noisyRoomRejectLimit = Math.max(1, options.noisyRoomRejectLimit ?? 2);
+    this.noisyRoomGraceMs = options.noisyRoomGraceMs ?? 2_500;
+    this.maxCallDurationMs = options.maxCallDurationMs
+      ?? resolveEnvMs('FRIDAY_XIAOAI_LIVE_MAX_DURATION_MS', 180_000, 15_000, 900_000);
+    this.maxNoOwnerActivityMs = options.maxNoOwnerActivityMs ?? 60_000;
+    this.verifyBufferSamples = msToSamples(options.verifyBufferMs ?? 320);
+    this.endSilenceSamples = msToSamples(options.endSilenceMs ?? 700);
+    this.maxUtteranceSamples = msToSamples(options.maxUtteranceMs ?? 12_000);
+    this.preRollSamplesLimit = msToSamples(200);
+    this.responseTimeoutMs = options.responseTimeoutMs ?? 12_000;
+    this.bargeInMinThreshold = options.bargeInMinThreshold ?? 0.40;
+    this.lockedAzimuthToleranceDeg = options.lockedAzimuthToleranceDeg ?? 60;
+    this.midStreamCheckIntervalSamples = msToSamples(options.midStreamCheckIntervalMs ?? 1_200);
+    this.midStreamWindowSamples = msToSamples(1_000);
+
+    this.onRunCommand = options.onRunCommand;
+    this.onTurnTranscript = options.onTurnTranscript;
+    this.onPhaseChange = options.onPhaseChange;
+    this.onEnded = options.onEnded;
+    this.onLog = options.onLog;
+
+    this.encoder = new StreamingPcmEncoder(Math.round(this.sampleRate * 0.1));
+
+    this.bindSessionEvents();
+    this.armHardCallTimers();
+  }
+
+  getState(): LiveCallState {
+    return this.state;
+  }
+
+  private log(msg: string): void {
+    this.onLog?.(msg);
+  }
+
+  private setPhase(phase: 'listening' | 'thinking' | 'speaking' | 'idle'): void {
+    try {
+      this.onPhaseChange?.(phase);
+    } catch {
+      // Ignore UI observer failure
+    }
+  }
+
+  private isSpeakerGateEnforced(): boolean {
+    if (!this.speakerGate) return false;
+    if (this.speakerGate.isBypassed?.(this.channel.id, this.target.id)) return false;
+    return this.speakerGate.isActive(this.channel, this.target);
+  }
+
+  private armHardCallTimers(): void {
+    this.maxCallTimer = setTimeout(() => {
+      this.log(`通话达到最大时长上限 (${this.maxCallDurationMs}ms)，自动挂断`);
+      this.close('max_duration');
+    }, this.maxCallDurationMs);
+    this.maxCallTimer.unref?.();
+    this.resetNoOwnerTimer();
+  }
+
+  private resetNoOwnerTimer(): void {
+    if (this.noOwnerTimer) {
+      clearTimeout(this.noOwnerTimer);
+    }
+    if (this.closed) return;
+    this.noOwnerTimer = setTimeout(() => {
+      this.log(`超过 ${this.maxNoOwnerActivityMs}ms 无本人有效交互，自动挂断`);
+      this.close('no_owner_activity');
+    }, this.maxNoOwnerActivityMs);
+    this.noOwnerTimer.unref?.();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+    this.idleDeadlineAt = 0;
+  }
+
+  private armIdleTimer(timeoutMs: number, reason: 'initial_timeout' | 'idle_timeout'): void {
+    if (this.closed || this.inFlightToolCalls > 0 || this.turnInFlight) return;
+    this.clearIdleTimer();
+    const safeMs = Math.max(200, Math.round(timeoutMs));
+    this.idleDeadlineAt = Date.now() + safeMs;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      this.idleDeadlineAt = 0;
+      if (this.closed || this.inFlightToolCalls > 0) return;
+      this.log(`连续 ${safeMs}ms 未检测到本人有效发言，自动退出实时通话`);
+      this.close(reason);
+    }, safeMs);
+    this.idleTimer.unref?.();
+  }
+
+  private clampIdleTimerForNoisyRoom(): void {
+    if (!this.idleTimer || this.idleDeadlineAt <= 0 || this.closed) return;
+    const cappedDeadline = Date.now() + this.noisyRoomGraceMs;
+    if (cappedDeadline < this.idleDeadlineAt) {
+      const remainingMs = Math.max(150, cappedDeadline - Date.now());
+      this.log(`嘈杂环境连续拒识 (${this.consecutiveRejects} 次)，收窄静默挂断至 ${remainingMs}ms`);
+      this.armIdleTimer(remainingMs, 'idle_timeout');
+    }
+  }
+
+  private clearResponseTimer(): void {
+    if (this.responseTimer) {
+      clearTimeout(this.responseTimer);
+      this.responseTimer = undefined;
+    }
+  }
+
+  private armResponseTimer(): void {
+    this.clearResponseTimer();
+    if (this.closed) return;
+    this.responseTimer = setTimeout(() => {
+      this.responseTimer = undefined;
+      if (this.closed || this.state !== 'model_responding') return;
+      if (this.player.isPlaying() || this.inFlightToolCalls > 0) return;
+      this.log(`等待模型响应超时 (${this.responseTimeoutMs}ms)，退出实时通话`);
+      this.close('response_timeout');
+    }, this.responseTimeoutMs);
+    this.responseTimer.unref?.();
+  }
+
+  private armEndCallSafetyTimer(): void {
+    if (this.endCallSafetyTimer) {
+      clearTimeout(this.endCallSafetyTimer);
+    }
+    if (this.closed) return;
+    this.endCallSafetyTimer = setTimeout(() => {
+      this.endCallSafetyTimer = undefined;
+      if (!this.closed) {
+        this.close('model_end_call');
+      }
+    }, 2_500);
+    this.endCallSafetyTimer.unref?.();
+  }
+
+  private bindSessionEvents(): void {
+    this.session.setHandlers({
+      onAudioChunk: (pcm24kMono) => {
+        if (this.closed) return;
+        this.clearResponseTimer();
+        this.turnInFlight = true;
+        this.setPhase('speaking');
+        this.player.writePcm(pcm24kMono);
+      },
+      onInputTranscription: (text) => {
+        if (this.closed || !text) return;
+        this.currentTurnUserText += text;
+        const latestClause = this.currentTurnUserText.split(/[，,。！!？?\n]+/).at(-1)?.trim() ?? '';
+        if (
+          isXiaoaiSilenceCommand(this.currentTurnUserText)
+          || isXiaoaiSilenceCommand(latestClause)
+          || isXiaoaiSilenceCommand(text)
+        ) {
+          this.log(`检测到即时静音指令 ${JSON.stringify(this.currentTurnUserText)}，立即中止`);
+          this.player.interrupt();
+          this.close('silence_command');
+          return;
+        }
+        if (isLiveCallExitTranscript(this.currentTurnUserText) || isLiveCallExitTranscript(text)) {
+          this.pendingEndCall = true;
+        }
+      },
+      onOutputTranscription: (text) => {
+        if (this.closed || !text) return;
+        this.clearResponseTimer();
+        this.currentTurnAssistantText += text;
+      },
+      onInterrupted: () => {
+        if (this.closed) return;
+        this.player.interrupt();
+      },
+      onTurnComplete: () => {
+        if (this.closed) return;
+        this.clearResponseTimer();
+        this.turnCompletionChain = this.turnCompletionChain
+          .then(() => this.handleTurnComplete())
+          .catch(() => {});
+      },
+      onToolCall: (calls) => {
+        if (this.closed) return;
+        this.clearResponseTimer();
+        for (const call of calls) {
+          void this.handleToolCall(call);
+        }
+      },
+      onToolCallCancellation: (ids) => {
+        for (const id of ids) {
+          this.cancelledToolIds.add(id);
+        }
+      },
+      onGoAway: (timeLeft) => {
+        this.log(`收到 Gemini GoAway 通知 (${timeLeft ?? 'unknown'})`);
+        this.pendingEndCall = true;
+      },
+      onError: (message) => {
+        this.log(message);
+        if (!this.closed) {
+          this.close('session_error');
+        }
+      },
+      onClose: (code, reason) => {
+        if (!this.closed) {
+          this.log(`Gemini Live 会话断开 (code=${code ?? '-'}${reason ? `, ${reason}` : ''})`);
+          this.close('session_closed');
+        }
+      },
+    });
+  }
+
+  private flushTurnTranscript(): void {
+    const userText = this.currentTurnUserText.trim();
+    const assistantText = this.currentTurnAssistantText.trim();
+    this.currentTurnUserText = '';
+    this.currentTurnAssistantText = '';
+    if (!userText && !assistantText) return;
+    void Promise.resolve(
+      this.onTurnTranscript?.({
+        userText,
+        assistantText,
+        ...(this.activeSpeaker ? { speaker: this.activeSpeaker } : {}),
+      }),
+    ).catch(() => {});
+  }
+
+  private async handleTurnComplete(): Promise<void> {
+    if (this.closed) return;
+    await this.player.finishTurn();
+    if (this.closed) return;
+
+    this.turnInFlight = false;
+    this.flushTurnTranscript();
+    if (this.closed) return;
+
+    if (this.pendingEndCall && this.inFlightToolCalls === 0) {
+      this.close('model_end_call');
+      return;
+    }
+
+    if (this.state === 'model_responding') {
+      this.state = 'listening_idle';
+      this.setPhase('listening');
+      if (this.inFlightToolCalls === 0) {
+        this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
+      }
+    }
+  }
+
+  private async handleToolCall(call: GeminiLiveCallFunctionCall): Promise<void> {
+    if (this.closed) return;
+
+    if (call.name === 'end_voice_call') {
+      const reason = typeof call.args.reason === 'string' ? call.args.reason.trim() : 'user_goodbye';
+      this.log(`模型请求结束通话 (${reason || 'user_goodbye'})`);
+      this.pendingEndCall = true;
+      this.session.sendToolResponse([
+        {
+          id: call.id,
+          name: call.name,
+          response: { ok: true, closing: true },
+          scheduling: 'SILENT',
+        },
+      ]);
+      this.armEndCallSafetyTimer();
+      if (!this.turnInFlight && !this.player.isPlaying() && this.state === 'listening_idle') {
+        this.close('model_end_call');
+      }
+      return;
+    }
+
+    if (call.name === 'run_friday_command') {
+      const command = typeof call.args.command === 'string' ? call.args.command.trim() : '';
+      if (!command) {
+        this.session.sendToolResponse([
+          {
+            id: call.id,
+            name: call.name,
+            response: { ok: false, error: 'command 不能为空' },
+            scheduling: 'WHEN_IDLE',
+          },
+        ]);
+        return;
+      }
+
+      this.inFlightToolCalls++;
+      this.clearIdleTimer();
+      this.setPhase('thinking');
+      let outcome: { ok: boolean; result: string; endCall?: boolean };
+      try {
+        outcome = await this.onRunCommand(command);
+      } catch (err) {
+        outcome = { ok: false, result: err instanceof Error ? err.message : '指令执行失败' };
+      } finally {
+        this.inFlightToolCalls = Math.max(0, this.inFlightToolCalls - 1);
+      }
+
+      if (this.closed || this.cancelledToolIds.has(call.id)) {
+        this.cancelledToolIds.delete(call.id);
+        return;
+      }
+      if (outcome.endCall) {
+        this.pendingEndCall = true;
+      }
+
+      this.session.sendToolResponse([
+        {
+          id: call.id,
+          name: call.name,
+          response: {
+            ok: outcome.ok,
+            result: outcome.result,
+          },
+          scheduling: 'WHEN_IDLE',
+        },
+      ]);
+
+      if (this.state === 'listening_idle' && this.inFlightToolCalls === 0) {
+        this.state = 'model_responding';
+      }
+      if (this.state === 'model_responding') {
+        this.armResponseTimer();
+      }
+      if (this.pendingEndCall && !this.turnInFlight && !this.player.isPlaying()) {
+        this.armEndCallSafetyTimer();
+      }
+      return;
+    }
+
+    this.session.sendToolResponse([
+      {
+        id: call.id,
+        name: call.name,
+        response: { ok: false, error: `未知工具 ${call.name}` },
+        scheduling: 'WHEN_IDLE',
+      },
+    ]);
+  }
+
+  /**
+   * Seed the initial turn after wake:
+   * - `preVerifiedChunks`: one-breath speech captured during wake probe
+   * - `initialText`: ASR-rescue remainder phrase
+   * - neither: two-step wake waiting in `listening_idle` for 7s
+   */
+  seedInitialTurn(options?: {
+    preVerifiedChunks?: readonly Float32Array[];
+    initialText?: string;
+  }): void {
+    if (this.closed) return;
+
+    if (options?.preVerifiedChunks && options.preVerifiedChunks.length > 0) {
+      this.clearIdleTimer();
+      this.resetNoOwnerTimer();
+      this.state = 'streaming_user';
+      this.streamingChunks = [...options.preVerifiedChunks];
+      this.streamingSamples = 0;
+      for (const c of this.streamingChunks) {
+        this.streamingSamples += c.length;
+      }
+      this.streamingSilenceSamples = 0;
+      this.lastMidCheckSamples = 0;
+      this.midCheckFailStreak = 0;
+      this.midCheckInFlight = false;
+      this.setPhase('listening');
+      this.session.sendActivityStart();
+      this.pushToEncoderAndSend(this.streamingChunks);
+      return;
+    }
+
+    if (options?.initialText?.trim()) {
+      const clean = options.initialText.trim();
+      this.clearIdleTimer();
+      this.resetNoOwnerTimer();
+      this.state = 'model_responding';
+      this.turnInFlight = true;
+      this.currentTurnUserText = clean;
+      this.setPhase('thinking');
+      this.session.sendClientText(clean, true);
+      this.armResponseTimer();
+      return;
+    }
+
+    this.state = 'listening_idle';
+    this.setPhase('listening');
+    this.armIdleTimer(this.initialWaitTimeoutMs, 'initial_timeout');
+  }
+
+  private pushPreRoll(samples: Float32Array): void {
+    this.preRollChunks.push(samples);
+    this.preRollSamples += samples.length;
+    while (this.preRollSamples > this.preRollSamplesLimit && this.preRollChunks.length > 1) {
+      const removed = this.preRollChunks.shift();
+      if (removed) this.preRollSamples -= removed.length;
+    }
+  }
+
+  private pushToEncoderAndSend(chunks: readonly Float32Array[]): void {
+    for (const chunk of chunks) {
+      if (chunk.length === 0) continue;
+      for (const pkt of this.encoder.push(chunk)) {
+        this.session.sendAudioPcm16(pkt);
+      }
+    }
+  }
+
+  private beginUserStreaming(initialChunks: readonly Float32Array[], fromBargeIn: boolean): void {
+    if (this.closed) return;
+    if (fromBargeIn) {
+      this.player.interrupt();
+      this.clearResponseTimer();
+      this.turnInFlight = false;
+      this.flushTurnTranscript();
+    }
+    this.clearIdleTimer();
+    this.consecutiveRejects = 0;
+    this.resetNoOwnerTimer();
+    this.state = 'streaming_user';
+    this.streamingChunks = [...initialChunks];
+    this.streamingSamples = 0;
+    for (const c of this.streamingChunks) {
+      this.streamingSamples += c.length;
+    }
+    this.streamingSilenceSamples = 0;
+    this.lastMidCheckSamples = 0;
+    this.midCheckFailStreak = 0;
+    this.midCheckInFlight = false;
+    this.noGateBargeInSamples = 0;
+    this.noGateBargeInChunks = [];
+    this.setPhase('listening');
+    this.session.sendActivityStart();
+    this.pushToEncoderAndSend(this.streamingChunks);
+  }
+
+  private finishUserStreaming(reason: string): void {
+    if (this.closed || this.state !== 'streaming_user') return;
+    this.verifyEpoch++;
+    this.verifyInFlight = false;
+    this.verifyChunks = [];
+    this.verifyPreRoll = [];
+    this.verifySamples = 0;
+    const rem = this.encoder.flushRemaining();
+    if (rem && rem.length > 0) {
+      this.session.sendAudioPcm16(rem);
+    }
+    this.session.sendActivityEnd();
+    this.streamingChunks = [];
+    this.streamingSamples = 0;
+    this.streamingSilenceSamples = 0;
+    this.state = 'model_responding';
+    this.turnInFlight = true;
+    this.setPhase('thinking');
+    this.armResponseTimer();
+    if (reason !== 'silence') {
+      this.log(`结束本轮拾音 (${reason})`);
+    }
+  }
+
+  private async evaluateSpeaker(samples: Float32Array): Promise<{
+    matched: boolean;
+    score: number;
+    threshold: number;
+    speaker?: XiaoaiMatchedSpeaker;
+  }> {
+    const gate = this.speakerGate;
+    if (!gate) {
+      return { matched: true, score: 1, threshold: 0 };
+    }
+    const params = {
+      channel: this.channel,
+      target: this.target,
+      keyword: '实时通话',
+      samples,
+      sampleRate: this.sampleRate,
+    };
+    return gate.verifyUtteranceAsync
+      ? await gate.verifyUtteranceAsync(params)
+      : gate.verifyUtterance(params);
+  }
+
+  private async runSpeechVerification(
+    epoch: number,
+    origin: 'idle' | 'barge_in',
+    refRmsAtTrigger: number,
+  ): Promise<void> {
+    try {
+      const candidate = concatSamples(this.verifyChunks);
+      let verdict = await this.evaluateSpeaker(candidate);
+      if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
+        return;
+      }
+
+      const requiredThreshold = origin === 'barge_in'
+        ? Math.max(verdict.threshold, this.bargeInMinThreshold)
+        : verdict.threshold;
+      let passed = verdict.matched && verdict.score >= requiredThreshold;
+
+      if (
+        !passed
+        && origin === 'barge_in'
+        && refRmsAtTrigger >= 0.0005
+        && verdict.score >= 0.16
+        && this.denoiserManager?.isModelReady()
+      ) {
+        const denoised = await this.denoiserManager.denoiseAsync(candidate, this.sampleRate).catch(() => undefined);
+        if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
+          return;
+        }
+        if (denoised && denoised.length > 0) {
+          const denVerdict = await this.evaluateSpeaker(denoised);
+          if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
+            return;
+          }
+          const denRequired = Math.max(denVerdict.threshold, this.bargeInMinThreshold);
+          if (denVerdict.matched && denVerdict.score >= denRequired) {
+            verdict = denVerdict;
+            passed = true;
+          }
+        }
+      }
+
+      if (!passed) {
+        this.consecutiveRejects++;
+        this.log(
+          `${origin === 'barge_in' ? '插话' : '闲时'}声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects})`,
+        );
+        this.verifyInFlight = false;
+        this.verifyPreRoll = [];
+        this.verifyChunks = [];
+        this.verifySamples = 0;
+        this.preRollChunks = [];
+        this.preRollSamples = 0;
+
+        if (origin === 'barge_in') {
+          this.state = 'model_responding';
+          return;
+        }
+        this.state = 'listening_idle';
+        if (this.consecutiveRejects >= this.noisyRoomRejectLimit) {
+          this.clampIdleTimerForNoisyRoom();
+        }
+        return;
+      }
+
+      if (verdict.speaker) {
+        this.activeSpeaker = verdict.speaker;
+      }
+      const chunksToSend = [...this.verifyPreRoll, ...this.verifyChunks];
+      this.verifyInFlight = false;
+      this.verifyPreRoll = [];
+      this.verifyChunks = [];
+      this.verifySamples = 0;
+      this.preRollChunks = [];
+      this.preRollSamples = 0;
+      this.beginUserStreaming(chunksToSend, origin === 'barge_in');
+    } catch (err) {
+      if (this.verifyEpoch === epoch) {
+        this.verifyInFlight = false;
+        this.verifyPreRoll = [];
+        this.verifyChunks = [];
+        this.verifySamples = 0;
+        if (this.state === 'verifying_speech') {
+          this.state = origin === 'barge_in' ? 'model_responding' : 'listening_idle';
+        }
+      }
+      this.log(`声纹校验异常: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async runMidStreamCheck(epoch: number, tailSamples: Float32Array): Promise<void> {
+    try {
+      const verdict = await this.evaluateSpeaker(tailSamples);
+      if (this.closed || this.verifyEpoch !== epoch || this.state !== 'streaming_user') {
+        return;
+      }
+      if (verdict.matched) {
+        this.midCheckFailStreak = 0;
+        return;
+      }
+      this.midCheckFailStreak++;
+      this.log(`流中声纹校验未通过 (${this.midCheckFailStreak}/2, score=${verdict.score.toFixed(3)})`);
+      if (this.midCheckFailStreak >= 2) {
+        this.finishUserStreaming('mid_stream_non_owner');
+      }
+    } catch {
+      // Ignore transient check failure
+    } finally {
+      if (this.verifyEpoch === epoch) {
+        this.midCheckInFlight = false;
+      }
+    }
+  }
+
+  pushFrame(
+    samples: Float32Array,
+    meta?: {
+      refRms?: number;
+      dominantAzimuthDeg?: number;
+      multiChunk?: MultiChannelAudioChunk;
+    },
+  ): void {
+    if (this.closed || this.state === 'closing' || this.state === 'closed' || samples.length === 0) {
+      return;
+    }
+
+    const refRms = meta?.refRms ?? meta?.multiChunk?.refRms ?? 0;
+    const rms = computeRms(samples);
+    const playbackActive = this.state === 'model_responding' || this.player.isPlaying();
+    const isSpeech = this.vad ? this.vad.isSpeech(samples, this.sampleRate) : rms >= this.speechRmsThreshold;
+    if (!isSpeech && !playbackActive) {
+      this.ambientRms = this.ambientRms > 0 ? this.ambientRms * 0.96 + rms * 0.04 : rms;
+      this.vad?.observeAmbient?.(samples, rms);
+    }
+
+    const gateEnforced = this.isSpeakerGateEnforced();
+
+    if (this.state === 'verifying_speech') {
+      if (!this.verifyInFlight) {
+        this.verifyChunks.push(samples);
+        this.verifySamples += samples.length;
+        if (this.verifySamples >= this.verifyBufferSamples) {
+          this.verifyInFlight = true;
+          const epoch = ++this.verifyEpoch;
+          void this.runSpeechVerification(epoch, this.verifyOrigin, this.verifyTriggeredRefRms);
+        }
+      } else if (this.verifySamples < Math.round(this.sampleRate * 0.9)) {
+        this.verifyChunks.push(samples);
+        this.verifySamples += samples.length;
+      }
+      return;
+    }
+
+    if (this.state === 'streaming_user') {
+      this.streamingChunks.push(samples);
+      this.streamingSamples += samples.length;
+      this.pushToEncoderAndSend([samples]);
+      if (isSpeech) {
+        this.streamingSilenceSamples = 0;
+      } else {
+        this.streamingSilenceSamples += samples.length;
+      }
+
+      if (
+        gateEnforced
+        && isSpeech
+        && !this.midCheckInFlight
+        && this.streamingSamples >= this.midStreamCheckIntervalSamples
+        && this.streamingSamples - this.lastMidCheckSamples >= this.midStreamCheckIntervalSamples
+      ) {
+        this.midCheckInFlight = true;
+        this.lastMidCheckSamples = this.streamingSamples;
+        const tail = concatTrailing(this.streamingChunks, this.midStreamWindowSamples);
+        void this.runMidStreamCheck(this.verifyEpoch, tail);
+      }
+
+      if (this.streamingSilenceSamples >= this.endSilenceSamples) {
+        this.finishUserStreaming('silence');
+        return;
+      }
+      if (this.streamingSamples >= this.maxUtteranceSamples) {
+        this.finishUserStreaming('max_utterance');
+      }
+      return;
+    }
+
+    if (playbackActive) {
+      const dynamicEchoFloor = this.vad
+        ? Math.max(this.ambientRms * 2.2, refRms * 0.035)
+        : Math.max(this.speechRmsThreshold, this.ambientRms * 2.2, refRms * 0.035);
+      const doaMismatch =
+        this.wakeDoa !== undefined
+        && meta?.dominantAzimuthDeg !== undefined
+        && circularAzimuthDiffDeg(meta.dominantAzimuthDeg, this.wakeDoa) > this.lockedAzimuthToleranceDeg;
+
+      if (!isSpeech || rms < dynamicEchoFloor || doaMismatch) {
+        this.noGateBargeInSamples = 0;
+        this.noGateBargeInChunks = [];
+        this.pushPreRoll(samples);
+        return;
+      }
+
+      if (!gateEnforced) {
+        const noGateEchoFloor = Math.max(this.ambientRms * 3.0, refRms * 0.12);
+        if (refRms >= 0.0005 && rms < noGateEchoFloor) {
+          this.noGateBargeInSamples = 0;
+          this.noGateBargeInChunks = [];
+          this.pushPreRoll(samples);
+          return;
+        }
+        this.noGateBargeInChunks.push(samples);
+        this.noGateBargeInSamples += samples.length;
+        if (this.noGateBargeInSamples >= Math.round(this.sampleRate * 0.12)) {
+          const chunks = [...this.preRollChunks, ...this.noGateBargeInChunks];
+          this.preRollChunks = [];
+          this.preRollSamples = 0;
+          this.noGateBargeInChunks = [];
+          this.noGateBargeInSamples = 0;
+          this.beginUserStreaming(chunks, true);
+        }
+        return;
+      }
+
+      this.state = 'verifying_speech';
+      this.verifyOrigin = 'barge_in';
+      this.verifyTriggeredRefRms = refRms;
+      this.verifyPreRoll = [...this.preRollChunks];
+      this.verifyChunks = [samples];
+      this.verifySamples = samples.length;
+      this.verifyInFlight = false;
+      this.preRollChunks = [];
+      this.preRollSamples = 0;
+      if (this.verifySamples >= this.verifyBufferSamples) {
+        this.verifyInFlight = true;
+        const epoch = ++this.verifyEpoch;
+        void this.runSpeechVerification(epoch, 'barge_in', refRms);
+      }
+      return;
+    }
+
+    // 'listening_idle'
+    if (!isSpeech) {
+      this.pushPreRoll(samples);
+      return;
+    }
+
+    if (!gateEnforced) {
+      const chunks = [...this.preRollChunks, samples];
+      this.preRollChunks = [];
+      this.preRollSamples = 0;
+      this.beginUserStreaming(chunks, false);
+      return;
+    }
+
+    this.state = 'verifying_speech';
+    this.verifyOrigin = 'idle';
+    this.verifyTriggeredRefRms = refRms;
+    this.verifyPreRoll = [...this.preRollChunks];
+    this.verifyChunks = [samples];
+    this.verifySamples = samples.length;
+    this.verifyInFlight = false;
+    this.preRollChunks = [];
+    this.preRollSamples = 0;
+    if (this.verifySamples >= this.verifyBufferSamples) {
+      this.verifyInFlight = true;
+      const epoch = ++this.verifyEpoch;
+      void this.runSpeechVerification(epoch, 'idle', refRms);
+    }
+  }
+
+  close(reason = 'manual_close'): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.state = 'closing';
+    this.verifyEpoch++;
+    this.clearIdleTimer();
+    this.clearResponseTimer();
+    if (this.maxCallTimer) {
+      clearTimeout(this.maxCallTimer);
+      this.maxCallTimer = undefined;
+    }
+    if (this.noOwnerTimer) {
+      clearTimeout(this.noOwnerTimer);
+      this.noOwnerTimer = undefined;
+    }
+    if (this.endCallSafetyTimer) {
+      clearTimeout(this.endCallSafetyTimer);
+      this.endCallSafetyTimer = undefined;
+    }
+    this.cancelledToolIds.clear();
+    this.flushTurnTranscript();
+    try {
+      this.player.close();
+    } catch {
+      // Ignore
+    }
+    try {
+      this.session.close();
+    } catch {
+      // Ignore
+    }
+    this.state = 'closed';
+    this.setPhase('idle');
+    try {
+      this.onEnded?.(reason);
+    } catch {
+      // Ignore
+    }
+  }
+}

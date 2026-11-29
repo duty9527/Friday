@@ -567,7 +567,7 @@ export function createHybridAsrRecognizer(options: {
   };
 }
 
-class StreamingPcmEncoder {
+export class StreamingPcmEncoder {
   private readonly chunkBytes: number;
   private envPeak = 0;
   private initialized = false;

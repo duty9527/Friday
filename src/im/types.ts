@@ -5,8 +5,10 @@ import type { ImChannelConfig } from '../store.js';
 import type { ChatMessage, ImChannelView, ImPlatform, MessageOrigin } from '../view.js';
 import type { WechatQuote } from '../wechat/protocol.js';
 import type { ReceivedAttachment } from '../wechat-inbound.js';
-import type { XiaoaiSshRunner } from '../xiaoai/ssh.js';
+import type { XiaoaiSshRunner, XiaoaiSshTarget } from '../xiaoai/ssh.js';
 import type { XiaoaiKwsMonitorOptions } from '../xiaoai/kws-monitor.js';
+import type { XiaoaiLiveCallControllerOptions, XiaoaiLiveCallSessionLike } from '../xiaoai/live-call.js';
+import type { XiaoaiLivePcmPlayerLike } from '../xiaoai/live-player.js';
 import type { XiaoaiSpeakerExtractor } from '../xiaoai/speaker-verify.js';
 
 export const DEFAULT_WECHAT_ILINK_BASE = 'https://ilinkai.weixin.qq.com';
@@ -206,6 +208,33 @@ export interface XiaoaiDeps {
   speakerMinEnrollMs?: number;
   speakerEnrollWaitMs?: number;
   measurePollIntervalMs?: number;
+  liveCallSessionFactory?: (params: {
+    apiKey: string;
+    baseUrl?: string;
+    model?: string;
+    voiceName?: string;
+    systemPrompt: string;
+  }) => XiaoaiLiveCallSessionLike;
+  livePlayerFactory?: (params: {
+    channelId: string;
+    target: XiaoaiSshTarget;
+  }) => XiaoaiLivePcmPlayerLike;
+  liveCallTimeouts?: Partial<Pick<
+    XiaoaiLiveCallControllerOptions,
+    | 'initialWaitTimeoutMs'
+    | 'idleHangupTimeoutMs'
+    | 'noisyRoomRejectLimit'
+    | 'noisyRoomGraceMs'
+    | 'maxCallDurationMs'
+    | 'maxNoOwnerActivityMs'
+    | 'verifyBufferMs'
+    | 'endSilenceMs'
+    | 'maxUtteranceMs'
+    | 'responseTimeoutMs'
+    | 'bargeInMinThreshold'
+    | 'lockedAzimuthToleranceDeg'
+    | 'midStreamCheckIntervalMs'
+  >>;
 }
 
 /** Build a standard UTF-8 JSON webhook response. */

@@ -1,0 +1,723 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { offlineFactory } from '../src/agent.js';
+import { Coordinator } from '../src/coordinator.js';
+import type { LiveAsrWebSocketLike } from '../src/xiaoai/asr-engine.js';
+import {
+  circularAzimuthDiffDeg,
+  LX06_HEX_MIC_COORDS,
+  OnlineHexBeamformer,
+} from '../src/xiaoai/audio-frontend.js';
+import {
+  createGeminiLiveCallSession,
+  isLiveCallExitTranscript,
+  XiaoaiLiveCallController,
+  type XiaoaiLiveCallSessionEvents,
+  type XiaoaiLiveCallSessionLike,
+} from '../src/xiaoai/live-call.js';
+import { XiaoaiLivePcmPlayer, type XiaoaiLivePcmPlayerLike } from '../src/xiaoai/live-player.js';
+import type { XiaoaiSshRunner } from '../src/xiaoai/ssh.js';
+
+async function until(fn: () => boolean, timeoutMs = 4_000, stepMs = 15): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await delay(stepMs);
+  }
+  assert.fail(`Condition not met within ${timeoutMs}ms`);
+}
+
+function makeSamples(amplitude: number, sampleCount: number): Float32Array {
+  const out = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    out[i] = amplitude * Math.sin((2 * Math.PI * 300 * i) / 16_000);
+  }
+  return out;
+}
+
+function encodeFloatToPcm16(samples: Float32Array): Buffer {
+  const buf = Buffer.alloc(samples.length * 2);
+  for (let i = 0; i < samples.length; i++) {
+    const val = Math.max(-32768, Math.min(32767, Math.round((samples[i] ?? 0) * 32767)));
+    buf.writeInt16LE(val, i * 2);
+  }
+  return buf;
+}
+
+class MockLiveCallSession implements XiaoaiLiveCallSessionLike {
+  handlers: XiaoaiLiveCallSessionEvents = {};
+  ready = true;
+  closed = false;
+  activityStarts = 0;
+  activityEnds = 0;
+  audioPackets: Buffer[] = [];
+  clientTexts: Array<{ text: string; turnComplete: boolean }> = [];
+  toolResponses: Array<Array<{ id: string; name: string; response: Record<string, unknown>; scheduling?: string }>> = [];
+
+  async waitUntilReady(): Promise<boolean> {
+    return this.ready;
+  }
+
+  isUsable(): boolean {
+    return !this.closed;
+  }
+
+  setHandlers(events: XiaoaiLiveCallSessionEvents): void {
+    this.handlers = events;
+  }
+
+  sendActivityStart(): void {
+    this.activityStarts++;
+  }
+
+  sendAudioPcm16(pcm16kMono: Buffer): void {
+    this.audioPackets.push(Buffer.from(pcm16kMono));
+  }
+
+  sendActivityEnd(): void {
+    this.activityEnds++;
+  }
+
+  sendClientText(text: string, turnComplete = true): void {
+    this.clientTexts.push({ text, turnComplete });
+  }
+
+  sendToolResponse(
+    functionResponses: Array<{ id: string; name: string; response: Record<string, unknown>; scheduling?: string }>,
+  ): void {
+    this.toolResponses.push(functionResponses);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+  }
+}
+
+class MockLivePlayer implements XiaoaiLivePcmPlayerLike {
+  chunks: Buffer[] = [];
+  finishCount = 0;
+  interruptCount = 0;
+  closed = false;
+  playing = false;
+
+  writePcm(pcm24kMono: Buffer): void {
+    if (this.closed) return;
+    this.playing = true;
+    this.chunks.push(Buffer.from(pcm24kMono));
+  }
+
+  async finishTurn(): Promise<void> {
+    this.finishCount++;
+    this.playing = false;
+  }
+
+  interrupt(): void {
+    this.interruptCount++;
+    this.playing = false;
+  }
+
+  isPlaying(): boolean {
+    return this.playing;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.playing = false;
+  }
+}
+
+function makeDummyChannel() {
+  return {
+    id: 'xiaoai-lx06',
+    platform: 'xiaoai' as const,
+    name: '小爱音箱Pro',
+    enabled: true,
+    notifyAll: false,
+    apiBase: 'ssh://lx06=root@192.0.2.104?prefix=星期五,Friday',
+    defaultTarget: 'lx06',
+    allowedSenders: [],
+    pollIntervalMs: 50,
+    inboundCount: 0,
+    outboundCount: 0,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+}
+
+function makeDummyTarget() {
+  return { id: 'lx06', userHost: 'root@192.0.2.104' };
+}
+
+test('createGeminiLiveCallSession sends verified Gemini 3.8 Live setup and parses audio, transcripts, and tool calls', async () => {
+  const sentFrames: Record<string, unknown>[] = [];
+  let wsInstance!: LiveAsrWebSocketLike & {
+    triggerOpen: () => void;
+    triggerMsg: (payload: Record<string, unknown>) => void;
+    triggerClose: (code?: number) => void;
+  };
+
+  const session = createGeminiLiveCallSession({
+    apiKey: 'secret-test-key-123',
+    systemPrompt: '你是星期五',
+    webSocketFactory: (url) => {
+      assert.match(url, /BidiGenerateContent\?key=secret-test-key-123$/);
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      wsInstance = {
+        readyState: 1,
+        send: (data: string) => {
+          sentFrames.push(JSON.parse(data) as Record<string, unknown>);
+        },
+        close: () => {
+          wsInstance.triggerClose(1000);
+        },
+        addEventListener: (type, cb) => {
+          const list = listeners.get(type) ?? [];
+          list.push(cb);
+          listeners.set(type, list);
+        },
+        triggerOpen: () => {
+          for (const cb of listeners.get('open') ?? []) cb({});
+        },
+        triggerMsg: (payload) => {
+          for (const cb of listeners.get('message') ?? []) {
+            cb({ data: JSON.stringify(payload) });
+          }
+        },
+        triggerClose: (code = 1000) => {
+          for (const cb of listeners.get('close') ?? []) cb({ code });
+        },
+      };
+      return wsInstance;
+    },
+  });
+
+  const audioReceived: Buffer[] = [];
+  const inputTx: string[] = [];
+  const outputTx: string[] = [];
+  const toolCalls: Array<{ id: string; name: string }> = [];
+  let turnDone = 0;
+  let interrupted = 0;
+
+  session.setHandlers({
+    onAudioChunk: (buf) => audioReceived.push(buf),
+    onInputTranscription: (t) => inputTx.push(t),
+    onOutputTranscription: (t) => outputTx.push(t),
+    onToolCall: (calls) => toolCalls.push(...calls.map((c) => ({ id: c.id, name: c.name }))),
+    onTurnComplete: () => { turnDone++; },
+    onInterrupted: () => { interrupted++; },
+  });
+
+  wsInstance.triggerOpen();
+  assert.equal(sentFrames.length, 1);
+  const setup = sentFrames[0]!.setup as Record<string, unknown>;
+  assert.equal(setup.model, 'models/gemini-3.8-live');
+  assert.deepEqual((setup.realtimeInputConfig as Record<string, unknown>).automaticActivityDetection, { disabled: true });
+  assert.deepEqual(setup.proactivity, { proactiveAudio: true });
+
+  // Queue audio before setupComplete -> flushed right when setupComplete arrives
+  session.sendActivityStart();
+  session.sendAudioPcm16(Buffer.from([1, 2, 3, 4]));
+  assert.equal(sentFrames.length, 1);
+
+  const readyPromise = session.waitUntilReady(1_000);
+  wsInstance.triggerMsg({ setupComplete: {} });
+  assert.equal(await readyPromise, true);
+  assert.equal(sentFrames.length, 3);
+  assert.deepEqual(sentFrames[1], { realtimeInput: { activityStart: {} } });
+
+  const pcmSample = Buffer.from([10, 20, 30, 40]);
+  wsInstance.triggerMsg({
+    serverContent: {
+      inputTranscription: { text: '打开鱼缸灯' },
+      outputTranscription: { text: '好的，已打开' },
+      modelTurn: {
+        parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmSample.toString('base64') } }],
+      },
+      turnComplete: true,
+    },
+  });
+  wsInstance.triggerMsg({
+    toolCall: {
+      functionCalls: [{ id: 'call-1', name: 'run_friday_command', args: { command: '打开鱼缸灯' } }],
+    },
+  });
+  wsInstance.triggerMsg({ serverContent: { interrupted: true } });
+
+  await until(() => turnDone === 1 && toolCalls.length === 1 && interrupted === 1);
+  assert.equal(Buffer.concat(audioReceived).equals(pcmSample), true);
+  assert.deepEqual(inputTx, ['打开鱼缸灯']);
+  assert.deepEqual(outputTx, ['好的，已打开']);
+  assert.deepEqual(toolCalls, [{ id: 'call-1', name: 'run_friday_command' }]);
+
+  session.close();
+});
+
+test('XiaoaiLiveCallController blocks idle TV/stranger speech and triggers noisy-room circuit breaker', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  const endedReasons: string[] = [];
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({ matched: false, score: 0.16, threshold: 0.38 }),
+    },
+    speechRmsThreshold: 0.05,
+    idleHangupTimeoutMs: 1_500,
+    initialWaitTimeoutMs: 1_500,
+    noisyRoomRejectLimit: 2,
+    noisyRoomGraceMs: 80,
+    verifyBufferMs: 100,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onEnded: (reason) => endedReasons.push(reason),
+  });
+
+  controller.seedInitialTurn();
+  assert.equal(controller.getState(), 'listening_idle');
+
+  // Inject TV speech burst 1 (120ms loud speech) -> rejected locally, never streamed
+  for (let i = 0; i < 3; i++) {
+    controller.pushFrame(makeSamples(0.25, 640));
+  }
+  await delay(25);
+  assert.equal(session.activityStarts, 0, 'Rejected TV speech must not trigger activityStart');
+  assert.equal(session.audioPackets.length, 0, 'Rejected TV speech must not stream audio to Gemini');
+  assert.equal(controller.getState(), 'listening_idle');
+  assert.equal(endedReasons.length, 0);
+
+  // Inject TV speech burst 2 -> hits noisyRoomRejectLimit=2 and shrinks hangup timer to 80ms
+  const t0 = Date.now();
+  for (let i = 0; i < 3; i++) {
+    controller.pushFrame(makeSamples(0.25, 640));
+  }
+  await until(() => endedReasons.length === 1, 1_000);
+  const elapsed = Date.now() - t0;
+  assert.equal(endedReasons[0], 'idle_timeout');
+  assert.ok(elapsed < 450, `Expected noisy room circuit breaker to close fast (<450ms), got ${elapsed}ms`);
+  assert.equal(session.activityStarts, 0);
+});
+
+test('XiaoaiLiveCallController enforces strict DOA + voiceprint barge-in and interrupts only on owner', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  let mockScore = 0.25;
+  let mockMatched = false;
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    wakeDoa: 30,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({
+        matched: mockMatched,
+        score: mockScore,
+        threshold: 0.38,
+        speaker: mockMatched ? { id: 'owner-1', name: '主人', role: 'owner', score: mockScore } : undefined,
+      }),
+    },
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 100,
+    bargeInMinThreshold: 0.40,
+    lockedAzimuthToleranceDeg: 60,
+    initialWaitTimeoutMs: 5_000,
+    idleHangupTimeoutMs: 5_000,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  controller.seedInitialTurn({ initialText: '讲个长故事' });
+  session.handlers.onAudioChunk?.(Buffer.alloc(4800, 1));
+  assert.equal(player.isPlaying(), true);
+
+  // 1. Off-axis TV blast at 180 deg -> blocked by DOA guard before voiceprint even runs
+  mockMatched = true;
+  mockScore = 0.65;
+  for (let i = 0; i < 3; i++) {
+    controller.pushFrame(makeSamples(0.3, 640), { refRms: 0.03, dominantAzimuthDeg: 180 });
+  }
+  await delay(20);
+  assert.equal(player.interruptCount, 0, 'Off-axis TV must not interrupt playback');
+  assert.equal(session.activityStarts, 0);
+
+  // 2. On-axis residual echo with score 0.35 (< bargeInMinThreshold 0.40) -> rejected
+  mockMatched = false;
+  mockScore = 0.35;
+  for (let i = 0; i < 3; i++) {
+    controller.pushFrame(makeSamples(0.3, 640), { refRms: 0.03, dominantAzimuthDeg: 30 });
+  }
+  await delay(20);
+  assert.equal(player.interruptCount, 0, 'Low-score echo must not interrupt playback');
+  assert.equal(session.activityStarts, 0);
+
+  // 3. On-axis verified owner voice (score 0.55 >= 0.40) -> immediate barge-in!
+  mockMatched = true;
+  mockScore = 0.55;
+  for (let i = 0; i < 3; i++) {
+    controller.pushFrame(makeSamples(0.3, 640), { refRms: 0.03, dominantAzimuthDeg: 40 });
+  }
+  await until(() => player.interruptCount === 1 && session.activityStarts === 1);
+  assert.equal(controller.getState(), 'streaming_user');
+  controller.close('test_done');
+});
+
+test('XiaoaiLiveCallController cuts off mid-stream TV takeover after 2 consecutive non-owner trailing checks', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  let allowOwner = true;
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({
+        matched: allowOwner,
+        score: allowOwner ? 0.6 : 0.15,
+        threshold: 0.38,
+      }),
+    },
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 80,
+    midStreamCheckIntervalMs: 120,
+    endSilenceMs: 2_000,
+    maxUtteranceMs: 10_000,
+    initialWaitTimeoutMs: 5_000,
+    idleHangupTimeoutMs: 5_000,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  controller.seedInitialTurn();
+
+  // Owner speaks 120ms -> passes verify and starts streaming
+  for (let i = 0; i < 3; i++) {
+    controller.pushFrame(makeSamples(0.25, 640));
+  }
+  await until(() => controller.getState() === 'streaming_user');
+  assert.equal(session.activityStarts, 1);
+
+  // Now TV keeps talking continuously for 300ms+ with non-owner voiceprint
+  allowOwner = false;
+  for (let i = 0; i < 10; i++) {
+    controller.pushFrame(makeSamples(0.25, 640));
+    await delay(5);
+  }
+  await until(() => session.activityEnds === 1, 1_000);
+  assert.equal(controller.getState(), 'model_responding');
+  controller.close('test_done');
+});
+
+test('XiaoaiLiveCallController handles end_voice_call SILENT tool and local silence phrase', async () => {
+  assert.equal(isLiveCallExitTranscript('好了，退下吧。'), true);
+  assert.equal(isLiveCallExitTranscript('没事了，谢谢'), true);
+  assert.equal(isLiveCallExitTranscript('闭嘴'), true);
+  assert.equal(isLiveCallExitTranscript('好的'), false);
+  assert.equal(isLiveCallExitTranscript('帮我把灯打开'), false);
+
+  // 1. end_voice_call toolResponse uses SILENT scheduling and closes after turnComplete
+  const s1 = new MockLiveCallSession();
+  const p1 = new MockLivePlayer();
+  const ended1: string[] = [];
+  const c1 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s1,
+    player: p1,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onEnded: (r) => ended1.push(r),
+  });
+  c1.seedInitialTurn({ initialText: '再见' });
+  s1.handlers.onAudioChunk?.(Buffer.alloc(1600, 2));
+  s1.handlers.onToolCall?.([{ id: 'end-1', name: 'end_voice_call', args: { reason: 'user_goodbye' } }]);
+  assert.equal(s1.toolResponses[0]?.[0]?.scheduling, 'SILENT');
+  s1.handlers.onTurnComplete?.();
+  await until(() => ended1.length === 1);
+  assert.equal(ended1[0], 'model_end_call');
+
+  // 2. Local "闭嘴" inputTranscription immediately interrupts playback and closes
+  const s2 = new MockLiveCallSession();
+  const p2 = new MockLivePlayer();
+  const ended2: string[] = [];
+  const c2 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s2,
+    player: p2,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onEnded: (r) => ended2.push(r),
+  });
+  c2.seedInitialTurn({ initialText: '唱首歌' });
+  s2.handlers.onAudioChunk?.(Buffer.alloc(1600, 3));
+  assert.equal(p2.isPlaying(), true);
+  s2.handlers.onInputTranscription?.('闭嘴');
+  await until(() => ended2.length === 1);
+  assert.equal(ended2[0], 'silence_command');
+  assert.equal(p2.interruptCount, 1);
+});
+
+test('XiaoaiLivePcmPlayer writes 24kHz PCM to ssh aplay and kills PID on barge-in interrupt', async () => {
+  const sshCalls: string[] = [];
+  const children: Array<EventEmitter & {
+    stdin: PassThrough & { destroy: () => void };
+    stderr: PassThrough;
+    killedWith: string[];
+    kill: (sig?: string) => void;
+    pid: number;
+  }> = [];
+
+  const spawnImpl = ((_cmd: string, args: string[]) => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdin: PassThrough & { destroy: () => void };
+      stderr: PassThrough;
+      killedWith: string[];
+      kill: (sig?: string) => void;
+      pid: number;
+    };
+    child.stdin = new PassThrough();
+    child.stderr = new PassThrough();
+    child.killedWith = [];
+    child.pid = 4242 + children.length;
+    child.kill = (sig = 'SIGTERM') => {
+      child.killedWith.push(sig);
+      child.emit('close', 0);
+    };
+    const remoteCmd = args[args.length - 1] ?? '';
+    assert.match(remoteCmd, /aplay -D notify -t raw -f S16_LE -r 24000 -c 1/);
+    children.push(child);
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const sshRunner: XiaoaiSshRunner = async (_target, cmd) => {
+    sshCalls.push(cmd);
+    return { stdout: '', stderr: '', code: 0 };
+  };
+
+  const player = new XiaoaiLivePcmPlayer({
+    channelId: 'xiaoai-lx06',
+    target: makeDummyTarget(),
+    spawnImpl,
+    sshRunner,
+  });
+
+  const received: Buffer[] = [];
+  player.writePcm(Buffer.from([1, 2, 3, 4]));
+  children[0]!.stdin.on('data', (chunk: Buffer) => received.push(chunk));
+  player.writePcm(Buffer.from([5, 6, 7, 8]));
+  assert.equal(player.isPlaying(), true);
+
+  player.interrupt();
+  assert.equal(player.isPlaying(), false);
+  assert.deepEqual(children[0]!.killedWith, ['SIGKILL']);
+  await until(() => sshCalls.some((c) => c.includes('/tmp/friday_live_aplay_')));
+  player.close();
+});
+
+test('XiaoaiChannelAdapter enters Gemini Live call on wake, bridges run_friday_command without duplicate TTS, and falls back on handshake error', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'friday-live-call-'));
+  const sshCalls: string[] = [];
+  const sshRunner: XiaoaiSshRunner = async (_target, cmd) => {
+    sshCalls.push(cmd);
+    return { stdout: '{"code":0}', stderr: '', code: 0 };
+  };
+
+  let audioStream: PassThrough | undefined;
+  let handshakeShouldSucceed = true;
+  const createdSessions: MockLiveCallSession[] = [];
+  const createdPlayers: MockLivePlayer[] = [];
+  const asrQueue = ['查询今日天气'];
+
+  const realHome = await realpath(home);
+  const pluginDir = join(realHome, 'plugins', 'test-live-miot');
+  await mkdir(pluginDir, { recursive: true });
+  await writeFile(join(pluginDir, 'plugin.json'), JSON.stringify({
+    name: 'test-live-miot',
+    version: '1.0.0',
+    description: 'Test live fastpath plugin',
+    enabled: true,
+    runtime: 'in-process',
+    voiceFastpath: true,
+    entry: 'index.mjs',
+    actions: [],
+  }));
+  await writeFile(join(pluginDir, 'index.mjs'), `
+    export async function handleVoiceFastpath(req) {
+      if (String(req?.text || '').includes('鱼缸灯')) {
+        return {
+          handled: true,
+          ok: true,
+          plugin: 'test-live-miot',
+          action: 'toggle',
+          speech: '已打开尼特利鱼缸灯。',
+        };
+      }
+      return { handled: false };
+    }
+  `);
+
+  const coordinator = new Coordinator(realHome, offlineFactory(15));
+  await coordinator.ready();
+
+  try {
+    coordinator.im.xiaoaiDeps = {
+      sshRunner,
+      kwsCooldownMs: 15,
+      kwsProbeDurationMs: 25,
+      kwsChimeDiscardMs: 15,
+      kwsEndSilenceMs: 40,
+      kwsMaxWaitSpeechMs: 250,
+      liveCallTimeouts: {
+        initialWaitTimeoutMs: 4_000,
+        idleHangupTimeoutMs: 120,
+        endSilenceMs: 40,
+        verifyBufferMs: 60,
+      },
+      liveCallSessionFactory: () => {
+        const s = new MockLiveCallSession();
+        s.ready = handshakeShouldSucceed;
+        createdSessions.push(s);
+        return s;
+      },
+      livePlayerFactory: () => {
+        const p = new MockLivePlayer();
+        createdPlayers.push(p);
+        return p;
+      },
+      kwsStreamFactory: () => {
+        audioStream = new PassThrough();
+        return { stdout: audioStream, kill: () => audioStream?.end(), onClose: () => {} };
+      },
+      kwsSpotterFactory: () => {
+        const state = { peak: 0 };
+        return {
+          createStream: () => ({ state }),
+          acceptWaveform: (_s, samples) => {
+            for (const v of samples) {
+              const abs = Math.abs(v);
+              if (abs > state.peak) state.peak = abs;
+            }
+          },
+          isReady: () => state.peak >= 0.65,
+          decode: () => {},
+          getResult: () => (state.peak >= 0.65 ? '你好星期五' : ''),
+          reset: () => { state.peak = 0; },
+        };
+      },
+      kwsRecognizerFactory: () => ({
+        transcribe: async () => asrQueue.shift() ?? '',
+      }),
+    };
+
+    coordinator.im.saveChannel({
+      id: 'xiaoai-lx06',
+      platform: 'xiaoai',
+      name: '小爱实时测试',
+      apiBase: 'ssh://lx06=root@192.0.2.104?prefix=星期五,Friday',
+      pollIntervalMs: 50,
+      notifyAll: false,
+    });
+
+    await until(() => Boolean(audioStream));
+
+    // 1. One-breath wake -> enters live_call -> streams audio -> endSilence -> activityEnd
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0.75, 16)));
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0.15, 480)));
+    await until(() => createdSessions.length === 1 && createdSessions[0]!.activityStarts === 1);
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0, 800)));
+    await until(() => createdSessions[0]!.activityEnds === 1);
+
+    // 2. Model calls run_friday_command for fastpath AND for Coordinator
+    createdSessions[0]!.handlers.onToolCall?.([
+      { id: 'fc-fast', name: 'run_friday_command', args: { command: '打开尼特利鱼缸灯' } },
+      { id: 'fc-main', name: 'run_friday_command', args: { command: '帮我规划周末计划' } },
+    ]);
+
+    await until(() => createdSessions[0]!.toolResponses.length === 2);
+    const allToolResps = createdSessions[0]!.toolResponses.flat();
+    const fastResp = allToolResps.find((r) => r.id === 'fc-fast')!;
+    const mainResp = allToolResps.find((r) => r.id === 'fc-main')!;
+    assert.equal(fastResp.scheduling, 'WHEN_IDLE');
+    assert.equal(fastResp.response.result, '已打开尼特利鱼缸灯。');
+    assert.equal(mainResp.scheduling, 'WHEN_IDLE');
+    assert.equal(mainResp.response.ok, true);
+    assert.ok(String(mainResp.response.result).length > 0);
+
+    // 3. Model replies with PCM audio + transcript -> completes -> idle hangup -> ZERO legacy mibrain TTS
+    createdSessions[0]!.handlers.onInputTranscription?.('打开鱼缸灯顺便规划周末');
+    createdSessions[0]!.handlers.onOutputTranscription?.('灯已打开，周末建议去公园散步。');
+    createdSessions[0]!.handlers.onAudioChunk?.(Buffer.alloc(2400, 7));
+    createdSessions[0]!.handlers.onTurnComplete?.();
+
+    await until(() => createdSessions[0]!.closed);
+    assert.equal(createdPlayers[0]!.chunks.length, 1);
+    assert.equal(
+      sshCalls.some((c) => c.includes('text_to_speech')),
+      false,
+      'Live call turns & tool commands must NOT trigger legacy mibrain text_to_speech',
+    );
+    const msgs = coordinator.store.conversation.history(undefined, 20).items;
+    assert.equal(msgs.some((m) => m.text.includes('灯已打开，周末建议去公园散步')), true);
+
+    // 4. Fallback check: if handshake fails, seamlessly falls back to standard ASR + legacy TTS
+    await delay(40);
+    handshakeShouldSucceed = false;
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0.75, 16)));
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0.15, 480)));
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0, 800)));
+
+    await until(() => sshCalls.some((c) => c.includes('text_to_speech') && c.includes('查询今日天气')));
+  } finally {
+    await coordinator.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('OnlineHexBeamformer.setPreferredAzimuth locks output sector while reporting unconstrained dominantAzimuthDeg', () => {
+  const sampleRate = 16_000;
+  const speed = 343;
+  const synthesizeArray = (azDeg: number, amp: number, len = 640): Float32Array[] => {
+    const rad = (azDeg * Math.PI) / 180;
+    const cosT = Math.cos(rad);
+    const sinT = Math.sin(rad);
+    return LX06_HEX_MIC_COORDS.map(([xm, ym]) => {
+      const tau = (xm * cosT + ym * sinT) / speed;
+      const out = new Float32Array(len);
+      for (let i = 0; i < len; i++) {
+        const t = i / sampleRate + tau;
+        out[i] = amp * (0.55 * Math.sin(2 * Math.PI * 1950 * t) + 0.45 * Math.sin(2 * Math.PI * 3400 * t));
+      }
+      return out;
+    });
+  };
+
+  const bf = new OnlineHexBeamformer(sampleRate);
+  bf.setPreferredAzimuth(0, 45);
+
+  // Feed 0 deg first, then a stronger 180 deg interfering source
+  let lastRes = bf.process(synthesizeArray(0, 0.08));
+  for (let k = 0; k < 5; k++) {
+    lastRes = bf.process(synthesizeArray(180, 0.40));
+  }
+
+  assert.ok(
+    circularAzimuthDiffDeg(lastRes.azimuthDeg, 0) <= 45,
+    `Locked beam azimuthDeg (${lastRes.azimuthDeg}) must stay within 0±45°`,
+  );
+  assert.ok(
+    circularAzimuthDiffDeg(lastRes.dominantAzimuthDeg, 180) <= 45,
+    `Unconstrained dominantAzimuthDeg (${lastRes.dominantAzimuthDeg}) should track the loud 180° interferer`,
+  );
+});

@@ -903,6 +903,8 @@ export class OnlineHexBeamformer {
   private readonly beamRmsBuf = new Float64Array(ONLINE_BEAM_ANGLES_DEG.length);
   private readonly beamSnrBuf = new Float64Array(ONLINE_BEAM_ANGLES_DEG.length);
   private activeBeam = 0;
+  private preferredAzimuthDeg: number | undefined;
+  private preferredToleranceDeg = 45;
 
   private paddedMics: Float32Array[] = [];
   private beamOutputs: Float32Array[] = [];
@@ -961,6 +963,18 @@ export class OnlineHexBeamformer {
     this.beamRmsBuf.fill(0);
     this.beamSnrBuf.fill(0);
     this.activeBeam = 0;
+    this.preferredAzimuthDeg = undefined;
+  }
+
+  /** Lock beam selection to an azimuth sector (e.g. waking speaker DOA ±45°) or clear with `undefined`. */
+  setPreferredAzimuth(azimuthDeg?: number, toleranceDeg = 45): void {
+    if (azimuthDeg === undefined || !Number.isFinite(azimuthDeg)) {
+      this.preferredAzimuthDeg = undefined;
+      return;
+    }
+    const normalized = ((azimuthDeg % 360) + 360) % 360;
+    this.preferredAzimuthDeg = normalized;
+    this.preferredToleranceDeg = Math.max(15, Math.min(180, toleranceDeg));
   }
 
   getActiveBeam(): number {
@@ -1042,13 +1056,20 @@ export class OnlineHexBeamformer {
     return out;
   }
 
-  process(mics: readonly Float32Array[]): { samples: Float32Array; activeBeam: number; azimuthDeg: number } {
+  process(mics: readonly Float32Array[]): {
+    samples: Float32Array;
+    activeBeam: number;
+    azimuthDeg: number;
+    dominantAzimuthDeg: number;
+  } {
     const numSamples = mics[0]?.length ?? 0;
+    const activeDeg = ONLINE_BEAM_ANGLES_DEG[this.activeBeam] ?? 0;
     if (numSamples === 0 || mics.length === 0) {
       return {
         samples: new Float32Array(0),
         activeBeam: this.activeBeam,
-        azimuthDeg: ONLINE_BEAM_ANGLES_DEG[this.activeBeam] ?? 0,
+        azimuthDeg: activeDeg,
+        dominantAzimuthDeg: activeDeg,
       };
     }
 
@@ -1057,7 +1078,8 @@ export class OnlineHexBeamformer {
       return {
         samples: new Float32Array(mics[0]!),
         activeBeam: this.activeBeam,
-        azimuthDeg: ONLINE_BEAM_ANGLES_DEG[this.activeBeam] ?? 0,
+        azimuthDeg: activeDeg,
+        dominantAzimuthDeg: activeDeg,
       };
     }
 
@@ -1088,7 +1110,8 @@ export class OnlineHexBeamformer {
       return {
         samples: new Float32Array(mics[0]!),
         activeBeam: this.activeBeam,
-        azimuthDeg: ONLINE_BEAM_ANGLES_DEG[this.activeBeam] ?? 0,
+        azimuthDeg: activeDeg,
+        dominantAzimuthDeg: activeDeg,
       };
     }
 
@@ -1152,23 +1175,59 @@ export class OnlineHexBeamformer {
     // so an artificially tiny noise floor cannot boost an off-target beam's SNR.
     const medAmb = medianNumber(Array.from(this.beamAmbientRms));
     const ambFloor = Math.max(0.00012, medAmb * 0.85);
-    let bestBeam = 0;
-    let bestSnr = -1;
+    let dominantBeam = 0;
+    let dominantSnr = -1;
     for (let b = 0; b < ONLINE_BEAM_ANGLES_DEG.length; b++) {
       const snr = this.beamRmsBuf[b]! / Math.max(ambFloor, this.beamAmbientRms[b]!);
       this.beamSnrBuf[b] = snr;
-      if (snr > bestSnr) {
-        bestSnr = snr;
-        bestBeam = b;
+      if (snr > dominantSnr) {
+        dominantSnr = snr;
+        dominantBeam = b;
+      }
+    }
+    const dominantAzimuthDeg = ONLINE_BEAM_ANGLES_DEG[dominantBeam] ?? 0;
+
+    let bestBeam = dominantBeam;
+    let bestSnr = dominantSnr;
+    let allowedBeamSet: Set<number> | undefined;
+    if (this.preferredAzimuthDeg !== undefined) {
+      allowedBeamSet = new Set<number>();
+      let closestBeam = 0;
+      let closestDiff = 360;
+      for (let b = 0; b < ONLINE_BEAM_ANGLES_DEG.length; b++) {
+        const diff = circularAzimuthDiffDeg(ONLINE_BEAM_ANGLES_DEG[b]!, this.preferredAzimuthDeg);
+        if (diff < closestDiff) {
+          closestDiff = diff;
+          closestBeam = b;
+        }
+        if (diff <= this.preferredToleranceDeg + 1e-6) {
+          allowedBeamSet.add(b);
+        }
+      }
+      if (allowedBeamSet.size === 0) {
+        allowedBeamSet.add(closestBeam);
+      }
+      bestBeam = -1;
+      bestSnr = -1;
+      for (const b of allowedBeamSet) {
+        const snr = this.beamSnrBuf[b]!;
+        if (snr > bestSnr) {
+          bestSnr = snr;
+          bestBeam = b;
+        }
+      }
+      if (bestBeam < 0) {
+        bestBeam = closestBeam;
+        bestSnr = this.beamSnrBuf[closestBeam] ?? 0;
       }
     }
 
     const prevBeam = this.activeBeam;
+    const prevAllowed = !allowedBeamSet || allowedBeamSet.has(prevBeam);
     const prevSnr = this.beamSnrBuf[prevBeam] ?? 0;
     if (
       bestBeam !== prevBeam
-      && bestSnr >= 1.25
-      && bestSnr > prevSnr * 1.08
+      && (!prevAllowed || (bestSnr >= 1.25 && bestSnr > prevSnr * 1.08))
     ) {
       this.activeBeam = bestBeam;
       const prevArr = this.beamOutputs[prevBeam]!;
@@ -1183,6 +1242,7 @@ export class OnlineHexBeamformer {
         samples: out,
         activeBeam: bestBeam,
         azimuthDeg: ONLINE_BEAM_ANGLES_DEG[bestBeam]!,
+        dominantAzimuthDeg,
       };
     }
 
@@ -1190,6 +1250,7 @@ export class OnlineHexBeamformer {
       samples: new Float32Array(this.beamOutputs[this.activeBeam]!),
       activeBeam: this.activeBeam,
       azimuthDeg: ONLINE_BEAM_ANGLES_DEG[this.activeBeam] ?? 0,
+      dominantAzimuthDeg,
     };
   }
 }
@@ -1201,7 +1262,7 @@ export interface HexBeamformOptions {
   excludeMinSepDeg?: number;
 }
 
-function circularAzimuthDiffDeg(a: number, b: number): number {
+export function circularAzimuthDiffDeg(a: number, b: number): number {
   return Math.abs(((a - b + 540) % 360) - 180);
 }
 
