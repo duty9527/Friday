@@ -906,3 +906,108 @@ test('XiaoaiLivePcmPlayer pre-buffers small chunks and flushes cleanly on thresh
 
   player.close();
 });
+
+test('XiaoaiLiveCallController resolves barge_in vs turnComplete race cleanly without deadlock, protects noisy-room counter, and filters silence markers', async () => {
+  // 1. In-flight async barge_in verification finishes AFTER turnComplete -> transitions to listening_idle and arms idle timeout
+  const s1 = new MockLiveCallSession();
+  const p1 = new MockLivePlayer();
+  const ended1: string[] = [];
+  const transcripts1: Array<{ userText: string; assistantText: string }> = [];
+  let resolveAsyncVerify!: (val: { matched: boolean; score: number; threshold: number; reason?: string }) => void;
+
+  const c1 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s1,
+    player: p1,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({ matched: false, score: 0.2, threshold: 0.38, reason: 'below_threshold' }),
+      verifyUtteranceAsync: () => new Promise((resolve) => {
+        resolveAsyncVerify = resolve;
+      }),
+    },
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 80,
+    idleHangupTimeoutMs: 120,
+    initialWaitTimeoutMs: 2_000,
+    noisyRoomRejectLimit: 2,
+    noisyRoomGraceMs: 40,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onTurnTranscript: (ev) => {
+      transcripts1.push({ userText: ev.userText, assistantText: ev.assistantText });
+    },
+    onEnded: (r) => ended1.push(r),
+  });
+
+  c1.seedInitialTurn({ initialText: '测试一轮' });
+  s1.handlers.onAudioChunk?.(Buffer.alloc(2400, 1));
+  assert.equal(c1.getState(), 'model_responding');
+
+  // Trigger in-flight async barge_in verification during playback
+  for (let i = 0; i < 3; i++) {
+    c1.pushFrame(makeSamples(0.3, 640), { refRms: 0.01 });
+  }
+  assert.equal(c1.getState(), 'verifying_speech');
+
+  // Now turn completes while async barge_in check is still pending
+  s1.handlers.onInputTranscription?.('我也不换其他表');
+  s1.handlers.onOutputTranscription?.('<no speech>{pause}');
+  s1.handlers.onTurnComplete?.();
+  await delay(15);
+  assert.equal(p1.isPlaying(), false);
+  // Proactive silence marker turn must NOT be recorded
+  assert.equal(transcripts1.length, 0);
+
+  // Now async barge_in verification settles with failure -> must restore to listening_idle (not model_responding) and idle timeout must fire
+  resolveAsyncVerify({ matched: false, score: 0.21, threshold: 0.38, reason: 'below_threshold' });
+  await until(() => c1.getState() === 'listening_idle', 500);
+  await until(() => ended1.length === 1, 500);
+  assert.equal(ended1[0], 'idle_timeout');
+
+  // 2. Stale buffering (!verifyInFlight) barge_in aborted when turnComplete arrives + barge_in rejects don't pre-trip noisy-room breaker
+  const s2 = new MockLiveCallSession();
+  const p2 = new MockLivePlayer();
+  const ended2: string[] = [];
+  const c2 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s2,
+    player: p2,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({ matched: false, score: 0.22, threshold: 0.38, reason: 'below_threshold' }),
+    },
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 200, // 3200 samples so 640-sample push stays buffering (!verifyInFlight)
+    idleHangupTimeoutMs: 400,
+    initialWaitTimeoutMs: 2_000,
+    noisyRoomRejectLimit: 2,
+    noisyRoomGraceMs: 40,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onEnded: (r) => ended2.push(r),
+  });
+
+  c2.seedInitialTurn({ initialText: '再测一轮' });
+  s2.handlers.onAudioChunk?.(Buffer.alloc(2400, 1));
+  // Complete 1 sync barge_in rejection -> must NOT increment idle consecutiveRejects
+  for (let i = 0; i < 6; i++) {
+    c2.pushFrame(makeSamples(0.3, 640), { refRms: 0.01 });
+  }
+  await until(() => c2.getState() === 'model_responding');
+
+  // Start another partial barge_in buffer (stays !verifyInFlight), then turnComplete fires
+  c2.pushFrame(makeSamples(0.3, 640), { refRms: 0.01 });
+  assert.equal(c2.getState(), 'verifying_speech');
+  s2.handlers.onTurnComplete?.();
+  await until(() => c2.getState() === 'listening_idle', 500);
+
+  // Single idle rejection must NOT trip noisyRoomRejectLimit=2 (if barge_in hadn't been isolated, 1 idle reject would shrink to 40ms)
+  for (let i = 0; i < 6; i++) {
+    c2.pushFrame(makeSamples(0.3, 640));
+  }
+  await until(() => c2.getState() === 'listening_idle');
+  await delay(90);
+  assert.equal(ended2.length, 0, 'Prior barge_in rejects must not lower threshold to trip noisy-room breaker on 1st idle reject');
+  c2.close('test_done');
+});

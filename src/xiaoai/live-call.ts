@@ -893,9 +893,15 @@ export class XiaoaiLiveCallController {
 
   private flushTurnTranscript(): void {
     const userText = this.currentTurnUserText.trim();
-    const assistantText = this.currentTurnAssistantText.trim();
+    const rawAssistantText = this.currentTurnAssistantText.trim();
     this.currentTurnUserText = '';
     this.currentTurnAssistantText = '';
+    const silenceMarkerRe = /(?:<no\s+speech>|\{pause\}|\[no\s+speech\])/gi;
+    const hadSilenceMarker = silenceMarkerRe.test(rawAssistantText);
+    const assistantText = hadSilenceMarker
+      ? rawAssistantText.replace(silenceMarkerRe, '').trim()
+      : rawAssistantText;
+    if (hadSilenceMarker && !assistantText) return;
     if (!userText && !assistantText) return;
     void Promise.resolve(
       this.onTurnTranscript?.({
@@ -920,7 +926,24 @@ export class XiaoaiLiveCallController {
       return;
     }
 
+    if (this.state === 'verifying_speech' && this.verifyOrigin === 'barge_in' && !this.verifyInFlight) {
+      this.verifyEpoch++;
+      this.verifyPreRoll = [];
+      this.verifyChunks = [];
+      this.verifySamples = 0;
+      this.preRollChunks = [];
+      this.preRollSamples = 0;
+      this.consecutiveRejects = 0;
+      this.state = 'listening_idle';
+      this.setPhase('listening');
+      if (this.inFlightToolCalls === 0) {
+        this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
+      }
+      return;
+    }
+
     if (this.state === 'model_responding') {
+      this.consecutiveRejects = 0;
       this.state = 'listening_idle';
       this.setPhase('listening');
       if (this.inFlightToolCalls === 0) {
@@ -1165,6 +1188,23 @@ export class XiaoaiLiveCallController {
       : gate.verifyUtterance(params);
   }
 
+  private restoreAfterVerifyFailure(origin: 'idle' | 'barge_in'): void {
+    if (this.closed) return;
+    if (origin === 'barge_in' && (this.turnInFlight || this.player.isPlaying() || this.inFlightToolCalls > 0)) {
+      this.state = 'model_responding';
+      return;
+    }
+    if (this.pendingEndCall && this.inFlightToolCalls === 0) {
+      this.close('model_end_call');
+      return;
+    }
+    this.state = 'listening_idle';
+    this.setPhase('listening');
+    if (!this.idleTimer && this.inFlightToolCalls === 0) {
+      this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
+    }
+  }
+
   private async runSpeechVerification(
     epoch: number,
     origin: 'idle' | 'barge_in',
@@ -1219,19 +1259,23 @@ export class XiaoaiLiveCallController {
           this.log(
             `${origin === 'barge_in' ? '插话' : '闲时'}音频过短/提取失败，跳过本轮判拒 (reason=${verdict.reason}, samples=${candidate.length})`,
           );
-          this.state = origin === 'barge_in' ? 'model_responding' : 'listening_idle';
+          this.restoreAfterVerifyFailure(origin);
+          return;
+        }
+
+        if (origin === 'barge_in') {
+          this.log(
+            `插话声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)})`,
+          );
+          this.restoreAfterVerifyFailure('barge_in');
           return;
         }
 
         this.consecutiveRejects++;
         this.log(
-          `${origin === 'barge_in' ? '插话' : '闲时'}声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects})`,
+          `闲时声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects})`,
         );
 
-        if (origin === 'barge_in') {
-          this.state = 'model_responding';
-          return;
-        }
         this.state = 'listening_idle';
         if (this.consecutiveRejects >= this.noisyRoomRejectLimit) {
           this.clampIdleTimerForNoisyRoom();
@@ -1257,7 +1301,7 @@ export class XiaoaiLiveCallController {
         this.verifyChunks = [];
         this.verifySamples = 0;
         if (this.state === 'verifying_speech') {
-          this.state = origin === 'barge_in' ? 'model_responding' : 'listening_idle';
+          this.restoreAfterVerifyFailure(origin);
         }
       }
       this.log(`声纹校验异常: ${err instanceof Error ? err.message : String(err)}`);
@@ -1365,8 +1409,8 @@ export class XiaoaiLiveCallController {
 
     if (playbackActive) {
       const dynamicEchoFloor = this.vad
-        ? Math.max(this.ambientRms * 2.2, refRms * 0.035)
-        : Math.max(this.speechRmsThreshold, this.ambientRms * 2.2, refRms * 0.035);
+        ? Math.max(this.ambientRms * 2.8, refRms * 0.12)
+        : Math.max(this.speechRmsThreshold, this.ambientRms * 2.8, refRms * 0.12);
       const doaMismatch =
         this.wakeDoa !== undefined
         && meta?.dominantAzimuthDeg !== undefined
