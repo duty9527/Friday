@@ -1011,3 +1011,119 @@ test('XiaoaiLiveCallController resolves barge_in vs turnComplete race cleanly wi
   assert.equal(ended2.length, 0, 'Prior barge_in rejects must not lower threshold to trip noisy-room breaker on 1st idle reject');
   c2.close('test_done');
 });
+
+test('XiaoaiLiveCallController progressively extends borderline 500ms idle speech to ~950ms, merges toolCall transcripts, and allows 0.38 default barge-in', async () => {
+  // 1. Progressive 500ms -> 950ms extension on borderline score (0.21 -> 0.42 on longer window)
+  const s1 = new MockLiveCallSession();
+  const p1 = new MockLivePlayer();
+  const callLengths: number[] = [];
+
+  const c1 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s1,
+    player: p1,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: (params) => {
+        callLengths.push(params.samples.length);
+        const pass = params.samples.length >= 14_000;
+        return {
+          matched: pass,
+          score: pass ? 0.42 : 0.21,
+          threshold: 0.38,
+          reason: pass ? undefined : 'below_threshold',
+          ...(pass ? { speaker: { id: 'owner-1', name: '主人', role: 'owner' as const, score: 0.42 } } : {}),
+        };
+      },
+    },
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 500, // 8000 samples -> verifyExtendedSamples = 15200
+    initialWaitTimeoutMs: 2_000,
+    idleHangupTimeoutMs: 2_000,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  c1.seedInitialTurn();
+  // Push 500ms (5 x 1600) -> borderline 0.21 triggers extension without dropping audio or streaming prematurely
+  for (let i = 0; i < 5; i++) {
+    c1.pushFrame(makeSamples(0.25, 1600));
+  }
+  await until(() => callLengths.length === 1);
+  assert.equal(c1.getState(), 'verifying_speech');
+  assert.equal(s1.activityStarts, 0);
+
+  // Push another 450ms (5 x 1600 -> 16000 >= 15200) -> second check passes with full accumulated utterance
+  for (let i = 0; i < 5; i++) {
+    c1.pushFrame(makeSamples(0.25, 1600));
+  }
+  await until(() => c1.getState() === 'streaming_user', 500);
+  assert.equal(callLengths.length, 2);
+  assert.ok(callLengths[1]! >= 15_200, `Expected extended verify length >= 15200, got ${callLengths[1]}`);
+  assert.equal(s1.activityStarts, 1);
+  assert.ok(Buffer.concat(s1.audioPackets).length >= 15_200 * 2, 'Entire accumulated utterance must be sent without head clipping');
+  c1.close('test_done');
+
+  // 2. handleTurnComplete during inFlightToolCalls stays in model_responding and merges transcript into one turn + default 0.34 barge-in accepts 0.38
+  const s2 = new MockLiveCallSession();
+  const p2 = new MockLivePlayer();
+  const transcripts2: Array<{ userText: string; assistantText: string }> = [];
+  let resolveTool!: (val: { ok: boolean; result: string }) => void;
+
+  const c2 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s2,
+    player: p2,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({
+        matched: true,
+        score: 0.38,
+        threshold: 0.38,
+        speaker: { id: 'owner-1', name: '主人', role: 'owner' as const, score: 0.38 },
+      }),
+    },
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 80,
+    initialWaitTimeoutMs: 2_000,
+    idleHangupTimeoutMs: 2_000,
+    onRunCommand: () => new Promise((resolve) => {
+      resolveTool = resolve;
+    }),
+    onTurnTranscript: (ev) => {
+      transcripts2.push({ userText: ev.userText, assistantText: ev.assistantText });
+    },
+  });
+
+  c2.seedInitialTurn({ initialText: '把小鱼缸的灯关掉' });
+  assert.equal(c2.getState(), 'model_responding');
+
+  // Model issues tool call and signals turnComplete while tool is still running
+  s2.handlers.onToolCall?.([{ id: 'tool-1', name: 'run_friday_command', args: { command: '关掉小鱼缸灯' } }]);
+  s2.handlers.onTurnComplete?.();
+  await delay(20);
+  assert.equal(c2.getState(), 'model_responding', 'Must stay in model_responding while tool call is in-flight');
+  assert.equal(transcripts2.length, 0, 'Must defer transcript flush until post-tool response finishes');
+
+  // Tool finishes -> model speaks confirmation -> turnComplete flushes ONE combined turn
+  resolveTool({ ok: true, result: '已关闭客厅小鱼缸灯' });
+  await until(() => s2.toolResponses.length === 1);
+  s2.handlers.onOutputTranscription?.('好的，已经为您把小鱼缸的灯关掉了。');
+  s2.handlers.onAudioChunk?.(Buffer.alloc(3200, 2));
+  s2.handlers.onTurnComplete?.();
+  await until(() => c2.getState() === 'listening_idle', 500);
+  assert.equal(transcripts2.length, 1);
+  assert.equal(transcripts2[0]!.userText, '把小鱼缸的灯关掉');
+  assert.equal(transcripts2[0]!.assistantText, '好的，已经为您把小鱼缸的灯关掉了。');
+
+  // Default bargeInMinThreshold=0.34 accepts owner voiceprint at score=0.38 during playback
+  s2.handlers.onAudioChunk?.(Buffer.alloc(3200, 3));
+  assert.equal(p2.isPlaying(), true);
+  for (let i = 0; i < 3; i++) {
+    c2.pushFrame(makeSamples(0.3, 640), { refRms: 0.01 });
+  }
+  await until(() => p2.interruptCount === 1 && c2.getState() === 'streaming_user', 500);
+  assert.equal(s2.activityStarts, 1);
+  c2.close('test_done');
+});

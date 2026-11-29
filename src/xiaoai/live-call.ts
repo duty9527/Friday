@@ -606,6 +606,7 @@ export class XiaoaiLiveCallController {
   private readonly maxCallDurationMs: number;
   private readonly maxNoOwnerActivityMs: number;
   private readonly verifyBufferSamples: number;
+  private readonly verifyExtendedSamples: number;
   private readonly endSilenceSamples: number;
   private readonly maxUtteranceSamples: number;
   private readonly preRollSamplesLimit: number;
@@ -634,6 +635,9 @@ export class XiaoaiLiveCallController {
   private verifyPreRoll: Float32Array[] = [];
   private verifyChunks: Float32Array[] = [];
   private verifySamples = 0;
+  private verifyExtended = false;
+  private verifySilenceSamples = 0;
+  private verifyLastDoa?: number;
   private verifyInFlight = false;
   private verifyTriggeredRefRms = 0;
 
@@ -680,17 +684,18 @@ export class XiaoaiLiveCallController {
 
     this.initialWaitTimeoutMs = options.initialWaitTimeoutMs ?? 7_000;
     this.idleHangupTimeoutMs = options.idleHangupTimeoutMs ?? 10_000;
-    this.noisyRoomRejectLimit = Math.max(1, options.noisyRoomRejectLimit ?? 2);
-    this.noisyRoomGraceMs = options.noisyRoomGraceMs ?? 2_500;
+    this.noisyRoomRejectLimit = Math.max(1, options.noisyRoomRejectLimit ?? 4);
+    this.noisyRoomGraceMs = options.noisyRoomGraceMs ?? 3_500;
     this.maxCallDurationMs = options.maxCallDurationMs
       ?? resolveEnvMs('FRIDAY_XIAOAI_LIVE_MAX_DURATION_MS', 180_000, 15_000, 900_000);
     this.maxNoOwnerActivityMs = options.maxNoOwnerActivityMs ?? 60_000;
     this.verifyBufferSamples = msToSamples(options.verifyBufferMs ?? 500);
+    this.verifyExtendedSamples = Math.round(this.verifyBufferSamples * 1.9);
     this.endSilenceSamples = msToSamples(options.endSilenceMs ?? 700);
     this.maxUtteranceSamples = msToSamples(options.maxUtteranceMs ?? 12_000);
     this.preRollSamplesLimit = msToSamples(200);
     this.responseTimeoutMs = options.responseTimeoutMs ?? 12_000;
-    this.bargeInMinThreshold = options.bargeInMinThreshold ?? 0.40;
+    this.bargeInMinThreshold = options.bargeInMinThreshold ?? 0.34;
     this.lockedAzimuthToleranceDeg = options.lockedAzimuthToleranceDeg ?? 60;
     this.midStreamCheckIntervalSamples = msToSamples(options.midStreamCheckIntervalMs ?? 1_200);
     this.midStreamWindowSamples = msToSamples(1_000);
@@ -912,33 +917,42 @@ export class XiaoaiLiveCallController {
     ).catch(() => {});
   }
 
+  private clearVerifyBuffers(): void {
+    this.verifyInFlight = false;
+    this.verifyPreRoll = [];
+    this.verifyChunks = [];
+    this.verifySamples = 0;
+    this.verifyExtended = false;
+    this.verifySilenceSamples = 0;
+    this.verifyLastDoa = undefined;
+    this.preRollChunks = [];
+    this.preRollSamples = 0;
+  }
+
   private async handleTurnComplete(): Promise<void> {
     if (this.closed) return;
     await this.player.finishTurn();
     if (this.closed) return;
 
     this.turnInFlight = false;
+    if (this.inFlightToolCalls > 0) {
+      return;
+    }
     this.flushTurnTranscript();
     if (this.closed) return;
 
-    if (this.pendingEndCall && this.inFlightToolCalls === 0) {
+    if (this.pendingEndCall) {
       this.close('model_end_call');
       return;
     }
 
     if (this.state === 'verifying_speech' && this.verifyOrigin === 'barge_in' && !this.verifyInFlight) {
       this.verifyEpoch++;
-      this.verifyPreRoll = [];
-      this.verifyChunks = [];
-      this.verifySamples = 0;
-      this.preRollChunks = [];
-      this.preRollSamples = 0;
+      this.clearVerifyBuffers();
       this.consecutiveRejects = 0;
       this.state = 'listening_idle';
       this.setPhase('listening');
-      if (this.inFlightToolCalls === 0) {
-        this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
-      }
+      this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
       return;
     }
 
@@ -946,9 +960,7 @@ export class XiaoaiLiveCallController {
       this.consecutiveRejects = 0;
       this.state = 'listening_idle';
       this.setPhase('listening');
-      if (this.inFlightToolCalls === 0) {
-        this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
-      }
+      this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
     }
   }
 
@@ -1140,10 +1152,7 @@ export class XiaoaiLiveCallController {
   private finishUserStreaming(reason: string): void {
     if (this.closed || this.state !== 'streaming_user') return;
     this.verifyEpoch++;
-    this.verifyInFlight = false;
-    this.verifyChunks = [];
-    this.verifyPreRoll = [];
-    this.verifySamples = 0;
+    this.clearVerifyBuffers();
     const rem = this.encoder.flushRemaining();
     if (rem && rem.length > 0) {
       this.session.sendAudioPcm16(rem);
@@ -1248,16 +1257,32 @@ export class XiaoaiLiveCallController {
       }
 
       if (!passed) {
-        this.verifyInFlight = false;
-        this.verifyPreRoll = [];
-        this.verifyChunks = [];
-        this.verifySamples = 0;
-        this.preRollChunks = [];
-        this.preRollSamples = 0;
+        const minExtendableSamples = Math.round(this.sampleRate * 0.25);
+        if (
+          origin === 'idle'
+          && !this.verifyExtended
+          && verdict.reason !== 'too_short'
+          && verdict.reason !== 'extract_failed'
+          && verdict.score >= 0.18
+          && this.verifyBufferSamples >= minExtendableSamples
+        ) {
+          this.verifyExtended = true;
+          if (this.verifySamples >= this.verifyExtendedSamples) {
+            const nextEpoch = ++this.verifyEpoch;
+            void this.runSpeechVerification(nextEpoch, origin, refRmsAtTrigger);
+            return;
+          }
+          this.verifyInFlight = false;
+          return;
+        }
+
+        const candRms = computeRms(candidate);
+        const lastDoa = this.verifyLastDoa;
+        this.clearVerifyBuffers();
 
         if (verdict.reason === 'too_short' || verdict.reason === 'extract_failed') {
           this.log(
-            `${origin === 'barge_in' ? '插话' : '闲时'}音频过短/提取失败，跳过本轮判拒 (reason=${verdict.reason}, samples=${candidate.length})`,
+            `${origin === 'barge_in' ? '插话' : '闲时'}音频过短/提取失败，跳过本轮判拒 (reason=${verdict.reason}, samples=${candidate.length}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
           );
           this.restoreAfterVerifyFailure(origin);
           return;
@@ -1265,7 +1290,7 @@ export class XiaoaiLiveCallController {
 
         if (origin === 'barge_in') {
           this.log(
-            `插话声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)})`,
+            `插话声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
           );
           this.restoreAfterVerifyFailure('barge_in');
           return;
@@ -1273,7 +1298,7 @@ export class XiaoaiLiveCallController {
 
         this.consecutiveRejects++;
         this.log(
-          `闲时声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects})`,
+          `闲时声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
         );
 
         this.state = 'listening_idle';
@@ -1287,19 +1312,11 @@ export class XiaoaiLiveCallController {
         this.activeSpeaker = verdict.speaker;
       }
       const chunksToSend = [...this.verifyPreRoll, ...this.verifyChunks];
-      this.verifyInFlight = false;
-      this.verifyPreRoll = [];
-      this.verifyChunks = [];
-      this.verifySamples = 0;
-      this.preRollChunks = [];
-      this.preRollSamples = 0;
+      this.clearVerifyBuffers();
       this.beginUserStreaming(chunksToSend, origin === 'barge_in');
     } catch (err) {
       if (this.verifyEpoch === epoch) {
-        this.verifyInFlight = false;
-        this.verifyPreRoll = [];
-        this.verifyChunks = [];
-        this.verifySamples = 0;
+        this.clearVerifyBuffers();
         if (this.state === 'verifying_speech') {
           this.restoreAfterVerifyFailure(origin);
         }
@@ -1359,15 +1376,25 @@ export class XiaoaiLiveCallController {
     const gateEnforced = this.isSpeakerGateEnforced();
 
     if (this.state === 'verifying_speech') {
+      if (meta?.dominantAzimuthDeg !== undefined) {
+        this.verifyLastDoa = meta.dominantAzimuthDeg;
+      }
+      if (isSpeech) {
+        this.verifySilenceSamples = 0;
+      } else {
+        this.verifySilenceSamples += samples.length;
+      }
       if (!this.verifyInFlight) {
         this.verifyChunks.push(samples);
         this.verifySamples += samples.length;
-        if (this.verifySamples >= this.verifyBufferSamples) {
+        const targetSamples = this.verifyExtended ? this.verifyExtendedSamples : this.verifyBufferSamples;
+        const silenceCutoff = this.verifyExtended && this.verifySilenceSamples >= Math.round(this.sampleRate * 0.25);
+        if (this.verifySamples >= targetSamples || silenceCutoff) {
           this.verifyInFlight = true;
           const epoch = ++this.verifyEpoch;
           void this.runSpeechVerification(epoch, this.verifyOrigin, this.verifyTriggeredRefRms);
         }
-      } else if (this.verifySamples < Math.round(this.sampleRate * 0.9)) {
+      } else if (this.verifySamples < Math.round(this.sampleRate * 1.2)) {
         this.verifyChunks.push(samples);
         this.verifySamples += samples.length;
       }
@@ -1391,10 +1418,12 @@ export class XiaoaiLiveCallController {
         && this.streamingSamples >= this.midStreamCheckIntervalSamples
         && this.streamingSamples - this.lastMidCheckSamples >= this.midStreamCheckIntervalSamples
       ) {
-        this.midCheckInFlight = true;
-        this.lastMidCheckSamples = this.streamingSamples;
         const tail = concatTrailing(this.streamingChunks, this.midStreamWindowSamples);
-        void this.runMidStreamCheck(this.verifyEpoch, tail);
+        if (computeRms(tail) >= Math.max(0.0005, this.ambientRms * 1.6)) {
+          this.midCheckInFlight = true;
+          this.lastMidCheckSamples = this.streamingSamples;
+          void this.runMidStreamCheck(this.verifyEpoch, tail);
+        }
       }
 
       if (this.streamingSilenceSamples >= this.endSilenceSamples) {
@@ -1450,6 +1479,9 @@ export class XiaoaiLiveCallController {
       this.verifyPreRoll = [...this.preRollChunks];
       this.verifyChunks = [samples];
       this.verifySamples = samples.length;
+      this.verifyExtended = false;
+      this.verifySilenceSamples = 0;
+      this.verifyLastDoa = meta?.dominantAzimuthDeg;
       this.verifyInFlight = false;
       this.preRollChunks = [];
       this.preRollSamples = 0;
@@ -1489,6 +1521,9 @@ export class XiaoaiLiveCallController {
     this.verifyPreRoll = [...this.preRollChunks];
     this.verifyChunks = [samples];
     this.verifySamples = samples.length;
+    this.verifyExtended = false;
+    this.verifySilenceSamples = 0;
+    this.verifyLastDoa = meta?.dominantAzimuthDeg;
     this.verifyInFlight = false;
     this.preRollChunks = [];
     this.preRollSamples = 0;
