@@ -1,2 +1,5 @@
-# Lakala CS80 (Quectel EC600U 2c7c:0901) — QDC1 usbfs access (Manjaro/Arch wheel + uaccess)
-SUBSYSTEM=="usb", ATTR{idVendor}=="2c7c", ATTR{idProduct}=="0901", MODE="0660", GROUP="wheel", TAG+="uaccess"
+# Lakala CS80 (Quectel EC600U 2c7c:0901 & download mode 0525:a4a7) — QDC1 usbfs + AT/download tty access + ModemManager ignore
+SUBSYSTEM=="usb", ATTR{idVendor}=="2c7c", ATTR{idProduct}=="0901", MODE="0660", GROUP="wheel", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0901", MODE="0660", GROUP="wheel", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0525", ATTR{idProduct}=="a4a7", MODE="0660", GROUP="wheel", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0525", ATTRS{idProduct}=="a4a7", MODE="0660", GROUP="wheel", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
