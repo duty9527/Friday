@@ -13,7 +13,7 @@ import type { XiaoaiSshTarget } from './ssh.js';
 import { isXiaoaiSilenceCommand, stripTrailingPunctuation } from './utterance-utils.js';
 
 export const DEFAULT_GEMINI_LIVE_CALL_MODEL = 'gemini-3.8-live';
-export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'Aoede';
+export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'zh-cn-techagent-1';
 const LIVE_CALL_INPUT_SAMPLE_RATE = 16_000;
 const MAX_PRE_SETUP_AUDIO_QUEUE = 150;
 
@@ -481,6 +481,7 @@ export interface LiveCallSpeakerGateLike {
     speaker?: XiaoaiMatchedSpeaker;
     score: number;
     threshold: number;
+    reason?: string;
     samples?: Float32Array;
     trimmed?: boolean;
   };
@@ -496,6 +497,7 @@ export interface LiveCallSpeakerGateLike {
     speaker?: XiaoaiMatchedSpeaker;
     score: number;
     threshold: number;
+    reason?: string;
     samples?: Float32Array;
     trimmed?: boolean;
   }>;
@@ -683,7 +685,7 @@ export class XiaoaiLiveCallController {
     this.maxCallDurationMs = options.maxCallDurationMs
       ?? resolveEnvMs('FRIDAY_XIAOAI_LIVE_MAX_DURATION_MS', 180_000, 15_000, 900_000);
     this.maxNoOwnerActivityMs = options.maxNoOwnerActivityMs ?? 60_000;
-    this.verifyBufferSamples = msToSamples(options.verifyBufferMs ?? 320);
+    this.verifyBufferSamples = msToSamples(options.verifyBufferMs ?? 500);
     this.endSilenceSamples = msToSamples(options.endSilenceMs ?? 700);
     this.maxUtteranceSamples = msToSamples(options.maxUtteranceMs ?? 12_000);
     this.preRollSamplesLimit = msToSamples(200);
@@ -1136,10 +1138,14 @@ export class XiaoaiLiveCallController {
     }
   }
 
-  private async evaluateSpeaker(samples: Float32Array): Promise<{
+  private async evaluateSpeaker(
+    samples: Float32Array,
+    opts?: { wakeVerified?: boolean },
+  ): Promise<{
     matched: boolean;
     score: number;
     threshold: number;
+    reason?: string;
     speaker?: XiaoaiMatchedSpeaker;
   }> {
     const gate = this.speakerGate;
@@ -1152,6 +1158,7 @@ export class XiaoaiLiveCallController {
       keyword: '实时通话',
       samples,
       sampleRate: this.sampleRate,
+      wakeVerified: opts?.wakeVerified ?? false,
     };
     return gate.verifyUtteranceAsync
       ? await gate.verifyUtteranceAsync(params)
@@ -1164,15 +1171,16 @@ export class XiaoaiLiveCallController {
     refRmsAtTrigger: number,
   ): Promise<void> {
     try {
-      const candidate = concatSamples(this.verifyChunks);
-      let verdict = await this.evaluateSpeaker(candidate);
+      const candidate = concatSamples([...this.verifyPreRoll, ...this.verifyChunks]);
+      const useWakeRelief = origin !== 'barge_in' && Boolean(this.activeSpeaker);
+      let verdict = await this.evaluateSpeaker(candidate, { wakeVerified: useWakeRelief });
       if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
         return;
       }
 
       const requiredThreshold = origin === 'barge_in'
         ? Math.max(verdict.threshold, this.bargeInMinThreshold)
-        : verdict.threshold;
+        : (verdict.threshold > 0 ? Math.max(verdict.threshold, 0.28) : verdict.threshold);
       let passed = verdict.matched && verdict.score >= requiredThreshold;
 
       if (
@@ -1187,7 +1195,7 @@ export class XiaoaiLiveCallController {
           return;
         }
         if (denoised && denoised.length > 0) {
-          const denVerdict = await this.evaluateSpeaker(denoised);
+          const denVerdict = await this.evaluateSpeaker(denoised, { wakeVerified: false });
           if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
             return;
           }
@@ -1200,16 +1208,25 @@ export class XiaoaiLiveCallController {
       }
 
       if (!passed) {
-        this.consecutiveRejects++;
-        this.log(
-          `${origin === 'barge_in' ? '插话' : '闲时'}声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects})`,
-        );
         this.verifyInFlight = false;
         this.verifyPreRoll = [];
         this.verifyChunks = [];
         this.verifySamples = 0;
         this.preRollChunks = [];
         this.preRollSamples = 0;
+
+        if (verdict.reason === 'too_short' || verdict.reason === 'extract_failed') {
+          this.log(
+            `${origin === 'barge_in' ? '插话' : '闲时'}音频过短/提取失败，跳过本轮判拒 (reason=${verdict.reason}, samples=${candidate.length})`,
+          );
+          this.state = origin === 'barge_in' ? 'model_responding' : 'listening_idle';
+          return;
+        }
+
+        this.consecutiveRejects++;
+        this.log(
+          `${origin === 'barge_in' ? '插话' : '闲时'}声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects})`,
+        );
 
         if (origin === 'barge_in') {
           this.state = 'model_responding';
@@ -1249,8 +1266,11 @@ export class XiaoaiLiveCallController {
 
   private async runMidStreamCheck(epoch: number, tailSamples: Float32Array): Promise<void> {
     try {
-      const verdict = await this.evaluateSpeaker(tailSamples);
+      const verdict = await this.evaluateSpeaker(tailSamples, { wakeVerified: true });
       if (this.closed || this.verifyEpoch !== epoch || this.state !== 'streaming_user') {
+        return;
+      }
+      if (verdict.reason === 'too_short' || verdict.reason === 'extract_failed') {
         return;
       }
       if (verdict.matched) {
@@ -1400,6 +1420,14 @@ export class XiaoaiLiveCallController {
     // 'listening_idle'
     if (!isSpeech) {
       this.pushPreRoll(samples);
+      return;
+    }
+
+    const doaMismatch =
+      this.wakeDoa !== undefined
+      && meta?.dominantAzimuthDeg !== undefined
+      && circularAzimuthDiffDeg(meta.dominantAzimuthDeg, this.wakeDoa) > this.lockedAzimuthToleranceDeg;
+    if (doaMismatch) {
       return;
     }
 

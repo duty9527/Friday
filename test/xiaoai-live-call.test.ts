@@ -218,6 +218,12 @@ test('createGeminiLiveCallSession sends verified Gemini 3.8 Live setup and parse
   assert.equal(sentFrames.length, 1);
   const setup = sentFrames[0]!.setup as Record<string, unknown>;
   assert.equal(setup.model, 'models/gemini-3.8-live');
+  assert.equal(
+    ((setup.generationConfig as Record<string, unknown>).speechConfig as {
+      voiceConfig: { prebuiltVoiceConfig: { voiceName: string } };
+    }).voiceConfig.prebuiltVoiceConfig.voiceName,
+    'zh-cn-techagent-1',
+  );
   assert.deepEqual((setup.realtimeInputConfig as Record<string, unknown>).automaticActivityDetection, { disabled: true });
   assert.deepEqual(setup.proactivity, { proactiveAudio: true });
 
@@ -496,7 +502,7 @@ test('XiaoaiLivePcmPlayer writes 24kHz PCM to ssh aplay and kills PID on barge-i
       child.emit('close', 0);
     };
     const remoteCmd = args[args.length - 1] ?? '';
-    assert.match(remoteCmd, /aplay -D notify -t raw -f S16_LE -r 24000 -c 1/);
+    assert.match(remoteCmd, /aplay -D notify -t raw -f S16_LE -r 24000 -c 1 -B 320000 -F 40000 -q/);
     children.push(child);
     return child;
   }) as unknown as typeof import('node:child_process').spawn;
@@ -720,4 +726,183 @@ test('OnlineHexBeamformer.setPreferredAzimuth locks output sector while reportin
     circularAzimuthDiffDeg(lastRes.dominantAzimuthDeg, 180) <= 45,
     `Unconstrained dominantAzimuthDeg (${lastRes.dominantAzimuthDeg}) should track the loud 180° interferer`,
   );
+});
+
+test('XiaoaiLiveCallController uses 500ms default verify window with preRoll, skips too_short/extract_failed rejects, and enforces idle DOA filter', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  const verifyCalls: Array<{ len: number; wakeVerified?: boolean }> = [];
+  const logs: string[] = [];
+  let verdictReason: string | undefined = 'too_short';
+  let matched = false;
+  let score = 0;
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    wakeDoa: 10,
+    wakeSpeaker: { id: 'owner-1', name: '主人', role: 'owner', score: 0.45 },
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: (params) => {
+        verifyCalls.push({ len: params.samples.length, wakeVerified: params.wakeVerified });
+        return {
+          matched,
+          score,
+          threshold: 0.38,
+          ...(verdictReason ? { reason: verdictReason } : {}),
+          ...(matched ? { speaker: { id: 'owner-1', name: '主人', role: 'owner' as const, score } } : {}),
+        };
+      },
+    },
+    speechRmsThreshold: 0.05,
+    initialWaitTimeoutMs: 2_000,
+    idleHangupTimeoutMs: 2_000,
+    noisyRoomRejectLimit: 2,
+    noisyRoomGraceMs: 60,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onLog: (m) => logs.push(m),
+  });
+
+  controller.seedInitialTurn();
+
+  // Feed 160ms pre-roll silence, then off-axis speech (doa=100° vs wakeDoa=10°) -> blocked before verification
+  controller.pushFrame(makeSamples(0, 2560), { dominantAzimuthDeg: 10 });
+  controller.pushFrame(makeSamples(0.25, 1600), { dominantAzimuthDeg: 100 });
+  assert.equal(controller.getState(), 'listening_idle');
+  assert.equal(verifyCalls.length, 0);
+
+  // Feed 500ms on-axis speech -> verifyUtterance gets preRoll + 500ms (>= 8000 samples) and wakeVerified=true
+  // Returning reason='too_short' must NOT increment noisy-room consecutiveRejects
+  for (let i = 0; i < 5; i++) {
+    controller.pushFrame(makeSamples(0.25, 1600), { dominantAzimuthDeg: 12 });
+  }
+  await until(() => verifyCalls.length === 1 && controller.getState() === 'listening_idle');
+  assert.ok(verifyCalls[0]!.len >= 8000, `Expected >= 500ms (8000 samples), got ${verifyCalls[0]!.len}`);
+  assert.equal(verifyCalls[0]!.wakeVerified, true);
+
+  // Second too_short / extract_failed burst still must NOT trip the 60ms noisy-room circuit breaker
+  verdictReason = 'extract_failed';
+  for (let i = 0; i < 5; i++) {
+    controller.pushFrame(makeSamples(0.25, 1600), { dominantAzimuthDeg: 12 });
+  }
+  await until(() => verifyCalls.length === 2 && controller.getState() === 'listening_idle');
+  await delay(100);
+  assert.equal(controller.getState(), 'listening_idle', 'too_short/extract_failed must not trip noisy-room breaker');
+
+  // Mid-stream check also passes wakeVerified=true and ignores extract_failed
+  matched = true;
+  score = 0.42;
+  verdictReason = undefined;
+  for (let i = 0; i < 5; i++) {
+    controller.pushFrame(makeSamples(0.25, 1600), { dominantAzimuthDeg: 12 });
+  }
+  await until(() => controller.getState() === 'streaming_user');
+  assert.equal(session.activityStarts, 1);
+
+  matched = false;
+  score = 0;
+  verdictReason = 'extract_failed';
+  for (let i = 0; i < 16; i++) {
+    controller.pushFrame(makeSamples(0.25, 1600), { dominantAzimuthDeg: 12 });
+  }
+  await until(() => verifyCalls.length >= 4);
+  assert.equal(verifyCalls.at(-1)!.wakeVerified, true);
+  assert.equal(controller.getState(), 'streaming_user', 'extract_failed in mid-stream check must not terminate owner turn');
+  assert.equal(logs.some((l) => l.includes('跳过本轮判拒')), true);
+
+  controller.close('test_done');
+
+  // Verify real below_threshold rejections STILL trip the noisy-room circuit breaker quickly
+  const s2 = new MockLiveCallSession();
+  const p2 = new MockLivePlayer();
+  const endedReasons: string[] = [];
+  const c2 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s2,
+    player: p2,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({ matched: false, score: 0.14, threshold: 0.38, reason: 'below_threshold' }),
+    },
+    speechRmsThreshold: 0.05,
+    initialWaitTimeoutMs: 2_000,
+    idleHangupTimeoutMs: 2_000,
+    noisyRoomRejectLimit: 2,
+    noisyRoomGraceMs: 60,
+    verifyBufferMs: 80,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onEnded: (r) => endedReasons.push(r),
+  });
+  c2.seedInitialTurn();
+  for (let burst = 0; burst < 2; burst++) {
+    for (let i = 0; i < 2; i++) {
+      c2.pushFrame(makeSamples(0.25, 640));
+    }
+    await until(() => c2.getState() === 'listening_idle' || endedReasons.length === 1);
+  }
+  await until(() => endedReasons.length === 1, 1_000);
+  assert.equal(endedReasons[0], 'idle_timeout');
+});
+
+test('XiaoaiLivePcmPlayer pre-buffers small chunks and flushes cleanly on threshold and finishTurn', async () => {
+  const writtenChunks: Buffer[] = [];
+  let activeChild!: EventEmitter & { stdin: PassThrough; stderr: PassThrough; kill: (sig?: string) => void; pid: number };
+
+  const spawnImpl = (() => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdin: PassThrough;
+      stderr: PassThrough;
+      kill: (sig?: string) => void;
+      pid: number;
+    };
+    child.stdin = new PassThrough();
+    child.stderr = new PassThrough();
+    child.pid = 5151;
+    child.stdin.on('data', (chunk: Buffer) => writtenChunks.push(Buffer.from(chunk)));
+    child.kill = () => {
+      child.emit('close', 0);
+    };
+    activeChild = child;
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  const player = new XiaoaiLivePcmPlayer({
+    channelId: 'xiaoai-lx06',
+    target: makeDummyTarget(),
+    spawnImpl,
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+  });
+
+  // Small 2B + 100B chunks stay in prebuffer until >= 6720B (140ms) or finishTurn()
+  player.writePcm(Buffer.alloc(2, 1));
+  player.writePcm(Buffer.alloc(100, 2));
+  assert.equal(writtenChunks.length, 0);
+
+  // Pushing >= 6720B flushes all accumulated prebuffer chunks in one contiguous write
+  player.writePcm(Buffer.alloc(6700, 3));
+  await until(() => writtenChunks.length === 1);
+  assert.equal(Buffer.concat(writtenChunks).length, 6802);
+
+  // Subsequent chunks write directly without extra prebuffering; finishTurn flushes any short turn
+  player.writePcm(Buffer.alloc(200, 4));
+  await until(() => Buffer.concat(writtenChunks).length === 7002);
+  const finishPromise = player.finishTurn();
+  activeChild.stdin.once('finish', () => activeChild.emit('close', 0));
+  await finishPromise;
+  assert.equal(player.isPlaying(), false);
+
+  // Short turn smaller than 140ms flushes cleanly on finishTurn()
+  writtenChunks.length = 0;
+  player.writePcm(Buffer.alloc(64, 9));
+  assert.equal(writtenChunks.length, 0);
+  const shortFinish = player.finishTurn();
+  activeChild.stdin.once('finish', () => activeChild.emit('close', 0));
+  await shortFinish;
+  assert.equal(Buffer.concat(writtenChunks).length, 64);
+
+  player.close();
 });

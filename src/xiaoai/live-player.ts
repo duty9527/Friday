@@ -12,6 +12,8 @@ import { bumpXiaoaiSpeechEpoch, markXiaoaiSpeakingGuard } from './tts-player.js'
 export const LIVE_PLAYER_SAMPLE_RATE = 24_000;
 const LIVE_PLAYER_BYTES_PER_MS = (LIVE_PLAYER_SAMPLE_RATE * 2) / 1000;
 const ACOUSTIC_TAIL_GUARD_MS = 180;
+const PREBUFFER_BYTES = Math.round(LIVE_PLAYER_BYTES_PER_MS * 140);
+const PREBUFFER_MAX_WAIT_MS = 180;
 
 let nextPlayerTagSeq = 0;
 
@@ -43,6 +45,10 @@ interface ActiveTurnProcess {
   exited: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
+  prebuffer: Buffer[];
+  prebufferBytes: number;
+  flushed: boolean;
+  prebufferTimer?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -123,7 +129,7 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
       '(/bin/show_led 2 >/dev/null 2>&1 || true);',
       '(ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true);',
       `if [ ! -L "$PIDFILE" ]; then printf '%s %s\\n' "$$" ${qTag} > "$PIDFILE"; fi;`,
-      'exec /usr/bin/aplay -D notify -t raw -f S16_LE -r 24000 -c 1 -B 120000 -F 30000 -q',
+      'exec /usr/bin/aplay -D notify -t raw -f S16_LE -r 24000 -c 1 -B 320000 -F 40000 -q',
     ].join(' ');
   }
 
@@ -174,6 +180,9 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
       exited: false,
       exitPromise,
       resolveExit,
+      prebuffer: [],
+      prebufferBytes: 0,
+      flushed: false,
     };
 
     let stderrTail = '';
@@ -188,6 +197,9 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
     const markExited = (code: number | null) => {
       if (turn.exited) return;
       turn.exited = true;
+      this.clearPrebufferTimer(turn);
+      turn.prebuffer = [];
+      turn.prebufferBytes = 0;
       turn.resolveExit();
       if (this.activeTurn === turn && code && code !== 0 && !turn.stdinEnded && this.turnEpoch === epoch) {
         this.onLogError?.(`Live player exited early (code=${code})${stderrTail.trim() ? `: ${stderrTail.trim()}` : ''}`);
@@ -206,6 +218,39 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
     return turn;
   }
 
+  private clearPrebufferTimer(turn: ActiveTurnProcess): void {
+    if (turn.prebufferTimer) {
+      clearTimeout(turn.prebufferTimer);
+      turn.prebufferTimer = undefined;
+    }
+  }
+
+  private writeStdinChunk(turn: ActiveTurnProcess, chunk: Buffer): void {
+    try {
+      if (turn.child.stdin && !turn.child.stdin.destroyed && !turn.child.stdin.writableEnded) {
+        turn.child.stdin.write(chunk);
+      }
+    } catch {
+      // Ignore write failure on concurrent interrupt
+    }
+  }
+
+  private flushPrebuffer(turn: ActiveTurnProcess): void {
+    this.clearPrebufferTimer(turn);
+    if (turn.flushed || turn.exited || this.closed || this.turnEpoch !== turn.epoch) {
+      turn.prebuffer = [];
+      turn.prebufferBytes = 0;
+      return;
+    }
+    turn.flushed = true;
+    const chunks = turn.prebuffer;
+    turn.prebuffer = [];
+    turn.prebufferBytes = 0;
+    if (chunks.length === 0) return;
+    const merged = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+    this.writeStdinChunk(turn, merged);
+  }
+
   writePcm(pcm24kMono: Buffer): void {
     if (this.closed || !pcm24kMono || pcm24kMono.length === 0) return;
     const turn = this.activeTurn && !this.activeTurn.exited && !this.activeTurn.stdinEnded
@@ -217,13 +262,22 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
     const chunkMs = Math.max(0, Math.round(pcm24kMono.length / LIVE_PLAYER_BYTES_PER_MS));
     markXiaoaiSpeakingGuard(this.channelId, this.target.id, Math.max(3_000, chunkMs + 1_200));
 
-    try {
-      if (turn.child.stdin && !turn.child.stdin.destroyed && !turn.child.stdin.writableEnded) {
-        turn.child.stdin.write(pcm24kMono);
+    if (!turn.flushed) {
+      turn.prebuffer.push(pcm24kMono);
+      turn.prebufferBytes += pcm24kMono.length;
+      if (turn.prebufferBytes >= PREBUFFER_BYTES) {
+        this.flushPrebuffer(turn);
+      } else if (!turn.prebufferTimer) {
+        turn.prebufferTimer = setTimeout(() => {
+          turn.prebufferTimer = undefined;
+          this.flushPrebuffer(turn);
+        }, PREBUFFER_MAX_WAIT_MS);
+        turn.prebufferTimer.unref?.();
       }
-    } catch {
-      // Ignore write failure on concurrent interrupt
+      return;
     }
+
+    this.writeStdinChunk(turn, pcm24kMono);
   }
 
   async finishTurn(): Promise<void> {
@@ -233,6 +287,7 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
       return;
     }
     const epoch = turn.epoch;
+    this.flushPrebuffer(turn);
     if (!turn.stdinEnded) {
       turn.stdinEnded = true;
       try {
@@ -299,6 +354,9 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
     bumpXiaoaiSpeechEpoch(this.channelId, this.target.id);
 
     if (!turn) return;
+    this.clearPrebufferTimer(turn);
+    turn.prebuffer = [];
+    turn.prebufferBytes = 0;
     try {
       turn.child.stdin?.destroy();
     } catch {
