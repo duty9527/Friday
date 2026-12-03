@@ -523,7 +523,9 @@ static void sleep_ms(int ms) {
  * 整帧裸块的 32+512000 不是 512 整数倍，不受影响。 */
 static int raw_write_all(link_t *l, const void *buf, uint32_t len) {
   if (len > 1 && (len % 512) == 0) {
-    tlog("cs80: split write %u B (512-multiple, avoid ZLP)\n", len);
+    static int debug_zlp = -1;
+    if (debug_zlp < 0) debug_zlp = getenv("CS80_DEBUG_ZLP") != NULL;
+    if (debug_zlp) tlog("cs80: split write %u B (512-multiple, avoid ZLP)\n", len);
     int r = raw_write(l, buf, len - 1);
     if (r) return r;
     return raw_write(l, (const uint8_t *)buf + len - 1, 1);

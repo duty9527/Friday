@@ -2271,7 +2271,7 @@ test('audio-frontend: beamformHexArray spatial nulling suppresses loud 205deg in
   assert.ok(suppressionDb >= 12, `Expected >=12 dB spatial nulling at 205deg, got ${suppressionDb.toFixed(2)} dB`);
 });
 
-test('XiaoaiSpeakerManager: verifyWakeSlice relaxes bare wake floor to 0.17 for kws while keeping 0.23 for asr-rescue', async () => {
+test('XiaoaiSpeakerManager: verifyWakeSlice relaxes bare wake floor to 0.17 for kws while keeping 0.23 ultra-short / 0.28 longer for asr-rescue', async () => {
   const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-spk-source-floor-'));
   try {
     let score = 0.18;
@@ -2285,11 +2285,19 @@ test('XiaoaiSpeakerManager: verifyWakeSlice relaxes bare wake floor to 0.17 for 
     manager.configure({ threshold: 0.38 });
 
     const bareWake = new Float32Array(Math.round(SPEAKER_SAMPLE_RATE * 0.65)).fill(0.05);
+    const longRescueClip = new Float32Array(Math.round(SPEAKER_SAMPLE_RATE * 1.6)).fill(0.05);
     score = 0.18;
     const kwsRes = manager.verifyWakeSlice(bareWake, SPEAKER_SAMPLE_RATE, '星期五', { source: 'kws' });
     const rescueRes = manager.verifyWakeSlice(bareWake, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' });
     assert.equal(kwsRes.matched, true, 'Direct KWS bare wake score=0.18 should pass >=0.17 floor');
     assert.equal(rescueRes.matched, false, 'ASR-rescue bare wake score=0.18 must remain rejected <0.23');
+
+    score = 0.25;
+    assert.equal(manager.verifyWakeSlice(bareWake, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, true);
+    assert.equal(manager.verifyWakeSlice(longRescueClip, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, false);
+
+    score = 0.30;
+    assert.equal(manager.verifyWakeSlice(longRescueClip, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, true);
 
     score = 0.14;
     assert.equal(manager.verifyWakeSlice(bareWake, SPEAKER_SAMPLE_RATE, '星期五', { source: 'kws' }).matched, false);
@@ -2537,6 +2545,163 @@ test('XiaoaiKwsMonitor: spatial null rescues TV-dominated direct wakes and two-s
     await write8Ch(silence(0.20));
     await until(() => utterances.length === 2);
     assert.equal(utterances[1], '打开阳台灯');
+
+    monitor.close();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('XiaoaiKwsMonitor: asr-rescue ignored non-wake bursts do not overwrite lastOwnerDoa', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-kws-doa-nopollute-'));
+  let monitor: XiaoaiKwsMonitor | undefined;
+  try {
+    let audioStream: PassThrough | undefined;
+    let triggerWake = false;
+    let asrCalls = 0;
+    const wakeEvents: string[] = [];
+    const sr = FRONTEND_SAMPLE_RATE;
+
+    monitor = new XiaoaiKwsMonitor({
+      homeDir: home,
+      cooldownMs: 30,
+      probeDurationMs: 40,
+      endSilenceMs: 120,
+      maxWaitSpeechMs: 1_500,
+      chimeDiscardMs: 20,
+      speechRmsThreshold: 0.008,
+      asrWakeRescue: true,
+      sshRunner: async () => ({ stdout: '{"code":0}', stderr: '', code: 0 }),
+      spotterFactory: () => ({
+        createStream: () => ({}),
+        acceptWaveform: () => {},
+        isReady: () => triggerWake,
+        decode: () => {},
+        getResult: () => {
+          if (!triggerWake) return '';
+          triggerWake = false;
+          return '星期五';
+        },
+        reset: () => { triggerWake = false; },
+      }),
+      vadFactory: () => ({
+        isSpeech: (samples) => computeRms(samples) >= 0.008,
+        reset: () => {},
+      }),
+      recognizerFactory: async (): Promise<XiaoaiAsrRecognizer> => ({
+        transcribe: async () => {
+          asrCalls++;
+          return '方小姐的后半段。';
+        },
+      }),
+      streamFactory: () => {
+        audioStream = new PassThrough();
+        return {
+          stdout: audioStream,
+          sampleFormat: 's16le',
+          channels: 8,
+          kill: () => audioStream?.end(),
+          onClose: () => {},
+        };
+      },
+      speakerGate: {
+        isActive: () => true,
+        verifyWake: ({ samples }) => {
+          const ownerTone = goertzelAmplitude(samples, 1200, sr);
+          const tvTone = goertzelAmplitude(samples, 2100, sr);
+          if (tvTone > ownerTone * 1.4) {
+            return {
+              matched: true,
+              score: 0.32,
+              threshold: 0.23,
+              speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.32 },
+            };
+          }
+          return {
+            matched: true,
+            score: 0.45,
+            threshold: 0.23,
+            speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.45 },
+          };
+        },
+        verifyUtterance: () => ({
+          matched: true,
+          score: 0.45,
+          threshold: 0.30,
+          speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.45 },
+        }),
+      },
+      onWake: async (ev) => {
+        wakeEvents.push(ev.keyword);
+        return { woken: true, suppressed: false };
+      },
+      onUtterance: async () => {},
+    });
+
+    const channel: ImChannelConfig = {
+      id: 'xiaoai-doa-test',
+      platform: 'xiaoai',
+      name: 'LX06 DOA',
+      enabled: true,
+      notifyAll: false,
+      apiBase: 'ssh://lx06=root@127.0.0.1?kws=1&chime=0',
+      allowedSenders: [],
+      inboundCount: 0,
+      outboundCount: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    await monitor.sync([channel]);
+    await until(() => Boolean(audioStream));
+    audioStream!.write(Buffer.from(AUDIO_STREAM_MAGIC_8CH_S16, 'latin1'));
+
+    const write8Ch = async (mics: Float32Array[]) => {
+      const zeroRef = new Float32Array(mics[0]!.length);
+      const buf = encodeInterleavedInt16Frames([...mics, zeroRef, zeroRef]);
+      for (let off = 0; off < buf.length; off += 1280) {
+        audioStream!.write(buf.subarray(off, Math.min(buf.length, off + 1280)));
+        await delay(2);
+      }
+    };
+    const silence = (sec: number) => Array.from({ length: 6 }, () => new Float32Array(Math.round(sr * sec)));
+
+    await write8Ch(synthHexPlaneWave({
+      durationSec: 0.48,
+      azimuthDeg: 90,
+      signalAtTime: t => 0.05 * Math.sin(2 * Math.PI * 1200 * t),
+      seed: 701,
+    }));
+    triggerWake = true;
+    await write8Ch(synthHexPlaneWave({
+      durationSec: 0.08,
+      azimuthDeg: 90,
+      signalAtTime: t => 0.05 * Math.sin(2 * Math.PI * 1200 * t),
+      seed: 701,
+    }));
+    await write8Ch(silence(0.10));
+    await until(() => wakeEvents.length === 1);
+    const workerAfterWake = (monitor as unknown as {
+      workers: Map<string, { lastOwnerDoa?: number }>;
+    }).workers.get('xiaoai-doa-test:lx06')!;
+    const initialDoa = workerAfterWake.lastOwnerDoa;
+    assert.ok(initialDoa !== undefined && circularAzimuthDiffDeg(initialDoa, 90) <= 30);
+
+    await write8Ch(silence(0.24));
+    await until(() => !monitor!.isCapturing('xiaoai-doa-test', 'lx06'));
+    await delay(40);
+    const baseAsrCalls = asrCalls;
+
+    await write8Ch(synthHexPlaneWave({
+      durationSec: 0.52,
+      azimuthDeg: 210,
+      signalAtTime: t => 0.05 * Math.sin(2 * Math.PI * 2100 * t),
+      seed: 702,
+    }));
+    await write8Ch(silence(0.36));
+    await until(() => asrCalls > baseAsrCalls);
+    await delay(40);
+    assert.equal(wakeEvents.length, 1);
+    assert.equal(workerAfterWake.lastOwnerDoa, initialDoa, 'Ignored asr-rescue burst must not pollute lastOwnerDoa');
 
     monitor.close();
   } finally {

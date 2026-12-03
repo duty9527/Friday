@@ -5,7 +5,7 @@
   "entry": "index.mjs",
   "runtime": "in-process",
   "voiceFastpath": true,
-  "promptHint": "本地控制小米智能家居与 BE6500 Pro 中枢：支持蓝牙 Mesh 中枢状态与批量开关（mesh）、米家自动化极客版规则/定时/变量/日志与 8086 入口（geek）、本地米家场景触发（scene）、设备直控（set/get/devices/cook/command）及 protectedDevices 防误关保护。",
+  "promptHint": "本地控制小米智能家居与 BE6500 Pro 中枢：支持蓝牙 Mesh 中枢状态与批量开关（mesh）、米家自动化极客版规则/定时/变量/日志与 8086 入口（geek）、本地米家场景触发（scene）、设备直控（set/get/devices/cook/command）及 protectedDevices 防误关保护。向 OH2P 原文播报用 command + device（如“卧室小爱”）+ text。",
   "actions": ["status", "dashboard", "mesh", "geek", "scene", "devices", "get", "set", "cook", "action", "command", "config"],
   "actionSpecs": [
     {
@@ -70,8 +70,8 @@
     },
     {
       "name": "command",
-      "label": "小爱自然语言指令",
-      "description": "把任意自然语言指令（如 \"打开客厅空调\"）经 LX06 小爱音箱 ubus mibrain ai_service 静默执行（nlp_execute，默认不出声；speakReply=true 时朗读回复）。可用 speakerSsh（[id=]user@host[:port]）覆盖音箱 SSH 目标，dryRun=true 仅返回将发送的命令。",
+      "label": "小爱指令 / 指定音箱原文播报",
+      "description": "传 device（如 \"卧室小爱\"）或 did 可向 OH2P 音箱通过局域网原文播报 text，不执行文本指令，不回退到默认音箱。未指定目标或 device=lx06 时保留原有 LX06 自然语言功能：默认静默执行，speakReply=true 时朗读回复，仅此路径支持 speakerSsh 覆盖。dryRun=true 仅预演。",
       "defaultArgs": { "text": "打开客厅空调" }
     },
     {

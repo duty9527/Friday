@@ -155,7 +155,7 @@ function makeDummyTarget() {
   return { id: 'lx06', userHost: 'root@192.0.2.104' };
 }
 
-test('createGeminiLiveCallSession sends verified Gemini 3.8 Live setup and parses audio, transcripts, and tool calls', async () => {
+test('createGeminiLiveCallSession sends verified Gemini 4 Live setup (voice Fola) and parses audio, transcripts, and tool calls', async () => {
   const sentFrames: Record<string, unknown>[] = [];
   let wsInstance!: LiveAsrWebSocketLike & {
     triggerOpen: () => void;
@@ -217,12 +217,12 @@ test('createGeminiLiveCallSession sends verified Gemini 3.8 Live setup and parse
   wsInstance.triggerOpen();
   assert.equal(sentFrames.length, 1);
   const setup = sentFrames[0]!.setup as Record<string, unknown>;
-  assert.equal(setup.model, 'models/gemini-3.8-live');
+  assert.equal(setup.model, 'models/gemini-4-live');
   assert.equal(
     ((setup.generationConfig as Record<string, unknown>).speechConfig as {
       voiceConfig: { prebuiltVoiceConfig: { voiceName: string } };
     }).voiceConfig.prebuiltVoiceConfig.voiceName,
-    'zh-cn-techagent-1',
+    'Fola',
   );
   assert.deepEqual((setup.realtimeInputConfig as Record<string, unknown>).automaticActivityDetection, { disabled: true });
   assert.deepEqual(setup.proactivity, { proactiveAudio: true });
@@ -429,6 +429,8 @@ test('XiaoaiLiveCallController cuts off mid-stream TV takeover after 2 consecuti
 
 test('XiaoaiLiveCallController handles end_voice_call SILENT tool and local silence phrase', async () => {
   assert.equal(isLiveCallExitTranscript('好了，退下吧。'), true);
+  assert.equal(isLiveCallExitTranscript('推一下。'), true);
+  assert.equal(isLiveCallExitTranscript('好了，推一下吧。'), true);
   assert.equal(isLiveCallExitTranscript('没事了，谢谢'), true);
   assert.equal(isLiveCallExitTranscript('闭嘴'), true);
   assert.equal(isLiveCallExitTranscript('好的'), false);
@@ -661,30 +663,65 @@ test('XiaoaiChannelAdapter enters Gemini Live call on wake, bridges run_friday_c
     assert.equal(mainResp.response.ok, true);
     assert.ok(String(mainResp.response.result).length > 0);
 
-    // 3. Model replies with PCM audio + transcript -> completes -> idle hangup -> ZERO legacy mibrain TTS
+    // 3. Model replies with PCM audio + transcript -> completes -> tool turn must NOT duplicate as live-turn
     createdSessions[0]!.handlers.onInputTranscription?.('打开鱼缸灯顺便规划周末');
     createdSessions[0]!.handlers.onOutputTranscription?.('灯已打开，周末建议去公园散步。');
     createdSessions[0]!.handlers.onAudioChunk?.(Buffer.alloc(2400, 7));
     createdSessions[0]!.handlers.onTurnComplete?.();
 
+    await until(() => createdPlayers[0]!.finishCount === 1);
+    const msgsAfterToolTurn = coordinator.store.conversation.history(undefined, 20).items;
+    assert.equal(
+      msgsAfterToolTurn.some((m) => m.text.includes('已打开尼特利鱼缸灯')),
+      true,
+      'Fastpath tool turn must be persisted via live-cmd',
+    );
+    assert.equal(
+      msgsAfterToolTurn.some((m) => m.requestId?.startsWith('live-turn:')),
+      false,
+      'Tool-calling turn must NOT be double-persisted as live-turn',
+    );
+
+    // 3b. Pure conversational turn (no tool call) IS persisted once via live-turn -> idle hangup -> ZERO legacy mibrain TTS
+    createdSessions[0]!.handlers.onInputTranscription?.('今晚月色真美');
+    createdSessions[0]!.handlers.onOutputTranscription?.('是啊，适合出去散散步。');
+    createdSessions[0]!.handlers.onAudioChunk?.(Buffer.alloc(2400, 8));
+    createdSessions[0]!.handlers.onTurnComplete?.();
+
     await until(() => createdSessions[0]!.closed);
-    assert.equal(createdPlayers[0]!.chunks.length, 1);
+    assert.equal(createdPlayers[0]!.chunks.length, 2);
     assert.equal(
       sshCalls.some((c) => c.includes('text_to_speech')),
       false,
       'Live call turns & tool commands must NOT trigger legacy mibrain text_to_speech',
     );
     const msgs = coordinator.store.conversation.history(undefined, 20).items;
-    assert.equal(msgs.some((m) => m.text.includes('灯已打开，周末建议去公园散步')), true);
+    assert.equal(msgs.filter((m) => m.requestId?.startsWith('live-turn:')).length, 1);
+    assert.equal(msgs.some((m) => m.text.includes('是啊，适合出去散散步')), true);
 
-    // 4. Fallback check: if handshake fails, seamlessly falls back to standard ASR + legacy TTS
+    // 4. Fallback check: if handshake fails, logs failure detail and falls back to standard ASR + legacy TTS
     await delay(40);
     handshakeShouldSucceed = false;
-    audioStream!.write(encodeFloatToPcm16(makeSamples(0.75, 16)));
-    audioStream!.write(encodeFloatToPcm16(makeSamples(0.15, 480)));
-    audioStream!.write(encodeFloatToPcm16(makeSamples(0, 800)));
+    const origWarn = console.warn;
+    const warnLogs: string[] = [];
+    console.warn = (...args: unknown[]) => {
+      warnLogs.push(args.map((a) => String(a)).join(' '));
+      origWarn(...args);
+    };
+    try {
+      audioStream!.write(encodeFloatToPcm16(makeSamples(0.75, 16)));
+      audioStream!.write(encodeFloatToPcm16(makeSamples(0.15, 480)));
+      audioStream!.write(encodeFloatToPcm16(makeSamples(0, 800)));
 
-    await until(() => sshCalls.some((c) => c.includes('text_to_speech') && c.includes('查询今日天气')));
+      await until(() => sshCalls.some((c) => c.includes('text_to_speech') && c.includes('查询今日天气')));
+      assert.equal(
+        warnLogs.some((l) => l.includes('handshake failed (') && !l.includes('handshake failed,')),
+        true,
+        `Expected handshake failure log with detail reason, got: ${JSON.stringify(warnLogs)}`,
+      );
+    } finally {
+      console.warn = origWarn;
+    }
   } finally {
     await coordinator.close();
     await rm(home, { recursive: true, force: true });
@@ -1126,4 +1163,140 @@ test('XiaoaiLiveCallController progressively extends borderline 500ms idle speec
   await until(() => p2.interruptCount === 1 && c2.getState() === 'streaming_user', 500);
   assert.equal(s2.activityStarts, 1);
   c2.close('test_done');
+});
+
+test('XiaoaiLiveCallController filters <no speech detected>/ZWSP, recovers from 1st proactiveAudio silence timeout without fake transcript, and skips barge-in during pendingEndCall', async () => {
+  // 1. <no speech detected>, zero-width spaces, and empty audio-less turns are discarded;
+  //    1st response timeout recovers to listening_idle, 2nd consecutive timeout closes cleanly without fake transcript.
+  const s1 = new MockLiveCallSession();
+  const p1 = new MockLivePlayer();
+  const ended1: string[] = [];
+  const transcripts1: Array<{ userText: string; assistantText: string }> = [];
+  const logs1: string[] = [];
+
+  const c1 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s1,
+    player: p1,
+    speechRmsThreshold: 0.05,
+    responseTimeoutMs: 70,
+    idleHangupTimeoutMs: 1_500,
+    initialWaitTimeoutMs: 1_500,
+    endSilenceMs: 40,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onTurnTranscript: (ev) => {
+      transcripts1.push({ userText: ev.userText, assistantText: ev.assistantText });
+    },
+    onEnded: (r) => ended1.push(r),
+    onLog: (m) => logs1.push(m),
+  });
+
+  // Silence marker <no speech detected>
+  c1.seedInitialTurn({ initialText: '我弹弹' });
+  s1.handlers.onOutputTranscription?.('<no speech detected>');
+  s1.handlers.onTurnComplete?.();
+  await until(() => c1.getState() === 'listening_idle');
+  assert.equal(transcripts1.length, 0);
+
+  // Zero-width space only reply
+  c1.pushFrame(makeSamples(0.25, 640));
+  c1.pushFrame(makeSamples(0, 800));
+  await until(() => c1.getState() === 'model_responding');
+  s1.handlers.onInputTranscription?.('展示一手');
+  s1.handlers.onOutputTranscription?.('\u200B\uFEFF');
+  s1.handlers.onTurnComplete?.();
+  await until(() => c1.getState() === 'listening_idle');
+  assert.equal(transcripts1.length, 0);
+
+  // First response timeout (proactiveAudio stayed silent) -> recovers to listening_idle
+  c1.pushFrame(makeSamples(0.25, 640));
+  c1.pushFrame(makeSamples(0, 800));
+  await until(() => c1.getState() === 'model_responding');
+  s1.handlers.onInputTranscription?.('电视对白噪音');
+  await until(() => c1.getState() === 'listening_idle', 500);
+  assert.equal(ended1.length, 0);
+  assert.equal(transcripts1.length, 0);
+  assert.equal(logs1.some((l) => l.includes('模型本轮静默未回复')), true);
+
+  // Second consecutive response timeout -> closes cleanly with response_timeout, still no fake transcript
+  c1.pushFrame(makeSamples(0.25, 640));
+  c1.pushFrame(makeSamples(0, 800));
+  await until(() => c1.getState() === 'model_responding');
+  s1.handlers.onInputTranscription?.('还是噪音');
+  await until(() => ended1.length === 1, 500);
+  assert.equal(ended1[0], 'response_timeout');
+  assert.equal(transcripts1.length, 0);
+
+  // 2. Barge-in speaker verification is skipped while pendingEndCall is true
+  const s2 = new MockLiveCallSession();
+  const p2 = new MockLivePlayer();
+  let verifyCount = 0;
+  const c2 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s2,
+    player: p2,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => {
+        verifyCount++;
+        return { matched: false, score: 0.1, threshold: 0.38, reason: 'below_threshold' };
+      },
+    },
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 80,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  c2.seedInitialTurn({ initialText: '推一下' });
+  s2.handlers.onInputTranscription?.('推一下。');
+  s2.handlers.onAudioChunk?.(Buffer.alloc(3200, 2));
+  assert.equal(p2.isPlaying(), true);
+  for (let i = 0; i < 4; i++) {
+    c2.pushFrame(makeSamples(0.3, 640), { refRms: 0.02 });
+  }
+  await delay(25);
+  assert.equal(verifyCount, 0, 'Barge-in verification must be skipped while pendingEndCall is true');
+  c2.close('test_done');
+});
+
+test('createGeminiLiveCallSession captures non-empty WebSocket handshake failure details', async () => {
+  let wsInstance!: LiveAsrWebSocketLike & {
+    triggerError: (ev: unknown) => void;
+    triggerClose: (code?: number, reason?: string) => void;
+  };
+  const errors: string[] = [];
+  const session = createGeminiLiveCallSession({
+    apiKey: 'secret-live-key',
+    systemPrompt: '你是星期五',
+    webSocketFactory: () => {
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      wsInstance = {
+        readyState: 0,
+        send: () => {},
+        close: () => {},
+        addEventListener: (type, cb) => {
+          const list = listeners.get(type) ?? [];
+          list.push(cb);
+          listeners.set(type, list);
+        },
+        triggerError: (ev) => {
+          for (const cb of listeners.get('error') ?? []) cb(ev);
+        },
+        triggerClose: (code = 1006, reason = '') => {
+          for (const cb of listeners.get('close') ?? []) cb({ code, reason });
+        },
+      };
+      return wsInstance;
+    },
+  });
+  session.setHandlers({ onError: (m) => errors.push(m) });
+  // Node native WebSocket error event often has empty message `""`
+  wsInstance.triggerError({ type: 'error', message: '' });
+  wsInstance.triggerClose(1006, '');
+  assert.equal(await session.waitUntilReady(500), false);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!, /WebSocket error/);
+  assert.match(session.getFailureReason?.() ?? '', /WebSocket error/);
 });

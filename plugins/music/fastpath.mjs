@@ -3,7 +3,7 @@ const ASSISTANT_WAKE_PREFIX_RE = /^(?:(?:小爱同学|小爱|(?:(?:你好|您好
 const TRAILING_PUNCT_RE = /[。！!？?，,、；;\s]+$/g;
 const MAX_UTTERANCE_CHARS = 60;
 
-const OTHER_DOMAIN_RE = /电视|投影|遥控|频道|电影|电视剧|动画|空调|灯|插座|开关|牙刷|体脂|体重|鱼缸|基金|九号|电动车|苹果|iphone|ipad|mac|watch|airpods/i;
+const OTHER_DOMAIN_RE = /电视|投影|遥控|频道|电影|电视剧|动画|空调|灯|插座|开关|牙刷|体脂|体重|鱼缸|基金|九号|电动车|苹果|iphone|ipad|mac|watch|airpods|第[0-9一二两三四五六七八九十百]+[集期季话部]|影视仓|历史记录|连续剧|综艺|动漫|番剧|剧集|短剧/i;
 const DOWNLOAD_SEARCH_RE = /下载|搜一首|搜一曲|搜一下|搜索|帮我找/;
 const COMPLEX_RE = /如果|要是|假如|顺便|然后|并且|接着|同时|微信|网页|发给|报告|为什么|怎么回事|怎么办|配置|设置|删除|删掉/;
 const DELAYED_RE = /(?:\d+|[一二两三四五六七八九十半]+)\s*(?:秒钟?|分钟|分|小时|钟头|个?小时|刻钟)(?:之?后|以后|后)|(?:稍后|待会|等会|等一?[会下]|过一?会|一会儿?[之以]?后|定时|预约|提醒|每天|每晚|明早|明天|今晚|\d+\s*点|[一二两三四五六七八九十]+点)/;
@@ -149,7 +149,9 @@ export function parseMusicVoiceUtterance(text) {
   if (spec) {
     let query = String(spec[1] ?? '')
       .trim()
-      .replace(/^[《「『"']+|[》」』"']+$/g, '')
+      .replace(/^(?:一?[首曲]|一下)\s*/, '')
+      .replace(/[《》「」『』]/g, '')
+      .replace(/^["']+|["']+$/g, '')
       .replace(/(?:这首歌|这曲|吧|哈)$/g, '')
       .trim();
     if (!query || NON_MUSIC_PLAY_NOUN_RE.test(query)) return undefined;
@@ -166,7 +168,11 @@ export function parseMusicVoiceUtterance(text) {
  * @returns {Promise<import('../_shared/types.d.ts').VoiceFastpathResult>}
  */
 export async function handleMusicVoiceFastpath(request, context, runAction) {
-  const intent = parseMusicVoiceUtterance(request?.text ?? '');
+  const rawText = String(request?.text ?? '');
+  if (request?.sessionState?.tvRemoteActive === true && !/音乐|歌曲|放歌|听歌|切歌|曲库|歌单/.test(rawText)) {
+    return { handled: false };
+  }
+  const intent = parseMusicVoiceUtterance(rawText);
   if (!intent) return { handled: false };
 
   if (intent.kind === 'stop') {

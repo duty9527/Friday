@@ -3,6 +3,7 @@ import { resolveEnv } from '../paths.js';
 import type { XiaoaiMatchedSpeaker } from '../im/types.js';
 import type { ImChannelConfig } from '../store.js';
 import {
+  describeLiveWsErrorEvent,
   resolveGeminiLiveTranscribeWsUrl,
   StreamingPcmEncoder,
   type LiveAsrWebSocketLike,
@@ -12,8 +13,8 @@ import type { XiaoaiLivePcmPlayerLike } from './live-player.js';
 import type { XiaoaiSshTarget } from './ssh.js';
 import { isXiaoaiSilenceCommand, stripTrailingPunctuation } from './utterance-utils.js';
 
-export const DEFAULT_GEMINI_LIVE_CALL_MODEL = 'gemini-3.8-live';
-export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'zh-cn-techagent-1';
+export const DEFAULT_GEMINI_LIVE_CALL_MODEL = 'gemini-4-live';
+export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'Fola';
 const LIVE_CALL_INPUT_SAMPLE_RATE = 16_000;
 const MAX_PRE_SETUP_AUDIO_QUEUE = 150;
 
@@ -46,6 +47,7 @@ export interface XiaoaiLiveCallSessionEvents {
 export interface XiaoaiLiveCallSessionLike {
   waitUntilReady: (timeoutMs?: number) => Promise<boolean>;
   isUsable: () => boolean;
+  getFailureReason?: () => string | undefined;
   sendActivityStart: () => void;
   sendAudioPcm16: (pcm16kMono: Buffer) => void;
   sendActivityEnd: () => void;
@@ -82,6 +84,7 @@ function createNoopLiveCallSession(): XiaoaiLiveCallSessionLike {
   return {
     waitUntilReady: async () => false,
     isUsable: () => false,
+    getFailureReason: () => 'unavailable',
     sendActivityStart: () => {},
     sendAudioPcm16: () => {},
     sendActivityEnd: () => {},
@@ -93,7 +96,7 @@ function createNoopLiveCallSession(): XiaoaiLiveCallSessionLike {
 }
 
 /**
- * Create a raw WebSocket session to `gemini-3.8-live` with manual VAD (`activityStart`/`activityEnd`),
+ * Create a raw WebSocket session to `gemini-4-live` with manual VAD (`activityStart`/`activityEnd`),
  * proactive audio filtering, audio transcription, and `NON_BLOCKING` Friday tools.
  */
 export function createGeminiLiveCallSession(
@@ -113,11 +116,13 @@ export function createGeminiLiveCallSession(
   const voiceName = params.voiceName?.trim() || DEFAULT_GEMINI_LIVE_CALL_VOICE;
 
   let handlers: XiaoaiLiveCallSessionEvents = {};
+  let lastFailureReason: string | undefined;
   let ws: LiveAsrWebSocketLike;
   try {
     ws = createWs(resolveGeminiLiveTranscribeWsUrl(params.baseUrl, apiKey));
   } catch (err) {
-    handlers.onError?.(`Gemini Live 连接创建失败: ${sanitize(err)}`);
+    lastFailureReason = `连接创建失败: ${sanitize(err)}`;
+    handlers.onError?.(`Gemini Live ${lastFailureReason}`);
     return createNoopLiveCallSession();
   }
 
@@ -141,7 +146,8 @@ export function createGeminiLiveCallSession(
       return true;
     } catch (err) {
       errored = true;
-      handlers.onError?.(`Gemini Live 发送失败: ${sanitize(err)}`);
+      lastFailureReason = `发送失败: ${sanitize(err)}`;
+      handlers.onError?.(`Gemini Live ${lastFailureReason}`);
       resolveReady(false);
       return false;
     }
@@ -264,7 +270,8 @@ export function createGeminiLiveCallSession(
       const errDetail = typeof msg.error === 'string'
         ? msg.error
         : JSON.stringify(msg.error).slice(0, 260);
-      handlers.onError?.(`Gemini Live 服务端错误: ${sanitize(errDetail)}`);
+      lastFailureReason = `服务端错误: ${sanitize(errDetail)}`;
+      handlers.onError?.(`Gemini Live ${lastFailureReason}`);
       resolveReady(false);
       return;
     }
@@ -357,10 +364,8 @@ export function createGeminiLiveCallSession(
   const handleError = (ev: unknown) => {
     if (errored) return;
     errored = true;
-    const rawErr = (ev as { error?: unknown; message?: unknown })?.error
-      ?? (ev as { message?: unknown })?.message
-      ?? 'WebSocket error';
-    handlers.onError?.(`Gemini Live 连接异常: ${sanitize(rawErr)}`);
+    lastFailureReason = `连接异常: ${describeLiveWsErrorEvent(ev, sanitize)}`;
+    handlers.onError?.(`Gemini Live ${lastFailureReason}`);
     resolveReady(false);
   };
 
@@ -372,6 +377,9 @@ export function createGeminiLiveCallSession(
     const closeEv = ev as { code?: unknown; reason?: unknown } | undefined;
     const code = typeof closeEv?.code === 'number' ? closeEv.code : undefined;
     const reason = typeof closeEv?.reason === 'string' ? sanitize(closeEv.reason) : undefined;
+    if (!wasClosed && !lastFailureReason && (code !== 1000 || reason)) {
+      lastFailureReason = `close(code=${code ?? '-'}${reason ? `, ${reason}` : ''})`;
+    }
     if (!wasClosed) {
       handlers.onClose?.(code, reason);
     }
@@ -391,6 +399,7 @@ export function createGeminiLiveCallSession(
 
   return {
     isUsable: () => !closed && !errored,
+    getFailureReason: () => lastFailureReason,
     setHandlers: (events) => {
       handlers = events;
     },
@@ -448,7 +457,7 @@ export function createGeminiLiveCallSession(
 }
 
 const EXIT_PHRASE_RE =
-  /^(?:(?:好(?:的|了|啦)?|行(?:了|吧)?|嗯+|哦+)[，,\s]*)?(?:退一?下|挂断(?:通话)?|挂了|结束(?:通话|对话)|关闭(?:通话|实时语音)|没事了?|没别的事了?|不用了?|不要了?|先这样|就这样|再见|拜拜|别说了|闭嘴|晚安)(?:吧|呗|啦|咯|呀|啊|了)*(?:[，,\s]*(?:谢谢|感谢|辛苦了?))?$/i;
+  /^(?:(?:好(?:的|了|啦)?|行(?:了|吧)?|嗯+|哦+)[，,\s]*)?(?:[退推]一?下|挂断(?:通话)?|挂了|结束(?:通话|对话)|关闭(?:通话|实时语音)|没事了?|没别的事了?|不用了?|不要了?|先这样|就这样|再见|拜拜|别说了|闭嘴|晚安)(?:吧|呗|啦|咯|呀|啊|了)*(?:[，,\s]*(?:谢谢|感谢|辛苦了?))?$/i;
 
 /** Recognize spoken hangup/silence phrases during a live call without tripping on casual acknowledgements. */
 export function isLiveCallExitTranscript(text: string): boolean {
@@ -540,11 +549,12 @@ export interface XiaoaiLiveCallControllerOptions {
   bargeInMinThreshold?: number;
   lockedAzimuthToleranceDeg?: number;
   midStreamCheckIntervalMs?: number;
-  onRunCommand: (command: string) => Promise<{ ok: boolean; result: string; endCall?: boolean }>;
+  onRunCommand: (command: string) => Promise<{ ok: boolean; result: string; endCall?: boolean; persisted?: boolean }>;
   onTurnTranscript?: (event: {
     userText: string;
     assistantText: string;
     speaker?: XiaoaiMatchedSpeaker;
+    persistedViaTool?: boolean;
   }) => void | Promise<void>;
   onPhaseChange?: (phase: 'listening' | 'thinking' | 'speaking' | 'idle') => void;
   onEnded?: (reason: string) => void;
@@ -656,6 +666,9 @@ export class XiaoaiLiveCallController {
   private turnInFlight = false;
   private currentTurnUserText = '';
   private currentTurnAssistantText = '';
+  private currentTurnProducedAudio = false;
+  private currentTurnPersistedViaTool = false;
+  private consecutiveResponseTimeouts = 0;
   private readonly cancelledToolIds = new Set<string>();
   private turnCompletionChain: Promise<void> = Promise.resolve();
 
@@ -802,6 +815,25 @@ export class XiaoaiLiveCallController {
       this.responseTimer = undefined;
       if (this.closed || this.state !== 'model_responding') return;
       if (this.player.isPlaying() || this.inFlightToolCalls > 0) return;
+      if (this.pendingEndCall) {
+        this.close('model_end_call');
+        return;
+      }
+      if (
+        !this.currentTurnProducedAudio
+        && !this.currentTurnAssistantText.trim()
+        && this.consecutiveResponseTimeouts === 0
+        && this.session.isUsable()
+      ) {
+        this.consecutiveResponseTimeouts++;
+        this.resetTurnBuffers();
+        this.turnInFlight = false;
+        this.state = 'listening_idle';
+        this.setPhase('listening');
+        this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
+        this.log(`模型本轮静默未回复 (${this.responseTimeoutMs}ms)，恢复待听状态`);
+        return;
+      }
       this.log(`等待模型响应超时 (${this.responseTimeoutMs}ms)，退出实时通话`);
       this.close('response_timeout');
     }, this.responseTimeoutMs);
@@ -827,6 +859,8 @@ export class XiaoaiLiveCallController {
       onAudioChunk: (pcm24kMono) => {
         if (this.closed) return;
         this.clearResponseTimer();
+        this.consecutiveResponseTimeouts = 0;
+        this.currentTurnProducedAudio = true;
         this.turnInFlight = true;
         this.setPhase('speaking');
         this.player.writePcm(pcm24kMono);
@@ -852,6 +886,7 @@ export class XiaoaiLiveCallController {
       onOutputTranscription: (text) => {
         if (this.closed || !text) return;
         this.clearResponseTimer();
+        this.consecutiveResponseTimeouts = 0;
         this.currentTurnAssistantText += text;
       },
       onInterrupted: () => {
@@ -861,6 +896,7 @@ export class XiaoaiLiveCallController {
       onTurnComplete: () => {
         if (this.closed) return;
         this.clearResponseTimer();
+        this.consecutiveResponseTimeouts = 0;
         this.turnCompletionChain = this.turnCompletionChain
           .then(() => this.handleTurnComplete())
           .catch(() => {});
@@ -868,6 +904,7 @@ export class XiaoaiLiveCallController {
       onToolCall: (calls) => {
         if (this.closed) return;
         this.clearResponseTimer();
+        this.consecutiveResponseTimeouts = 0;
         for (const call of calls) {
           void this.handleToolCall(call);
         }
@@ -896,23 +933,37 @@ export class XiaoaiLiveCallController {
     });
   }
 
-  private flushTurnTranscript(): void {
-    const userText = this.currentTurnUserText.trim();
-    const rawAssistantText = this.currentTurnAssistantText.trim();
+  private resetTurnBuffers(): void {
     this.currentTurnUserText = '';
     this.currentTurnAssistantText = '';
-    const silenceMarkerRe = /(?:<no\s+speech>|\{pause\}|\[no\s+speech\])/gi;
+    this.currentTurnProducedAudio = false;
+    this.currentTurnPersistedViaTool = false;
+  }
+
+  private flushTurnTranscript(opts?: { allowAudioOnlyFallback?: boolean }): void {
+    const invisibleRe = /[\u200B-\u200D\u2060\uFEFF]/g;
+    const userText = this.currentTurnUserText.replace(invisibleRe, '').trim();
+    const rawAssistantText = this.currentTurnAssistantText.replace(invisibleRe, '').trim();
+    const producedAudio = this.currentTurnProducedAudio;
+    const persistedViaTool = this.currentTurnPersistedViaTool;
+    this.resetTurnBuffers();
+    const silenceMarkerRe =
+      /(?:<no\s+speech(?:\s+detected)?>|<silence>|<noise>|\[no\s+speech(?:\s+detected)?\]|\[silence\]|\[noise\]|\{pause\}|\{silence\})/gi;
     const hadSilenceMarker = silenceMarkerRe.test(rawAssistantText);
-    const assistantText = hadSilenceMarker
-      ? rawAssistantText.replace(silenceMarkerRe, '').trim()
-      : rawAssistantText;
+    const assistantText = (hadSilenceMarker
+      ? rawAssistantText.replace(silenceMarkerRe, '')
+      : rawAssistantText)
+      .replace(invisibleRe, '')
+      .trim();
     if (hadSilenceMarker && !assistantText) return;
+    if (!assistantText && (!producedAudio || opts?.allowAudioOnlyFallback === false)) return;
     if (!userText && !assistantText) return;
     void Promise.resolve(
       this.onTurnTranscript?.({
         userText,
         assistantText,
         ...(this.activeSpeaker ? { speaker: this.activeSpeaker } : {}),
+        ...(persistedViaTool ? { persistedViaTool: true } : {}),
       }),
     ).catch(() => {});
   }
@@ -1003,7 +1054,7 @@ export class XiaoaiLiveCallController {
       this.inFlightToolCalls++;
       this.clearIdleTimer();
       this.setPhase('thinking');
-      let outcome: { ok: boolean; result: string; endCall?: boolean };
+      let outcome: { ok: boolean; result: string; endCall?: boolean; persisted?: boolean };
       try {
         outcome = await this.onRunCommand(command);
       } catch (err) {
@@ -1015,6 +1066,9 @@ export class XiaoaiLiveCallController {
       if (this.closed || this.cancelledToolIds.has(call.id)) {
         this.cancelledToolIds.delete(call.id);
         return;
+      }
+      if (outcome.persisted) {
+        this.currentTurnPersistedViaTool = true;
       }
       if (outcome.endCall) {
         this.pendingEndCall = true;
@@ -1437,6 +1491,9 @@ export class XiaoaiLiveCallController {
     }
 
     if (playbackActive) {
+      if (this.pendingEndCall) {
+        return;
+      }
       const dynamicEchoFloor = this.vad
         ? Math.max(this.ambientRms * 2.8, refRms * 0.12)
         : Math.max(this.speechRmsThreshold, this.ambientRms * 2.8, refRms * 0.12);
@@ -1554,7 +1611,11 @@ export class XiaoaiLiveCallController {
       this.endCallSafetyTimer = undefined;
     }
     this.cancelledToolIds.clear();
-    this.flushTurnTranscript();
+    if (reason !== 'response_timeout' && reason !== 'session_error') {
+      this.flushTurnTranscript({ allowAudioOnlyFallback: false });
+    } else {
+      this.resetTurnBuffers();
+    }
     try {
       this.player.close();
     } catch {

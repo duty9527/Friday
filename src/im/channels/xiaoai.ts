@@ -1884,9 +1884,9 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       `当前本地时间：${nowText}。`,
       speakerLine,
       '回复要求：',
-      '1. 使用标准自然的中文普通话口语回答，语速平稳适中、吐字清晰，不要急促也不要带外语腔；通常 1 到 3 句话，不念 Markdown 符号、代码块、网址或多余客套。',
-      '2. 需要控制智能家居（灯、空调、鱼缸灯、电视、体脂秤、牙刷、九号电动车、音乐播放等）、读写长期记忆、设置提醒、查天气或执行系统任务时，调用 `run_friday_command` 工具并把用户的完整要求传入 `command`。',
-      '3. 若听到的音频像电视对白、旁人闲聊或非对你的指令，保持静默不接茬。',
+      '1. 始终严格使用标准自然的简体中文普通话口语回答，语速平稳适中、吐字清晰，不要急促也不要带外语腔；无论听起来像什么语言、短句或含英文单词，都绝对禁止切换到英语、西班牙语等其他语种回复；通常 1 到 3 句话，不念 Markdown 符号、代码块、网址或多余客套。',
+      '2. 需要控制智能家居（灯、空调、鱼缸灯、电视、体脂秤、牙刷、九号电动车、音乐播放等）、读写长期记忆、设置提醒、查天气或执行系统任务时，调用 `run_friday_command` 工具并把用户的完整要求传入 `command`；操控电视（如影视仓、历史记录、按确认键）时务必在 `command` 中保留「电视」上下文，不要简化成模糊的「播放《……》」。',
+      '3. 若听到的音频像电视对白、旁人闲聊、听不清的噪声、或明显不是对你说的中文指令，直接保持静默不接茬，不要用外语追问澄清。',
       '4. 当用户明确表示退下、挂断、结束通话、没事了、不用了、再见，或只说一句简短确认已说完时，简短告别后立即调用 `end_voice_call` 工具。',
       contextBlock,
     ].filter(Boolean).join('\n');
@@ -1897,7 +1897,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     target: XiaoaiSshTarget,
     command: string,
     speaker?: XiaoaiMatchedSpeaker,
-  ): Promise<{ ok: boolean; result: string; endCall?: boolean }> {
+  ): Promise<{ ok: boolean; result: string; endCall?: boolean; persisted?: boolean }> {
     const cleanCmd = command.trim();
     if (!cleanCmd) {
       return { ok: false, result: '指令不能为空' };
@@ -1940,6 +1940,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       this.applyFastpathResultState(channel.id, target.id, prevEntry, fastRes);
       this.handleFastpathMeasureHooks(channel.id, target.id, fastRes);
       const speech = fastRes.speech?.trim() || '已执行完成';
+      let persisted = false;
       if (this.ctx.coordinator?.recordFastpathTurn) {
         const replyId = randomUUID();
         this.ctx.markMessageDelivered(replyId, Number.MAX_SAFE_INTEGER);
@@ -1965,6 +1966,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
             replyId,
             origin: inboundOrigin,
           }));
+          persisted = true;
           if (recorded?.replyMessage?.id) {
             this.ctx.markMessageDelivered(recorded.replyMessage.id, Number.MAX_SAFE_INTEGER);
           }
@@ -1975,6 +1977,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       return {
         ok: fastRes.ok ?? true,
         result: speech,
+        ...(persisted ? { persisted: true } : {}),
         ...(fastRes.sessionState?.tvRemoteActive ? { endCall: true } : {}),
       };
     }
@@ -1996,7 +1999,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       return { ok: false, result: '指令提交失败' };
     }
 
-    return await new Promise<{ ok: boolean; result: string }>((resolve) => {
+    return await new Promise<{ ok: boolean; result: string; persisted?: boolean }>((resolve) => {
       let settled = false;
       let unsubscribe: (() => void) | undefined;
       const finish = (text: string) => {
@@ -2010,7 +2013,9 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
           // Ignore
         }
         const clean = text.trim();
-        resolve(clean ? { ok: true, result: clean } : { ok: false, result: '主脑处理超时，未返回结果' });
+        resolve(clean
+          ? { ok: true, result: clean, persisted: true }
+          : { ok: false, result: '主脑处理超时，未返回结果', persisted: true });
       };
       this.liveCallReplyWaiters.set(userMsg.id, { resolve: finish });
 
@@ -2075,11 +2080,32 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
           onLogError: (msg) => console.warn(`[xiaoai-live-player] ${params.channel.id}/${params.target.id}: ${msg}`),
         });
 
-    const ready = await session.waitUntilReady(3_500);
+    const rawHandshakeMs = Number(resolveEnv('FRIDAY_XIAOAI_LIVE_HANDSHAKE_TIMEOUT_MS'));
+    const handshakeTimeoutMs = Number.isFinite(rawHandshakeMs) && rawHandshakeMs >= 1_000 && rawHandshakeMs <= 15_000
+      ? Math.round(rawHandshakeMs)
+      : 5_000;
+    let handshakeErr: string | undefined;
+    let handshakeClose: string | undefined;
+    session.setHandlers({
+      onError: (msg) => {
+        if (!handshakeErr && msg) handshakeErr = msg;
+      },
+      onClose: (code, reason) => {
+        if (!handshakeClose) {
+          handshakeClose = `close(code=${code ?? '-'}${reason ? `, ${reason}` : ''})`;
+        }
+      },
+    });
+
+    const ready = await session.waitUntilReady(handshakeTimeoutMs);
     if (!ready || this.ctx.isClosing()) {
+      const detail = session.getFailureReason?.()
+        || handshakeErr
+        || handshakeClose
+        || (this.ctx.isClosing() ? 'shutting_down' : `timeout after ${handshakeTimeoutMs}ms`);
       session.close();
       player.close();
-      console.warn(`[xiaoai-live] ${params.channel.id}/${params.target.id}: handshake failed, falling back to standard ASR+TTS`);
+      console.warn(`[xiaoai-live] ${params.channel.id}/${params.target.id}: handshake failed (${detail}), falling back to standard ASR+TTS`);
       return undefined;
     }
 
@@ -2135,7 +2161,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         }
       },
       onRunCommand: (command) => this.executeLiveCallCommand(params.channel, params.target, command, params.wakeSpeaker),
-      onTurnTranscript: async ({ userText, assistantText, speaker }) => {
+      onTurnTranscript: async ({ userText, assistantText, speaker, persistedViaTool }) => {
+        if (persistedViaTool) return;
         if (!userText && !assistantText) return;
         if (!this.ctx.coordinator?.recordFastpathTurn) return;
         const replyId = randomUUID();

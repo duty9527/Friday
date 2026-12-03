@@ -648,12 +648,13 @@ async function computeValuation(db, mode = 'noon', offline = false, opts = {}) {
   const nowTs = nowFn();
   const shTime = getShanghaiTimeParts(nowTs);
   const today = shTime.date;
+  const hm = `${String(shTime.hour).padStart(2, '0')}:${String(shTime.minute).padStart(2, '0')}`;
 
   if (holdings.length === 0) {
     const title = mode === 'settle'
       ? `# 🌙 持仓晚间结算 · ${today} 21:30`
       : mode === 'noon'
-        ? `# ☀️ 持仓午间估值 · ${today} 12:00`
+        ? `# ☀️ 持仓午间估值 · ${today} ${hm}`
         : `# 📊 持仓总览 · ${today}`;
     const emptyGroup = calcGroupSummary([]);
     return {
@@ -946,7 +947,7 @@ async function computeValuation(db, mode = 'noon', offline = false, opts = {}) {
   const title = mode === 'settle'
     ? `# 🌙 持仓晚间结算 · ${today} 21:30`
     : mode === 'noon'
-      ? `# ☀️ 持仓午间估值 · ${today} 12:00`
+      ? `# ☀️ 持仓午间估值 · ${today} ${hm}`
       : `# 📊 持仓总览 · ${today}`;
 
   const lines = [

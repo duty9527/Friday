@@ -2384,6 +2384,7 @@ export const FALLBACK_BARE_MODEL_PRICES: Readonly<Record<string, CompactPriceTup
   "gemini-4-hydrogen": [1.5, 7.5, 0.075, -1],
   "gemini-4-hydrogen@eu": [1.65, 8.25, 0.0825, 1.65],
   "gemini-4-hydrogen@us": [1.65, 8.25, 0.0825, 1.65],
+  "gemini-4-live": [0.75, 4.5, -1, -1],
   "gemini-decision-1": [0.1, 0.4, 0.025, 0],
   "gemini-deep-research": [1.6, 9.6, -1, -1],
   "gemini-embedding-001": [0.15, 0, -1, -1],

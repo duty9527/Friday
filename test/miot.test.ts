@@ -1324,6 +1324,69 @@ test('27. command & low-level action route to LX06 ai_service, BLE Mesh, and MiI
   });
 });
 
+test('miot command sends original text to the named OH2P only and keeps explicit LX06 on SSH', async () => {
+  await withTmp(async dir => {
+    const h = createMockHarness({ dir });
+    await runAction('config', { customAliases: { 卧室小爱: '60000208' } }, h.deps);
+    const args = { device: '卧室小爱', text: '测试，我是小爱！  第二句。' };
+    const params = { did: '60000208', siid: 7, aiid: 3, in: [{ piid: 1, value: args.text }] };
+
+    const dry = await runAction('command', { ...args, dryRun: true }, h.deps);
+    assert.equal(dry.ok, true);
+    assert.equal(dry.data.device.ip, '192.0.2.155');
+    assert.deepEqual(dry.data.plan, { method: 'action', params });
+    assert.equal(h.udpCalls.length, 0);
+
+    const live = await runAction('command', args, h.deps);
+    assert.equal(live.ok, true);
+    assert.equal(live.data.result.code, 0);
+    assert.match(live.message, /未确认现场出声/);
+    assertNoTokenLeak(live);
+    assert.deepEqual(h.udpCalls, [{ ip: '192.0.2.155', tokenHex: TOKENS.oh2p, method: 'action', params, timeoutMs: 3500 }]);
+    assert.equal(h.sshTextCalls.length, 0);
+
+    const lx06 = await runAction('command', { device: 'lx06', text: '查询今天天气' }, h.deps);
+    assert.equal(lx06.ok, true);
+    assert.equal(h.sshTextCalls[0]!.target.userHost, 'root@192.0.2.104');
+    assert.match(h.sshTextCalls[0]!.cmd, /ai_service/);
+    assert.equal(h.udpCalls.length, 1);
+  });
+});
+
+test('miot command never falls back to LX06 or repeats an OH2P announcement with uncertain acknowledgement', async () => {
+  await withTmp(async dir => {
+    const h = createMockHarness({ dir, protectedDevices: ['60000208'] });
+    const args = { did: '60000208', text: '测试，我是小爱' };
+    for (const invalid of [
+      { device: '不存在的音箱' }, { device: '空气炸锅' }, { device: '' }, { device: ['lx06'] },
+      { did: args.did, speakerSsh: 'root@192.0.2.104' },
+    ]) {
+      assert.equal((await runAction('command', { text: args.text, ...invalid }, h.deps)).ok, false);
+    }
+    const blocked = await runAction('command', args, h.deps);
+    assert.equal(blocked.data.blocked, true);
+    assert.equal(h.udpCalls.length, 0);
+    await runAction('config', { protectedDevices: [] }, h.deps);
+    h.advanceTime(6_000); // Cache old enough to otherwise trigger the MiIO refresh/retry path.
+
+    let calls = 0;
+    const timeout = await runAction('command', args, { ...h.deps, udpCall: async () => {
+      calls++;
+      throw new Error('UDP 无响应');
+    } });
+    assert.equal(timeout.ok, false);
+    assert.match(timeout.message, /UDP 无响应/);
+    assert.equal(calls, 1);
+
+    for (const [result, message] of [[{}, /未收到明确/], [{ code: -4004 }, /code=-4004/]] as const) {
+      const res = await runAction('command', args, { ...h.deps, udpCall: async () => ({ result }) });
+      assert.equal(res.ok, false);
+      assert.match(res.message, message);
+    }
+    assert.equal(h.sshTextCalls.length, 0);
+  });
+});
+
 test('28. discoverSpeakerSsh follows priority: args -> config.json -> state.sqlite (preferring enabled lx06) -> rejects unconfigured', async () => {
   await withTmp(async dir => {
     const dataDir = join(dir, 'plugins', 'miot');

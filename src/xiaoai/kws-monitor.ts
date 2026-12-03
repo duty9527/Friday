@@ -2640,7 +2640,7 @@ export class XiaoaiKwsMonitor {
       const shouldRescue =
         speechLen >= msToSamples(300)
         && Date.now() - worker.lastWakeAt >= this.cooldownMs
-        && (!this.isHardwareLowGainStream(worker) || maxRms >= 0.00060);
+        && (!this.isHardwareLowGainStream(worker) || maxRms >= 0.0010);
       const burstMulti = shouldRescue
         ? concatMultiArrays(worker.kwsBurstMultiMics, worker.kwsBurstMultiRef, Math.max(0, rawBurst.length - keep))
         : undefined;
@@ -3039,7 +3039,6 @@ export class XiaoaiKwsMonitor {
         }
         return;
       }
-      this.recordOwnerDoa(worker, rescueDoa, wakeGate.score);
       const recognizer = await this.ensureRecognizer();
       if (!recognizer || !isRescueValid()) {
         return;
@@ -3073,6 +3072,7 @@ export class XiaoaiKwsMonitor {
       ) {
         return;
       }
+      this.recordOwnerDoa(worker, rescueDoa, wakeGate.score);
 
       if (!match.remainder) {
         const postChunks = [...worker.kwsPostRescueChunks];

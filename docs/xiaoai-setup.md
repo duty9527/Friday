@@ -240,7 +240,11 @@ friday timer add --name "每日早报" --daily-at 08:00 --channel xiaoai \
 
   # 通过 LX06 小爱静默执行自然语言指令
   friday plugin run miot command --args '{"text":"打开客厅空调"}'
+
+  # 通过已配对的 OH2P 原文播报（此例假设 customAliases 已配置“卧室小爱”）
+  friday plugin run miot command --args '{"device":"卧室小爱","text":"测试，我是小爱"}'
   ```
+  OH2P 播报使用米家中枢缓存中的该设备 token，经局域网调用 `play-text`，不需要 SSH 或云端登录。可在 `miot/config.json` 的 `customAliases` 中加上「别名: 设备 DID 字符串」；`dryRun:true` 可先核对目标。`code=0` 表示设备已受理，不代表现场听见。
 - **小爱语音与定时联动示例**：
   - 状态查询：**“星期五，家里哪些灯开着”**、**“星期五，空气炸锅还剩几分钟”**
   - 设备控制：**“星期五，打开卧室灯”**、**“星期五，关掉客厅灯”**、**“星期五，空气炸锅 180 度 10 分钟”**

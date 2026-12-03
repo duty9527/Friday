@@ -523,6 +523,8 @@ async function runYtDlpSearch(source, query, limit, ytDlpBin, deps = {}) {
       '--ignore-errors',
       '--js-runtimes',
       'node',
+      '--remote-components',
+      'ejs:github',
       ...(ephemeralCookies ? ['--cookies', ephemeralCookies] : []),
       `${prefix}${limit}:${query}`,
     ];
@@ -1092,6 +1094,8 @@ export async function downloadOnlineAudioFile(params, deps = {}) {
         'postprocess:FRIDAY_PP_PROGRESS:%(progress.status)s|%(progress.postprocessor)s',
         '--js-runtimes',
         'node',
+        '--remote-components',
+        'ejs:github',
         '-x',
         '--audio-format',
         audioFormat,

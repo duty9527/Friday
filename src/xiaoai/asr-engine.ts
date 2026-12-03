@@ -647,6 +647,31 @@ function createNoopLiveAsrSession(): LiveAsrSession {
   };
 }
 
+/** Extract a non-empty, sanitized description from a WebSocket error event. */
+export function describeLiveWsErrorEvent(ev: unknown, sanitize: (err: unknown) => string): string {
+  const errObj = (ev as { error?: unknown })?.error;
+  const candidates: unknown[] = [];
+  if (errObj instanceof Error) {
+    const code = (errObj as { code?: unknown }).code;
+    candidates.push(errObj.message, code, errObj.name);
+  } else if (errObj !== undefined) {
+    candidates.push(errObj);
+  }
+  candidates.push((ev as { message?: unknown })?.message);
+  const evType = (ev as { type?: unknown })?.type;
+  if (typeof evType === 'string' && evType.trim() && evType.trim().toLowerCase() !== 'error') {
+    candidates.push(evType);
+  }
+  for (const item of candidates) {
+    if (item === undefined || item === null) continue;
+    const raw = typeof item === 'string' ? item.trim() : sanitize(item).trim();
+    if (raw && raw !== '[object Object]' && raw !== '[object Event]') {
+      return sanitize(raw);
+    }
+  }
+  return 'WebSocket error';
+}
+
 /**
  * Open a streaming `gemini-3.5-transcribe-live` WebSocket session with causal AGC, pre-handshake
  * audio queueing, live interim/final transcript tracking, and bounded post-speech timeout.
@@ -871,10 +896,7 @@ export function createGeminiLiveTranscribeSession(params: {
   const handleError = (ev: unknown) => {
     if (errored) return;
     errored = true;
-    const rawErr = (ev as { error?: unknown; message?: unknown })?.error
-      ?? (ev as { message?: unknown })?.message
-      ?? 'WebSocket error';
-    params.onLogError?.(`Live ASR 连接异常: ${sanitize(rawErr)}`);
+    params.onLogError?.(`Live ASR 连接异常: ${describeLiveWsErrorEvent(ev, sanitize)}`);
     notifySetupWaiters();
     notifyTurnWaiters();
   };

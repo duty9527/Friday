@@ -1071,12 +1071,12 @@ function describeFryer(s) {
   return parts.join('，');
 }
 
-async function miioCall(ctx, device, method, params) {
+async function miioCall(ctx, device, method, params, { retry = true } = {}) {
   let tokenHex = ctx.snapshot?.tokenByDid?.[device.did];
   if (!tokenHex) throw new MiotError(`设备 ${fullName(device)} 缺少 token（中枢未下发），无法局域网直控。`);
   if (!device.ip) throw new MiotError(`设备 ${fullName(device)} 缺少局域网 IP。`);
   let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
     try {
       const reply = await ctx.udp({ ip: device.ip, tokenHex, method, params, timeoutMs: ctx.cfg.udpTimeoutMs });
       if (reply && reply.error) {
@@ -1088,7 +1088,7 @@ async function miioCall(ctx, device, method, params) {
       if (e instanceof MiotError && /设备返回错误/.test(e.message)) throw e;
     }
   }
-  if (ctx.snapshot?.source === 'cache' && (ctx.snapshot.ageMs ?? 0) > 5_000) {
+  if (retry && ctx.snapshot?.source === 'cache' && (ctx.snapshot.ageMs ?? 0) > 5_000) {
     try {
       const refreshed = await loadSnapshot(ctx, { refresh: true, needHotData: false });
       const updated = refreshed.devices.find(d => String(d.did) === String(device.did));
@@ -2270,8 +2270,58 @@ async function handleActionCall(ctx) {
 
 // ---- command --------------------------------------------------------------
 
+async function handleSpeakerAnnouncement(ctx) {
+  const { args } = ctx;
+  const title = '小爱播报失败';
+  const text = typeof args.text === 'string' ? args.text : '';
+  if (!text.trim() || text.length > MAX_NLP_TEXT) {
+    return failure(title, `请提供 1 至 ${MAX_NLP_TEXT} 字的播报文本。`);
+  }
+  if (typeof args.speakerSsh === 'string' && args.speakerSsh.trim()) {
+    return failure(title, '指定局域网播报设备时不能同时覆盖 speakerSsh。');
+  }
+
+  const device = await resolveFromArgs(ctx);
+  const name = fullName(device);
+  const base = publicDevice(device);
+  // Only models with a verified local play-text action are supported here.
+  if (device.category !== 'speaker' || device.controlChannel !== 'miio_udp' || device.model !== 'xiaomi.wifispeaker.oh2p') {
+    return failure(title, `未为「${name}」配置局域网原文播报，不会改发默认音箱。`, { device: base });
+  }
+  const blocked = assertNotProtected(ctx, device, title);
+  if (blocked) return blocked;
+
+  // MIoT speaker OH2P :1 — Intelligent Speaker / Play Text / Text Content.
+  const params = { did: device.did, siid: 7, aiid: 3, in: [{ piid: 1, value: text }] };
+  const data = { transport: 'miio_udp', device: base };
+  if (isDry(args)) {
+    return success('小爱播报（预演）', `将通过「${name}」原文播报。`, {
+      ...data, dryRun: true, plan: { method: 'action', params },
+    });
+  }
+  // Do not replay an announcement if only its acknowledgement was lost.
+  const reply = await miioCall(ctx, device, 'action', params, { retry: false });
+  const code = reply?.result?.code;
+  if (code !== 0 && code !== 1) {
+    const reason = typeof code === 'number' ? `返回 code=${code}` : '未收到明确的播报回执';
+    return failure(title, `「${name}」${reason}。`, { ...data, result: { code } });
+  }
+  return success('小爱播报', `「${name}」已受理播报（code=${code}），未确认现场出声。`, {
+    ...data, result: { code }, ...(code === 1 ? { acceptedAsync: true } : {}),
+  });
+}
+
 async function handleCommand(ctx) {
   const { args } = ctx;
+  // Preserve existing unqualified NLP calls and the legacy explicit LX06 selector.
+  const legacyLx06 = typeof args.device === 'string' && args.device.trim().toLowerCase() === 'lx06';
+  if (args.did !== undefined || args.room !== undefined || (args.device !== undefined && !legacyLx06)) {
+    try {
+      return await handleSpeakerAnnouncement(ctx);
+    } catch (err) {
+      return failFromError('小爱播报失败', err);
+    }
+  }
   let text;
   try {
     text = cleanNlpText(args.text);

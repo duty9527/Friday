@@ -846,6 +846,8 @@ test('streaming download progress parsing, live dashboard progress, active-job p
 test('music voice fastpath parses playback commands silently and bails out on TV/download/complex utterances', async () => {
   assert.deepEqual(parseMusicVoiceUtterance('星期五，放首歌'), { kind: 'play', shuffle: true });
   assert.deepEqual(parseMusicVoiceUtterance('播放《晴天》'), { kind: 'play', query: '晴天' });
+  assert.deepEqual(parseMusicVoiceUtterance('帮我播放一首王力宏的心跳'), { kind: 'play', query: '王力宏的心跳' });
+  assert.deepEqual(parseMusicVoiceUtterance('播放《新上海滩》'), { kind: 'play', query: '新上海滩' });
   assert.deepEqual(parseMusicVoiceUtterance('下一首'), { kind: 'next' });
   assert.deepEqual(parseMusicVoiceUtterance('暂停音乐'), { kind: 'pause' });
   assert.deepEqual(parseMusicVoiceUtterance('继续播放'), { kind: 'resume' });
@@ -860,6 +862,8 @@ test('music voice fastpath parses playback commands silently and bails out on TV
   assert.equal(parseMusicVoiceUtterance('打开客厅电视'), undefined);
   assert.equal(parseMusicVoiceUtterance('明天早上8点播放音乐'), undefined);
   assert.equal(parseMusicVoiceUtterance('播放电视动画'), undefined);
+  assert.equal(parseMusicVoiceUtterance('播放《新上海滩》第十四集'), undefined);
+  assert.equal(parseMusicVoiceUtterance('播放影视仓历史记录'), undefined);
 
   const { root, homeDir, musicDir } = makeTempWorkspace();
   try {
@@ -888,6 +892,22 @@ test('music voice fastpath parses playback commands silently and bails out on TV
       assert.equal(silentRes.handled, true);
       assert.equal(silentRes.ok, true);
       assert.equal(silentRes.speech, undefined, `${phrase} must return silent speech=undefined`);
+    }
+
+    for (const tvPhrase of ['播放', '暂停', '继续播放']) {
+      const tvYieldRes = await handleMusicVoiceFastpath(
+        {
+          text: tvPhrase,
+          channelId: 'xiaoai-lx06',
+          platform: 'xiaoai',
+          sessionState: { tvRemoteActive: true },
+        },
+        { homeDir },
+        async () => {
+          throw new Error('must not run music action while tvRemoteActive');
+        },
+      );
+      assert.equal(tvYieldRes.handled, false, `${tvPhrase} must yield when tvRemoteActive is true`);
     }
   } finally {
     stopAllMusicWatchers();

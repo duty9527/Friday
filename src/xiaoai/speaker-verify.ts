@@ -1083,7 +1083,9 @@ export class XiaoaiSpeakerManager {
     const wakeThreshold = isBareWake
       ? (opts?.source === 'kws'
         ? Math.max(0.17, baseThreshold - (isUltraShortWake ? 0.21 : 0.18))
-        : Math.max(0.23, baseThreshold - (isUltraShortWake ? 0.19 : 0.15)))
+        : (isUltraShortWake
+          ? Math.max(0.23, baseThreshold - 0.19)
+          : Math.max(0.28, baseThreshold - 0.10)))
       : Math.max(0.23, baseThreshold - 0.15);
     return this.matchSamples(wakeAudio, sampleRate, {
       speakerVerify: opts?.speakerVerify,
