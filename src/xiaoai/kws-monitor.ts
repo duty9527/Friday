@@ -54,100 +54,95 @@ import {
   hasLeadingXiaoaiWakeWord,
   isXiaoaiFollowUpCancel,
   isXiaoaiSilenceCommand,
+  matchesXiaoaiWakeConfirmText,
 } from './utterance-utils.js';
 
 export { computeRms, normalizeUtteranceSamples };
 
-export const XIAOAI_KEYWORDS_VERSION = 'v7';
+export const XIAOAI_KEYWORDS_VERSION = 'v8';
 
 export const DEFAULT_XIAOAI_KEYWORDS = [
-  // 星期五 (bare wake word + universal catch-all when prefix is slurred)
-  'x īng q ī w ǔ :1.70 #0.11 @星期五',
-  'x īng q ì w ǔ :1.70 #0.11 @星期五',
-  'x īng q í w ǔ :1.70 #0.11 @星期五',
-  'x īng q ǐ w ǔ :1.60 #0.12 @星期五',
-  'x īng q i w ǔ :1.60 #0.12 @星期五',
-  'x īng q ī w u :1.60 #0.12 @星期五',
-  'x īng q i w u :1.60 #0.12 @星期五',
-  'x íng q ī w ǔ :1.60 #0.12 @星期五',
-  'x íng q í w ǔ :1.60 #0.12 @星期五',
-  'x īn q ī w ǔ :1.70 #0.11 @星期五',
-  'x īn q ì w ǔ :1.70 #0.11 @星期五',
-  'x īn q í w ǔ :1.70 #0.11 @星期五',
-  'x īn q ǐ w ǔ :1.60 #0.12 @星期五',
-  'x īn q i w ǔ :1.60 #0.12 @星期五',
-  'x īn q ī w u :1.60 #0.12 @星期五',
-  'x ìn q ī w ǔ :1.60 #0.12 @星期五',
-  'x ìn q ì w ǔ :1.60 #0.12 @星期五',
-  'x ìn q í w ǔ :1.60 #0.12 @星期五',
-  'x īng q ī w ù :1.60 #0.12 @星期五',
-  'x īn q ī w ù :1.60 #0.12 @星期五',
-  'x īn q ì w ù :1.60 #0.12 @星期五',
-  'x īng q ī w ú :1.60 #0.12 @星期五',
-  'x īn q ī w ú :1.60 #0.12 @星期五',
-  'x īng q í w ú :1.60 #0.12 @星期五',
-  'x īn q í w ú :1.60 #0.12 @星期五',
+  // 星期五 (bare wake word + tightened thresholds to curb false wakes)
+  'x īng q ī w ǔ :1.45 #0.16 @星期五',
+  'x īng q ì w ǔ :1.45 #0.16 @星期五',
+  'x īng q í w ǔ :1.45 #0.16 @星期五',
+  'x īng q ǐ w ǔ :1.40 #0.17 @星期五',
+  'x īng q i w ǔ :1.40 #0.17 @星期五',
+  'x īng q ī w u :1.40 #0.17 @星期五',
+  'x íng q ī w ǔ :1.40 #0.17 @星期五',
+  'x íng q í w ǔ :1.40 #0.17 @星期五',
+  'x īn q ī w ǔ :1.45 #0.16 @星期五',
+  'x īn q ì w ǔ :1.45 #0.16 @星期五',
+  'x īn q í w ǔ :1.45 #0.16 @星期五',
+  'x īn q ǐ w ǔ :1.40 #0.17 @星期五',
+  'x īn q i w ǔ :1.40 #0.17 @星期五',
+  'x īn q ī w u :1.40 #0.17 @星期五',
+  'x ìn q ī w ǔ :1.40 #0.17 @星期五',
+  'x īng q ī w ù :1.40 #0.17 @星期五',
+  'x īn q ī w ù :1.40 #0.17 @星期五',
+  'x īng q ī w ú :1.40 #0.17 @星期五',
+  'x īn q ī w ú :1.40 #0.17 @星期五',
   // 你好星期五
-  'n ǐ h ǎo x īng q ī w ǔ :1.65 #0.11 @你好星期五',
-  'n í h ǎo x īng q ī w ǔ :1.65 #0.11 @你好星期五',
-  'n í h ǎo x īng q ì w ǔ :1.65 #0.11 @你好星期五',
-  'n í h ǎo x īng q i w ǔ :1.65 #0.11 @你好星期五',
-  'n ǐ h ǎo x īn q ī w ǔ :1.65 #0.11 @你好星期五',
-  'n ǐ h ǎo x īn q ì w ǔ :1.65 #0.11 @你好星期五',
-  'n í h ǎo x īn q ī w ǔ :1.65 #0.11 @你好星期五',
-  'n ǐ h ǎo x īn q ì w ù :1.65 #0.11 @你好星期五',
+  'n ǐ h ǎo x īng q ī w ǔ :1.50 #0.14 @你好星期五',
+  'n í h ǎo x īng q ī w ǔ :1.50 #0.14 @你好星期五',
+  'n í h ǎo x īng q ì w ǔ :1.50 #0.14 @你好星期五',
+  'n í h ǎo x īng q i w ǔ :1.50 #0.14 @你好星期五',
+  'n ǐ h ǎo x īn q ī w ǔ :1.50 #0.14 @你好星期五',
+  'n ǐ h ǎo x īn q ì w ǔ :1.50 #0.14 @你好星期五',
+  'n í h ǎo x īn q ī w ǔ :1.50 #0.14 @你好星期五',
+  'n ǐ h ǎo x īn q ì w ù :1.50 #0.14 @你好星期五',
   // 嘿星期五 / 诶星期五
-  'h ēi x īng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h éi x īng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h èi x īng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h ěi x īng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h ēi x īng q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'h éi x īng q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'h èi x īng q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'h ēi x īng q i w ǔ :1.75 #0.11 @嘿星期五',
-  'h éi x īng q i w ǔ :1.75 #0.11 @嘿星期五',
-  'h ēi x íng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h ēi x īn q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h ēi x īn q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'h ēi x ìn q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h ēi x ìn q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'h éi x īn q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'h èi x īn q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'ēi x īng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'éi x īng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'èi x īng q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'ēi x īng q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'éi x īng q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'èi x īng q ì w ǔ :1.75 #0.11 @嘿星期五',
-  'ēi x īn q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'éi x īn q ī w ǔ :1.75 #0.11 @嘿星期五',
-  'èi x īn q ī w ǔ :1.75 #0.11 @嘿星期五',
+  'h ēi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h éi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h èi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h ěi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'h éi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'h èi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x īng q i w ǔ :1.55 #0.14 @嘿星期五',
+  'h éi x īng q i w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x íng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x īn q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x ìn q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x ìn q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'h éi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h èi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'ēi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'éi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'èi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'ēi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'éi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'èi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
+  'ēi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'éi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'èi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
   // 嗨星期五 / 唉星期五
-  'h āi x īng q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'h ái x īng q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'h ài x īng q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'h āi x īng q ì w ǔ :1.75 #0.11 @嗨星期五',
-  'h ái x īng q ì w ǔ :1.75 #0.11 @嗨星期五',
-  'h ài x īng q ì w ǔ :1.75 #0.11 @嗨星期五',
-  'h āi x īn q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'h ái x īn q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'h ài x īn q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'āi x īng q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'ài x īng q ī w ǔ :1.75 #0.11 @嗨星期五',
-  'āi x īng q ì w ǔ :1.75 #0.11 @嗨星期五',
-  'ài x īng q ì w ǔ :1.75 #0.11 @嗨星期五',
+  'h āi x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'h ái x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'h ài x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'h āi x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
+  'h ái x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
+  'h ài x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
+  'h āi x īn q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'h ái x īn q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'h ài x īn q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'āi x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'ài x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
+  'āi x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
+  'ài x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
   // 喂星期五
-  'w èi x īng q ī w ǔ :1.75 #0.11 @喂星期五',
-  'w éi x īng q ī w ǔ :1.75 #0.11 @喂星期五',
-  'w èi x īng q ì w ǔ :1.75 #0.11 @喂星期五',
-  'w éi x īng q ì w ǔ :1.75 #0.11 @喂星期五',
-  'w èi x īn q ī w ǔ :1.75 #0.11 @喂星期五',
-  'w éi x īn q ī w ǔ :1.75 #0.11 @喂星期五',
+  'w èi x īng q ī w ǔ :1.55 #0.14 @喂星期五',
+  'w éi x īng q ī w ǔ :1.55 #0.14 @喂星期五',
+  'w èi x īng q ì w ǔ :1.55 #0.14 @喂星期五',
+  'w éi x īng q ì w ǔ :1.55 #0.14 @喂星期五',
+  'w èi x īn q ī w ǔ :1.55 #0.14 @喂星期五',
+  'w éi x īn q ī w ǔ :1.55 #0.14 @喂星期五',
   // 呼叫星期五
-  'h ū j iào x īng q ī w ǔ :1.55 #0.13 @呼叫星期五',
-  'h ū j iào x īng q ì w ǔ :1.55 #0.13 @呼叫星期五',
-  'h ū j iāo x īng q ī w ǔ :1.55 #0.13 @呼叫星期五',
-  'h ù j iāo x īn q ī w ǔ :1.55 #0.13 @呼叫星期五',
+  'h ū j iào x īng q ī w ǔ :1.45 #0.15 @呼叫星期五',
+  'h ū j iào x īng q ì w ǔ :1.45 #0.15 @呼叫星期五',
+  'h ū j iāo x īng q ī w ǔ :1.45 #0.15 @呼叫星期五',
+  'h ù j iāo x īn q ī w ǔ :1.45 #0.15 @呼叫星期五',
 ];
 
 const SAMPLE_RATE = 16_000;
@@ -308,6 +303,9 @@ export interface XiaoaiKwsMonitorOptions {
   endSilenceMs?: number;
   maxUtteranceMs?: number;
   speechRmsThreshold?: number;
+  minWakeDurationMs?: number;
+  minLowGainWakeRms?: number;
+  wakeAsrConfirm?: boolean;
   asrWakeRescue?: boolean;
   idleEnergyGate?: boolean;
   sshRunner?: XiaoaiSshRunner;
@@ -495,6 +493,8 @@ interface ActiveWorker {
   activeWakeDurationMs: number;
   activeWakeUrgent?: boolean;
   activeWakeSpeaker?: XiaoaiMatchedSpeaker;
+  activeWakeScore?: number;
+  activeWakeMaxRms?: number;
   activeWakeDoa?: number;
   activeWakeSilent: boolean;
   isFollowUpCapture: boolean;
@@ -892,10 +892,10 @@ function defaultSpotterFactory(config: { modelsDir: string; keywordsFile: string
       provider: 'cpu',
       debug: 0,
     },
-    maxActivePaths: 10,
+    maxActivePaths: 8,
     numTrailingBlanks: 0,
-    keywordsScore: 1.55,
-    keywordsThreshold: 0.12,
+    keywordsScore: 1.45,
+    keywordsThreshold: 0.16,
     keywordsFile: config.keywordsFile,
   });
   return {
@@ -961,8 +961,8 @@ export function computeKwsGain(samples: Float32Array, ambientRms: number): numbe
     const abs = Math.abs(samples[i] ?? 0);
     if (abs > peak) peak = abs;
   }
-  const ambientGain = Math.min(80, Math.max(1, 0.065 / Math.max(ambientRms || 0.0006, 0.00018)));
-  const peakCap = peak > 0.001 ? 0.55 / peak : 80;
+  const ambientGain = Math.min(40, Math.max(1, 0.045 / Math.max(ambientRms || 0.0006, 0.00022)));
+  const peakCap = peak > 0.001 ? 0.55 / peak : 40;
   return Math.max(1, Math.min(ambientGain, peakCap));
 }
 
@@ -993,8 +993,8 @@ export function computeKwsIdleGateRms(
   speechRmsThreshold = DEFAULT_SPEECH_RMS_THRESHOLD,
 ): number {
   if (sampleFormat === 'array8') {
-    const safeAmbient = Math.max(0.00018, ambientRms || 0.00025);
-    return Math.max(0.00038, Math.min(0.0014, safeAmbient * 1.40));
+    const safeAmbient = Math.max(0.00022, ambientRms || 0.00030);
+    return Math.max(0.00060, Math.min(0.0018, safeAmbient * 1.75));
   }
   if (sampleFormat === 's32le') {
     const safeAmbient = Math.max(0.00025, ambientRms || 0.00035);
@@ -1124,6 +1124,9 @@ export class XiaoaiKwsMonitor {
   private readonly endSilenceMs: number;
   private readonly maxUtteranceMs: number;
   private readonly speechRmsThreshold: number;
+  private readonly minWakeDurationMs: number;
+  private readonly minLowGainWakeRms: number;
+  private readonly wakeAsrConfirm: boolean;
   private readonly asrWakeRescue: boolean;
   private readonly idleEnergyGate: boolean;
   private readonly options: XiaoaiKwsMonitorOptions;
@@ -1153,6 +1156,9 @@ export class XiaoaiKwsMonitor {
     this.endSilenceMs = options.endSilenceMs ?? DEFAULT_END_SILENCE_MS;
     this.maxUtteranceMs = options.maxUtteranceMs ?? DEFAULT_MAX_UTTERANCE_MS;
     this.speechRmsThreshold = options.speechRmsThreshold ?? DEFAULT_SPEECH_RMS_THRESHOLD;
+    this.minWakeDurationMs = options.minWakeDurationMs ?? (options.spotterFactory ? 0 : 240);
+    this.minLowGainWakeRms = options.minLowGainWakeRms ?? (options.spotterFactory ? 0 : 0.00065);
+    this.wakeAsrConfirm = options.wakeAsrConfirm ?? !options.spotterFactory;
     this.asrWakeRescue = options.asrWakeRescue ?? !options.spotterFactory;
     this.idleEnergyGate = options.idleEnergyGate ?? !options.spotterFactory;
     this.denoiserManager = new XiaoaiSpeechDenoiserManager({
@@ -1430,6 +1436,8 @@ export class XiaoaiKwsMonitor {
         activeWakeDurationMs: 0,
         activeWakeUrgent: undefined,
         activeWakeSpeaker: undefined,
+        activeWakeScore: undefined,
+        activeWakeMaxRms: undefined,
         activeWakeDoa: undefined,
         activeWakeSilent: false,
         isFollowUpCapture: false,
@@ -1561,6 +1569,8 @@ export class XiaoaiKwsMonitor {
     worker.activeWakeDurationMs = 0;
     worker.activeWakeUrgent = undefined;
     worker.activeWakeSpeaker = undefined;
+    worker.activeWakeScore = undefined;
+    worker.activeWakeMaxRms = undefined;
     worker.activeWakeDoa = undefined;
     worker.activeWakeSilent = false;
     worker.isFollowUpCapture = true;
@@ -1991,6 +2001,8 @@ export class XiaoaiKwsMonitor {
     worker.activeWakeDurationMs = 0;
     worker.activeWakeUrgent = undefined;
     worker.activeWakeSpeaker = undefined;
+    worker.activeWakeScore = undefined;
+    worker.activeWakeMaxRms = undefined;
     worker.activeWakeDoa = undefined;
     worker.activeWakeSilent = false;
     worker.currentMaxWaitMs = this.maxWaitSpeechMs;
@@ -2471,6 +2483,101 @@ export class XiaoaiKwsMonitor {
     this.maybeHibernateKwsAfterChunk(worker, spotter, chunkRms);
   }
 
+  private checkWakePhysicsGate(
+    worker: ActiveWorker,
+    keyword: string,
+    wakeSlice: Float32Array,
+    wakeRms: number,
+    doa?: number,
+  ): { ok: true; wakeDurationMs: number; effectiveWakeRms: number } | { ok: false } {
+    const wakeSliceRms = computeRms(wakeSlice);
+    const effectiveWakeRms = Math.max(wakeRms, wakeSliceRms);
+    const doaLog = doa !== undefined ? ` doa=${doa}°` : '';
+    if (this.minLowGainWakeRms > 0 && this.isHardwareLowGainStream(worker) && effectiveWakeRms < this.minLowGainWakeRms) {
+      console.log(
+        `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by energy gate (maxRms=${effectiveWakeRms.toFixed(5)} < ${this.minLowGainWakeRms.toFixed(5)}${doaLog})`,
+      );
+      return { ok: false };
+    }
+    const wakeDurationMs = measureWakeSpeechDurationMs(wakeSlice, SAMPLE_RATE);
+    if (this.minWakeDurationMs > 0 && wakeDurationMs < this.minWakeDurationMs) {
+      console.log(
+        `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by duration gate (dur=${wakeDurationMs}ms < ${this.minWakeDurationMs}ms, maxRms=${effectiveWakeRms.toFixed(5)}${doaLog})`,
+      );
+      return { ok: false };
+    }
+    return { ok: true, wakeDurationMs, effectiveWakeRms };
+  }
+
+  private clearKwsRingBuffers(worker: ActiveWorker, spotter?: XiaoaiKwsSpotter): void {
+    if (spotter && worker.kwsStream) {
+      spotter.reset(worker.kwsStream);
+    }
+    worker.kwsRingChunks = [];
+    worker.kwsRingSamples = 0;
+    worker.kwsMultiRingMics = createEmptyMicArrays();
+    worker.kwsMultiRingRef = [];
+    worker.kwsMultiRingSamples = 0;
+  }
+
+  private startKwsWakeAsyncCheck(
+    worker: ActiveWorker,
+    spotter: XiaoaiKwsSpotter,
+  ): { rescueId: number; captureEpoch: number } {
+    const rescueId = ++worker.kwsWakeRescueId;
+    const captureEpoch = worker.captureEpoch;
+    worker.kwsWakeRescueInFlight = true;
+    worker.kwsWakeRescueChunks = [];
+    worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
+    worker.kwsWakeRescueMultiRef = [];
+    worker.kwsWakeRescueSamples = 0;
+    this.clearKwsRingBuffers(worker, spotter);
+    return { rescueId, captureEpoch };
+  }
+
+  private replayWakeRescueBufferedChunks(
+    worker: ActiveWorker,
+    spotter: XiaoaiKwsSpotter,
+    bufferedChunks: Float32Array[],
+    bufferedMics: Float32Array[][],
+    bufferedRef: Float32Array[],
+  ): void {
+    for (let i = 0; i < bufferedChunks.length; i++) {
+      if (this.closed || worker.stopped || (worker.mode !== 'probing' && worker.mode !== 'capturing')) {
+        break;
+      }
+      const chunk = bufferedChunks[i]!;
+      let multi: MultiChannelAudioChunk | undefined;
+      if (bufferedMics.length >= 2 && (bufferedMics[0]?.[i]?.length ?? 0) === chunk.length) {
+        const mics = bufferedMics.map(arr => arr[i]!);
+        const ref = bufferedRef[i] && bufferedRef[i]!.length === chunk.length
+          ? bufferedRef[i]!
+          : new Float32Array(0);
+        multi = {
+          mics,
+          ref,
+          refRms: ref.length > 0 ? computeRms(ref) : 0,
+        };
+      }
+      this.processWorkerSamples(worker, spotter, chunk, multi);
+    }
+  }
+
+  private async confirmWakeSliceWithLocalAsr(
+    samples: Float32Array,
+  ): Promise<{ confirmed: boolean; rawText?: string }> {
+    const recognizer = await this.ensureRecognizer();
+    if (!recognizer) {
+      return { confirmed: true };
+    }
+    try {
+      const rawText = await recognizer.transcribe(samples, SAMPLE_RATE, { localOnly: true });
+      return { confirmed: matchesXiaoaiWakeConfirmText(rawText), rawText };
+    } catch {
+      return { confirmed: true };
+    }
+  }
+
   private feedSpotterAndCheckWake(
     worker: ActiveWorker,
     spotter: XiaoaiKwsSpotter,
@@ -2502,10 +2609,17 @@ export class XiaoaiKwsMonitor {
         return true;
       }
       const gateRes = this.evaluateWakeSpeakerGate(worker, keyword, undefined, true);
+      const wakeRms = Math.max(chunkRms, ...worker.recentKwsRms);
+      const physics = this.checkWakePhysicsGate(worker, keyword, gateRes.wakeSlice, wakeRms, gateRes.doa);
+      if (!physics.ok) {
+        this.clearKwsRingBuffers(worker, spotter);
+        this.resetKwsBurst(worker, true);
+        this.resetKwsIdleGate(worker);
+        return true;
+      }
       if (!gateRes.matched) {
-        const wakeRms = Math.max(chunkRms, ...worker.recentKwsRms);
         const canRescue =
-          gateRes.score >= 0.14
+          gateRes.score >= 0.20
           && !worker.kwsWakeRescueInFlight
           && Boolean(this.denoiserManager?.isModelReady())
           && gateRes.wakeSlice.length >= msToSamples(450)
@@ -2513,50 +2627,57 @@ export class XiaoaiKwsMonitor {
         if (!canRescue) {
           const doaLog = gateRes.doa !== undefined ? ` doa=${gateRes.doa}°` : '';
           console.log(
-            `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by speaker gate (score=${gateRes.score.toFixed(3)} < ${gateRes.threshold.toFixed(3)}, dur=${(gateRes.wakeSlice.length / SAMPLE_RATE).toFixed(2)}s maxRms=${computeRms(gateRes.wakeSlice).toFixed(5)}${doaLog})`,
+            `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by speaker gate (score=${gateRes.score.toFixed(3)} < ${gateRes.threshold.toFixed(3)}, dur=${(gateRes.wakeSlice.length / SAMPLE_RATE).toFixed(2)}s maxRms=${physics.effectiveWakeRms.toFixed(5)}${doaLog})`,
           );
-          spotter.reset(worker.kwsStream);
-          worker.kwsRingChunks = [];
-          worker.kwsRingSamples = 0;
-          worker.kwsMultiRingMics = createEmptyMicArrays();
-          worker.kwsMultiRingRef = [];
-          worker.kwsMultiRingSamples = 0;
+          this.clearKwsRingBuffers(worker, spotter);
           this.resetKwsBurst(worker, true);
           this.resetKwsIdleGate(worker);
           return true;
         }
-        const rescueId = ++worker.kwsWakeRescueId;
-        const captureEpoch = worker.captureEpoch;
-        worker.kwsWakeRescueInFlight = true;
-        worker.kwsWakeRescueChunks = [];
-        worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
-        worker.kwsWakeRescueMultiRef = [];
-        worker.kwsWakeRescueSamples = 0;
-        spotter.reset(worker.kwsStream);
-        worker.kwsRingChunks = [];
-        worker.kwsRingSamples = 0;
-        worker.kwsMultiRingMics = createEmptyMicArrays();
-        worker.kwsMultiRingRef = [];
-        worker.kwsMultiRingSamples = 0;
+        const { rescueId, captureEpoch } = this.startKwsWakeAsyncCheck(worker, spotter);
         void this.tryRescueKwsWakeWithDenoiser(worker, spotter, {
           keyword,
           gateRes,
-          wakeRms,
+          wakeRms: physics.effectiveWakeRms,
           rescueId,
           captureEpoch,
           fromSilenceFlush: options?.fromSilenceFlush,
         });
         return true;
       }
-      const wakeRms = Math.max(chunkRms, ...worker.recentKwsRms);
-      const wakeDurationMs = measureWakeSpeechDurationMs(gateRes.wakeSlice, SAMPLE_RATE);
-      worker.lastSpeechRms = wakeRms;
-      worker.vad?.markWake?.(wakeRms);
+      if (this.wakeAsrConfirm && keyword.trim() === '星期五' && !worker.kwsWakeRescueInFlight) {
+        const speakerGateActive = Boolean(
+          this.options.speakerGate?.isActive(worker.channel, worker.target)
+          && !this.options.speakerGate?.isBypassed?.(worker.channel.id, worker.target.id),
+        );
+        const loopbackRecent = worker.lastLoopbackActiveAt > 0 && now - worker.lastLoopbackActiveAt < 2_500;
+        const isMarginal =
+          (speakerGateActive && gateRes.score < 0.35)
+          || (this.isHardwareLowGainStream(worker) && physics.effectiveWakeRms < 0.0015)
+          || loopbackRecent;
+        if (isMarginal) {
+          const { rescueId, captureEpoch } = this.startKwsWakeAsyncCheck(worker, spotter);
+          void this.confirmMarginalKwsWakeWithAsr(worker, spotter, {
+            keyword,
+            gateRes,
+            wakeDurationMs: physics.wakeDurationMs,
+            wakeRms: physics.effectiveWakeRms,
+            rescueId,
+            captureEpoch,
+            fromSilenceFlush: options?.fromSilenceFlush,
+          });
+          return true;
+        }
+      }
+      worker.lastSpeechRms = physics.effectiveWakeRms;
+      worker.vad?.markWake?.(physics.effectiveWakeRms);
       spotter.reset(worker.kwsStream);
       this.resetKwsBurst(worker, true);
       this.resetKwsIdleGate(worker);
       this.beginWakeProbe(worker, spotter, keyword, {
-        wakeDurationMs,
+        wakeDurationMs: physics.wakeDurationMs,
+        wakeScore: gateRes.score,
+        wakeMaxRms: physics.effectiveWakeRms,
         speaker: gateRes.speaker,
         ...(gateRes.doa !== undefined ? { wakeDoa: gateRes.doa } : {}),
         ...(options?.fromSilenceFlush ? { probeDurationMs: Math.min(this.probeDurationMs, 80) } : {}),
@@ -2859,6 +2980,109 @@ export class XiaoaiKwsMonitor {
     };
   }
 
+  private async confirmMarginalKwsWakeWithAsr(
+    worker: ActiveWorker,
+    spotter: XiaoaiKwsSpotter,
+    params: {
+      keyword: string;
+      gateRes: {
+        matched: boolean;
+        speaker?: XiaoaiMatchedSpeaker;
+        score: number;
+        threshold: number;
+        wakeSlice: Float32Array;
+        doa?: number;
+      };
+      wakeDurationMs: number;
+      wakeRms: number;
+      rescueId: number;
+      captureEpoch: number;
+      fromSilenceFlush?: boolean;
+    },
+  ): Promise<void> {
+    const { keyword, gateRes, wakeDurationMs, wakeRms, rescueId, captureEpoch, fromSilenceFlush } = params;
+    try {
+      const isStillValid = () =>
+        !this.closed
+        && !worker.stopped
+        && worker.mode === 'kws'
+        && worker.captureEpoch === captureEpoch
+        && worker.kwsWakeRescueId === rescueId;
+      if (!isStillValid()) {
+        return;
+      }
+      let asrInput = gateRes.wakeSlice;
+      if (this.denoiserManager?.isModelReady() && asrInput.length <= msToSamples(3_500)) {
+        const denoised = await this.denoiserManager.denoiseAsync(asrInput, SAMPLE_RATE);
+        if (!isStillValid()) return;
+        if (denoised && denoised !== asrInput) {
+          asrInput = denoised;
+        }
+      }
+      const confirm = await this.confirmWakeSliceWithLocalAsr(asrInput);
+      if (!isStillValid()) {
+        return;
+      }
+      const bufferedChunks = worker.kwsWakeRescueChunks;
+      const bufferedMics = worker.kwsWakeRescueMultiMics;
+      const bufferedRef = worker.kwsWakeRescueMultiRef;
+      worker.kwsWakeRescueInFlight = false;
+      worker.kwsWakeRescueChunks = [];
+      worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
+      worker.kwsWakeRescueMultiRef = [];
+      worker.kwsWakeRescueSamples = 0;
+
+      const doaLog = gateRes.doa !== undefined ? ` doa=${gateRes.doa}°` : '';
+      if (!confirm.confirmed) {
+        console.log(
+          `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by wake-asr confirm (score=${gateRes.score.toFixed(3)} maxRms=${wakeRms.toFixed(5)} dur=${wakeDurationMs}ms${doaLog} raw=${JSON.stringify(confirm.rawText ?? '')})`,
+        );
+        this.resetKwsBurst(worker, true);
+        this.resetKwsIdleGate(worker);
+        return;
+      }
+
+      const now = Date.now();
+      if (
+        now - worker.lastWakeAt < this.cooldownMs
+        || isXiaoaiSpeakingSelfEcho(worker.channel.id, worker.target.id, keyword, now)
+        || this.isBypassedLoopbackSelfEcho(worker, keyword, now)
+      ) {
+        this.resetKwsBurst(worker, true);
+        this.resetKwsIdleGate(worker);
+        return;
+      }
+      if (confirm.rawText !== undefined) {
+        console.log(
+          `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: marginal wake="${keyword}" confirmed by local ASR (score=${gateRes.score.toFixed(3)} maxRms=${wakeRms.toFixed(5)} dur=${wakeDurationMs}ms${doaLog} raw=${JSON.stringify(confirm.rawText)})`,
+        );
+      }
+      worker.lastSpeechRms = wakeRms;
+      worker.vad?.markWake?.(wakeRms);
+      this.resetKwsBurst(worker, true);
+      this.resetKwsIdleGate(worker);
+      this.beginWakeProbe(worker, spotter, keyword, {
+        wakeDurationMs,
+        wakeScore: gateRes.score,
+        wakeMaxRms: wakeRms,
+        speaker: gateRes.speaker,
+        ...(gateRes.doa !== undefined ? { wakeDoa: gateRes.doa } : {}),
+        ...(fromSilenceFlush ? { probeDurationMs: Math.min(this.probeDurationMs, 80) } : {}),
+      });
+      this.replayWakeRescueBufferedChunks(worker, spotter, bufferedChunks, bufferedMics, bufferedRef);
+    } catch (error) {
+      this.options.onError?.(worker.channel.id, error);
+    } finally {
+      if (worker.kwsWakeRescueId === rescueId) {
+        worker.kwsWakeRescueInFlight = false;
+        worker.kwsWakeRescueChunks = [];
+        worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
+        worker.kwsWakeRescueMultiRef = [];
+        worker.kwsWakeRescueSamples = 0;
+      }
+    }
+  }
+
   private async tryRescueKwsWakeWithDenoiser(
     worker: ActiveWorker,
     spotter: XiaoaiKwsSpotter,
@@ -2896,16 +3120,50 @@ export class XiaoaiKwsMonitor {
       const denoisedVerdict = denoised !== gateRes.wakeSlice
         ? this.evaluateWakeSpeakerGate(worker, keyword, denoised, true, 'kws')
         : gateRes;
-      const bufferedChunks = worker.kwsWakeRescueChunks;
-      const bufferedMics = worker.kwsWakeRescueMultiMics;
-      const bufferedRef = worker.kwsWakeRescueMultiRef;
-      worker.kwsWakeRescueInFlight = false;
-      worker.kwsWakeRescueChunks = [];
-      worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
-      worker.kwsWakeRescueMultiRef = [];
-      worker.kwsWakeRescueSamples = 0;
-
       if (denoisedVerdict.matched) {
+        const denoisedDurMs = measureWakeSpeechDurationMs(denoisedVerdict.wakeSlice, SAMPLE_RATE);
+        const doaLog = gateRes.doa !== undefined ? ` doa=${gateRes.doa}°` : '';
+        if (this.minWakeDurationMs > 0 && denoisedDurMs < this.minWakeDurationMs) {
+          worker.kwsWakeRescueInFlight = false;
+          worker.kwsWakeRescueChunks = [];
+          worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
+          worker.kwsWakeRescueMultiRef = [];
+          worker.kwsWakeRescueSamples = 0;
+          console.log(
+            `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by duration gate after denoiser (dur=${denoisedDurMs}ms < ${this.minWakeDurationMs}ms, maxRms=${wakeRms.toFixed(5)}${doaLog})`,
+          );
+          this.resetKwsBurst(worker, true);
+          this.resetKwsIdleGate(worker);
+          return;
+        }
+        if (this.wakeAsrConfirm && keyword.trim() === '星期五') {
+          const confirm = await this.confirmWakeSliceWithLocalAsr(denoisedVerdict.wakeSlice);
+          if (!isStillValid()) {
+            return;
+          }
+          if (!confirm.confirmed) {
+            worker.kwsWakeRescueInFlight = false;
+            worker.kwsWakeRescueChunks = [];
+            worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
+            worker.kwsWakeRescueMultiRef = [];
+            worker.kwsWakeRescueSamples = 0;
+            console.log(
+              `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by wake-asr confirm after denoiser (score=${denoisedVerdict.score.toFixed(3)} maxRms=${wakeRms.toFixed(5)} dur=${denoisedDurMs}ms${doaLog} raw=${JSON.stringify(confirm.rawText ?? '')})`,
+            );
+            this.resetKwsBurst(worker, true);
+            this.resetKwsIdleGate(worker);
+            return;
+          }
+        }
+        const bufferedChunks = worker.kwsWakeRescueChunks;
+        const bufferedMics = worker.kwsWakeRescueMultiMics;
+        const bufferedRef = worker.kwsWakeRescueMultiRef;
+        worker.kwsWakeRescueInFlight = false;
+        worker.kwsWakeRescueChunks = [];
+        worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
+        worker.kwsWakeRescueMultiRef = [];
+        worker.kwsWakeRescueSamples = 0;
+
         const now = Date.now();
         if (
           now - worker.lastWakeAt < this.cooldownMs
@@ -2919,38 +3177,27 @@ export class XiaoaiKwsMonitor {
         console.log(
           `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" speaker gate rescued by denoiser (${gateRes.score.toFixed(3)} -> ${denoisedVerdict.score.toFixed(3)})`,
         );
-        const wakeDurationMs = measureWakeSpeechDurationMs(denoisedVerdict.wakeSlice, SAMPLE_RATE);
         worker.lastSpeechRms = wakeRms;
         worker.vad?.markWake?.(wakeRms);
         this.resetKwsBurst(worker, true);
         this.resetKwsIdleGate(worker);
         this.beginWakeProbe(worker, spotter, keyword, {
-          wakeDurationMs,
+          wakeDurationMs: denoisedDurMs,
+          wakeScore: denoisedVerdict.score,
+          wakeMaxRms: wakeRms,
           speaker: denoisedVerdict.speaker,
           ...(gateRes.doa !== undefined ? { wakeDoa: gateRes.doa } : {}),
           ...(fromSilenceFlush ? { probeDurationMs: Math.min(this.probeDurationMs, 80) } : {}),
         });
-        for (let i = 0; i < bufferedChunks.length; i++) {
-          if (this.closed || worker.stopped || (worker.mode !== 'probing' && worker.mode !== 'capturing')) {
-            break;
-          }
-          const chunk = bufferedChunks[i]!;
-          let multi: MultiChannelAudioChunk | undefined;
-          if (bufferedMics.length >= 2 && (bufferedMics[0]?.[i]?.length ?? 0) === chunk.length) {
-            const mics = bufferedMics.map(arr => arr[i]!);
-            const ref = bufferedRef[i] && bufferedRef[i]!.length === chunk.length
-              ? bufferedRef[i]!
-              : new Float32Array(0);
-            multi = {
-              mics,
-              ref,
-              refRms: ref.length > 0 ? computeRms(ref) : 0,
-            };
-          }
-          this.processWorkerSamples(worker, spotter, chunk, multi);
-        }
+        this.replayWakeRescueBufferedChunks(worker, spotter, bufferedChunks, bufferedMics, bufferedRef);
         return;
       }
+
+      worker.kwsWakeRescueInFlight = false;
+      worker.kwsWakeRescueChunks = [];
+      worker.kwsWakeRescueMultiMics = createEmptyMicArrays();
+      worker.kwsWakeRescueMultiRef = [];
+      worker.kwsWakeRescueSamples = 0;
 
       const doaLog = gateRes.doa !== undefined ? ` doa=${gateRes.doa}°` : '';
       console.log(
@@ -3383,6 +3630,8 @@ export class XiaoaiKwsMonitor {
     keyword: string,
     meta?: {
       wakeDurationMs?: number;
+      wakeScore?: number;
+      wakeMaxRms?: number;
       urgent?: boolean;
       speaker?: XiaoaiMatchedSpeaker;
       wakeDoa?: number;
@@ -3410,6 +3659,8 @@ export class XiaoaiKwsMonitor {
     worker.activeWakeDurationMs = meta?.wakeDurationMs ?? 0;
     worker.activeWakeUrgent = meta?.urgent;
     worker.activeWakeSpeaker = meta?.speaker;
+    worker.activeWakeScore = meta?.wakeScore;
+    worker.activeWakeMaxRms = meta?.wakeMaxRms;
     worker.activeWakeDoa = meta?.wakeDoa;
     worker.currentMaxWaitMs = this.maxWaitSpeechMs;
     worker.probeChunks = [];
@@ -3595,8 +3846,13 @@ export class XiaoaiKwsMonitor {
       ...(worker.activeWakeUrgent !== undefined ? { urgent: worker.activeWakeUrgent } : {}),
       ...(worker.activeWakeSpeaker ? { speaker: worker.activeWakeSpeaker } : {}),
     };
+    const wakeDetails: string[] = [];
+    if (worker.activeWakeDurationMs) wakeDetails.push(`dur=${worker.activeWakeDurationMs}ms`);
+    if (worker.activeWakeScore !== undefined) wakeDetails.push(`spk=${worker.activeWakeScore.toFixed(2)}`);
+    if (worker.activeWakeMaxRms !== undefined) wakeDetails.push(`maxRms=${worker.activeWakeMaxRms.toFixed(5)}`);
+    if (worker.activeWakeDoa !== undefined) wakeDetails.push(`doa=${worker.activeWakeDoa}°`);
     console.log(
-      `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" mode=${worker.probeSawSpeech ? 'one-breath' : 'two-step'}${worker.activeWakeDurationMs ? ` (dur=${worker.activeWakeDurationMs}ms)` : ''}`,
+      `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" mode=${worker.probeSawSpeech ? 'one-breath' : 'two-step'}${wakeDetails.length > 0 ? ` (${wakeDetails.join(' ')})` : ''}`,
     );
 
     if (worker.probeSawSpeech) {
@@ -3728,21 +3984,22 @@ export class XiaoaiKwsMonitor {
               }
               const gateRes = this.evaluateWakeSpeakerGate(worker, reWakeKeyword);
               if (!gateRes.matched) {
-                spotter.reset(worker.kwsStream);
-                worker.kwsRingChunks = [];
-                worker.kwsRingSamples = 0;
-                worker.kwsMultiRingMics = createEmptyMicArrays();
-                worker.kwsMultiRingRef = [];
-                worker.kwsMultiRingSamples = 0;
+                this.clearKwsRingBuffers(worker, spotter);
                 break;
               }
-              const wakeDurationMs = measureWakeSpeechDurationMs(gateRes.wakeSlice, SAMPLE_RATE);
-              worker.lastSpeechRms = rms;
-              worker.vad?.markWake?.(rms);
+              const physics = this.checkWakePhysicsGate(worker, reWakeKeyword, gateRes.wakeSlice, rms, gateRes.doa);
+              if (!physics.ok) {
+                this.clearKwsRingBuffers(worker, spotter);
+                break;
+              }
+              worker.lastSpeechRms = physics.effectiveWakeRms;
+              worker.vad?.markWake?.(physics.effectiveWakeRms);
               spotter.reset(worker.kwsStream);
               worker.lastWakeAt = 0;
               this.beginWakeProbe(worker, spotter, reWakeKeyword, {
-                wakeDurationMs,
+                wakeDurationMs: physics.wakeDurationMs,
+                wakeScore: gateRes.score,
+                wakeMaxRms: physics.effectiveWakeRms,
                 speaker: gateRes.speaker,
                 ...(gateRes.doa !== undefined ? { wakeDoa: gateRes.doa } : {}),
               });
@@ -4103,7 +4360,16 @@ export class XiaoaiKwsMonitor {
               return;
             }
           }
-          if (captureMeta?.silentWake && !this.closed && !worker.stopped && worker.mode === 'kws') {
+          if (
+            captureMeta?.silentWake
+            && captureMeta.wakeSpeaker
+            && captureMeta.wakeSpeaker.score >= 0.32
+            && (maxRefRms ?? 0) < 0.002
+            && verdict.score > 0.05
+            && !this.closed
+            && !worker.stopped
+            && worker.mode === 'kws'
+          ) {
             this.retriggerBareWake(worker, this.spotter, keyword, captureMeta.wakeSpeaker);
             return;
           }
@@ -4183,7 +4449,13 @@ export class XiaoaiKwsMonitor {
             this.retriggerBareWake(worker, this.spotter, reWake.keyword, matchedSpeaker);
             return;
           }
-          if (captureMeta?.silentWake && !this.closed && !worker.stopped && worker.mode === 'kws') {
+          if (
+            captureMeta?.silentWake
+            && (maxRefRms ?? 0) < 0.002
+            && !this.closed
+            && !worker.stopped
+            && worker.mode === 'kws'
+          ) {
             this.retriggerBareWake(worker, this.spotter, keyword, captureMeta.wakeSpeaker ?? matchedSpeaker);
             return;
           }

@@ -92,11 +92,13 @@ test('XiaoaiSpeakerManager: trims 2.05s silence cliff, grants wake-verified ultr
     score = 0.22;
     assert.equal(manager.verifyAndTrimUtterance(paddedUltraShort, SPEAKER_SAMPLE_RATE, { wakeVerified: true }).matched, false);
 
-    // Far-field wake precheck margins: bare ultra-short "星期五" (0.260) & "你好星期五" (0.300)
+    // Far-field wake precheck margins at threshold=0.45: bare ultra-short "星期五" (0.310) & "你好星期五" (0.310)
     const bareWakeSlice = makeVoicedWithSilenceBuffer(0, 0.65, 0);
     const fullWakeSlice = makeVoicedWithSilenceBuffer(0, 1.10, 0);
-    score = 0.265;
+    score = 0.315;
     assert.equal(manager.verifyWakeSlice(bareWakeSlice, SPEAKER_SAMPLE_RATE, '星期五').matched, true);
+    score = 0.265;
+    assert.equal(manager.verifyWakeSlice(bareWakeSlice, SPEAKER_SAMPLE_RATE, '星期五').matched, false);
     score = 0.313;
     assert.equal(manager.verifyWakeSlice(fullWakeSlice, SPEAKER_SAMPLE_RATE, '你好星期五').matched, true);
     score = 0.20;

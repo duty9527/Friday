@@ -1341,7 +1341,7 @@ test('Router HOST_EVENT snapshot compaction and S32LE single-mic ambient/AGC hel
 
 test('XiaoAI KWS keywords auto-sync, follow-up cancel parsing, and Router non-thinking model setup', async () => {
   // 1. DEFAULT_XIAOAI_KEYWORDS covers all wake variants & zero-initial sandhi without comment lines
-  assert.equal(XIAOAI_KEYWORDS_VERSION, 'v7');
+  assert.equal(XIAOAI_KEYWORDS_VERSION, 'v8');
   const joined = DEFAULT_XIAOAI_KEYWORDS.join('\n');
   for (const tag of ['@星期五', '@你好星期五', '@嘿星期五', '@嗨星期五', '@喂星期五', '@呼叫星期五']) {
     assert.ok(joined.includes(tag), `Missing wake keyword ${tag}`);
@@ -1360,7 +1360,7 @@ test('XiaoAI KWS keywords auto-sync, follow-up cancel parsing, and Router non-th
   const loudChunk = new Float32Array([0.25, -0.2, 0.18]);
   const quietGain = computeKwsGain(quietChunk, 0.00035);
   const loudGain = computeKwsGain(loudChunk, 0.00035);
-  assert.equal(quietGain, 80);
+  assert.equal(quietGain, 40);
   assert.ok(loudGain <= 2.25, `Expected loud shout gain <= 2.25, got ${loudGain}`);
   assert.ok(0.25 * loudGain <= 0.56, `Expected peak * gain <= 0.56, got ${0.25 * loudGain}`);
 
@@ -3283,14 +3283,14 @@ test('XiaoaiKwsMonitor idleEnergyGate skips ONNX inference on silence, replays 4
     assert.equal(spotterChunks.length, 0, 'spotter must stay hibernated on quiet thermal hiss');
     assert.equal(vadCalls, 0, 'VAD must stay skipped while KWS is hibernated');
 
-    // 2. Soft onset pre-roll (0.00045 sine, still below gate) followed by loud wake syllable (0.0045)
+    // 2. Soft onset pre-roll (0.00075 sine, RMS ~0.00053 still below gate) followed by loud wake syllable (0.0085)
     for (let i = 0; i < 3; i++) {
-      pushS32Chunk(0.00045, 1600);
+      pushS32Chunk(0.00075, 1600);
     }
     await delay(10);
     assert.equal(spotterChunks.length, 0, 'sub-gate onset stays buffered in pre-roll until speech crosses gate');
 
-    pushS32Chunk(0.0045, 1600);
+    pushS32Chunk(0.0085, 1600);
     pushS32Chunk(0.00035, 1600); // Finish probe window (probeDurationMs=25) -> onWake(woken=false) -> resets to kws
     await until(() => sawWake && monitor.getStatus('xiaoai-idle-gate', 'lx06').workers[0]?.mode === 'kws');
     assert.ok(
@@ -3312,7 +3312,7 @@ test('XiaoaiKwsMonitor idleEnergyGate skips ONNX inference on silence, replays 4
     allowWake = false;
     const resetsBeforeBlip = spotterResets;
     const vadResetsBeforeBlip = vadResets;
-    pushS32Chunk(0.0045, 1600); // 100ms blip opens 900ms hold window
+    pushS32Chunk(0.0085, 1600); // 100ms blip opens 900ms hold window
     for (let i = 0; i < 10; i++) {
       pushS32Chunk(0.00035, 1600); // First 900ms decays hold window -> flushes 160ms zeros -> hibernates
     }

@@ -154,6 +154,16 @@ export function extractTrailingXiaoaiWakeKeyword(
   return { keyword: mapXiaoaiWakeKeywordPrefix(m[1]), remainder: '' };
 }
 
+/** Checks whether local ASR text confirms a marginal wake slice actually contains the wake word. */
+export function matchesXiaoaiWakeConfirmText(rawText: string): boolean {
+  const cleaned = stripLeadingAsrControlTags(rawText).trim();
+  if (!cleaned) return false;
+  if (extractLeadingXiaoaiWakeKeyword(cleaned) || extractTrailingXiaoaiWakeKeyword(cleaned)) {
+    return true;
+  }
+  return /(?:星期[五5武午舞屋吾无物务]|新期[五武午舞]|心期[五武午舞]|星[七奇期][五武午舞]|行期[五武午舞]|friday)/i.test(cleaned);
+}
+
 /**
  * Strip generic leading assistant wake greeting (`"你好星期五，..."` / `"小爱同学，..."`) for voice command parsers.
  */

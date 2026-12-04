@@ -1075,22 +1075,22 @@ export class XiaoaiSpeakerManager {
       return { matched: false, score: 0, threshold: baseThreshold, reason: 'model_missing' };
     }
     if (samples.length < Math.round(sampleRate * 0.45)) {
-      return { matched: true, score: 1, threshold: baseThreshold, reason: 'too_short' };
+      return { matched: false, score: 0, threshold: baseThreshold, reason: 'too_short' };
     }
     const wakeAudio = trimWakeSpeechWindow(samples, sampleRate);
     const isBareWake = keyword.trim() === '星期五';
     const isUltraShortWake = wakeAudio.length <= Math.round(sampleRate * 0.95);
     const wakeThreshold = isBareWake
       ? (opts?.source === 'kws'
-        ? Math.max(0.17, baseThreshold - (isUltraShortWake ? 0.21 : 0.18))
+        ? Math.max(0.24, baseThreshold - (isUltraShortWake ? 0.14 : 0.12))
         : (isUltraShortWake
-          ? Math.max(0.23, baseThreshold - 0.19)
+          ? Math.max(0.24, baseThreshold - 0.14)
           : Math.max(0.28, baseThreshold - 0.10)))
-      : Math.max(0.23, baseThreshold - 0.15);
+      : Math.max(0.24, baseThreshold - 0.14);
     return this.matchSamples(wakeAudio, sampleRate, {
       speakerVerify: opts?.speakerVerify,
       thresholdOverride: wakeThreshold,
-      allowShortPass: true,
+      allowShortPass: false,
     });
   }
 

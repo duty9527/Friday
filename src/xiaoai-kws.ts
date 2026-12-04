@@ -33,6 +33,7 @@ export {
   cleanXiaoaiAsrUtterance,
   extractLeadingXiaoaiWakeKeyword,
   extractTrailingXiaoaiWakeKeyword,
+  matchesXiaoaiWakeConfirmText,
   isXiaoaiFollowUpCancel,
   isXiaoaiSilenceCommand,
 } from './xiaoai/utterance-utils.js';
