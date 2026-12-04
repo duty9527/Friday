@@ -423,6 +423,26 @@ function startPlaybackWatcher(pluginDataDir, homeDir, configPath, epoch, deps = 
         if (lx.status === 0) {
           curState.stoppedPolls += 1;
           const elapsedMs = curState.startedAtMs ? Date.now() - curState.startedAtMs : 0;
+          const curLib = loadLibrary(pluginDataDir);
+          const curTrack = curLib.tracks.find((t) => t.id === curState.currentTrackId);
+          const elapsedSec = computePositionSec(curState);
+          const trackDurSec = typeof curTrack?.durationSec === 'number' && Number.isFinite(curTrack.durationSec)
+            ? curTrack.durationSec
+            : null;
+          const stoppedPrematurely = trackDurSec !== null
+            && trackDurSec >= 20
+            && elapsedSec < Math.min(trackDurSec - 15, trackDurSec * 0.85);
+          if (stoppedPrematurely && (curState.sawPlaying || elapsedMs >= 5000)) {
+            if (curState.stoppedPolls < 2) {
+              savePlaybackState(pluginDataDir, curState);
+              return fastIntervalMs;
+            }
+            curState.positionSec = elapsedSec;
+            curState.startedAtMs = null;
+            curState.status = 'stopped';
+            savePlaybackState(pluginDataDir, curState);
+            return false;
+          }
           const finished = (curState.sawPlaying && curState.stoppedPolls >= 1)
             || (!curState.sawPlaying && elapsedMs >= 5000 && curState.stoppedPolls >= 2);
           if (!finished) {

@@ -154,6 +154,14 @@ export function parseMusicVoiceUtterance(text) {
       .replace(/^["']+|["']+$/g, '')
       .replace(/(?:这首歌|这曲|吧|哈)$/g, '')
       .trim();
+    const artistSongMatch = /^(.+?)的(?:歌(?:曲)?|音乐)$/.exec(query);
+    if (
+      artistSongMatch
+      && artistSongMatch[1].trim().length >= 2
+      && !/^(?:好听|流行|经典|怀旧|最新|最近|轻|纯|伴奏|放松|助眠|睡前)$/.test(artistSongMatch[1].trim())
+    ) {
+      query = artistSongMatch[1].trim();
+    }
     if (!query || NON_MUSIC_PLAY_NOUN_RE.test(query)) return undefined;
     return { kind: 'play', query };
   }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { notifyCs80Scene as pushCs80Scene, notifyCs80Voice as pushCs80Voice } from '../../cs80-scene.js';
-import { resolveEnv } from '../../paths.js';
+import { resolveEnv, resolvePluginDataDir } from '../../paths.js';
 import type { VoiceFastpathRequest, VoiceFastpathResult } from '../../plugin.js';
 import type { ImChannelConfig } from '../../store.js';
 import type { ChatMessage, MessageOrigin } from '../../view.js';
@@ -109,8 +111,69 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   private readonly announcedBrushSessions = new BoundedMap<string, number>(64);
   private readonly activeLiveCalls = new Map<string, XiaoaiLiveCallController>();
   private readonly liveCallReplyWaiters = new Map<string, { resolve: (text: string) => void }>();
+  private readonly silenceStopInFlight = new Map<string, Promise<void>>();
 
   constructor(private readonly ctx: ImGatewayContext) {}
+
+  private readMusicPlaybackState(): { status: string; playEpoch: number } | undefined {
+    try {
+      const statePath = join(resolvePluginDataDir(this.ctx.homeDir, 'music'), 'playback-state.json');
+      const raw = JSON.parse(readFileSync(statePath, 'utf8')) as { status?: unknown; playEpoch?: unknown };
+      if (typeof raw?.status === 'string') {
+        return {
+          status: raw.status,
+          playEpoch: typeof raw.playEpoch === 'number' && Number.isFinite(raw.playEpoch) ? raw.playEpoch : 0,
+        };
+      }
+    } catch {
+      // No playback state file or unreadable JSON
+    }
+    return undefined;
+  }
+
+  private executeXiaoaiSilenceStop(
+    channel: ImChannelConfig,
+    targetId: string,
+    senderId: string,
+    sshTarget?: XiaoaiSshTarget,
+  ): Promise<void> {
+    const key = `${channel.id}:${targetId}`;
+    bumpXiaoaiSpeechEpoch(channel.id, targetId);
+    this.clearFastpathSession(channel.id, targetId);
+    this.notifyCs80Voice({ phase: 'idle' });
+    const existing = this.silenceStopInFlight.get(key);
+    if (existing) return existing;
+
+    const run = (async () => {
+      const resolvedTarget = sshTarget ?? resolveSshTarget(channel, targetId);
+      const stopMusicPromise = this.ctx.runVoiceFastpath({
+        text: '停止播放',
+        channelId: channel.id,
+        platform: channel.platform,
+        targetId,
+        senderId,
+        explicitWake: true,
+        allowedPlugins: ['music'],
+      }).catch(() => undefined);
+      if (resolvedTarget) {
+        const sshRunner = this.deps?.sshRunner ?? defaultSshRunner;
+        await Promise.all([
+          stopMusicPromise,
+          sshRunner(resolvedTarget, SSH_PAUSE_COMMAND, { timeoutMs: 4_000 }).catch(() => {}),
+          setXiaoaiSpeakerLed(resolvedTarget, 'off', this.deps?.sshRunner).catch(() => {}),
+        ]);
+      } else {
+        await stopMusicPromise;
+      }
+    })();
+
+    this.silenceStopInFlight.set(key, run);
+    return run.finally(() => {
+      if (this.silenceStopInFlight.get(key) === run) {
+        this.silenceStopInFlight.delete(key);
+      }
+    });
+  }
 
   async close(): Promise<void> {
     for (const call of [...this.activeLiveCalls.values()]) {
@@ -331,6 +394,17 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
           if (event.reWake) {
             this.clearFastpathSession(event.channel.id, event.target.id);
           }
+          if (this.readMusicPlaybackState()?.status === 'playing') {
+            void this.ctx.runVoiceFastpath({
+              text: '暂停音乐',
+              channelId: event.channel.id,
+              platform: event.channel.platform,
+              targetId: event.target.id,
+              senderId: event.target.id,
+              explicitWake: true,
+              allowedPlugins: ['music'],
+            }).catch(() => undefined);
+          }
           this.notifyCs80Voice({
             phase: 'listening',
             keyword: event.keyword,
@@ -430,28 +504,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       const targetId = inbound.target ?? inbound.senderId;
       const sshTarget = resolveSshTarget(channel, targetId);
       this.kwsMonitor?.stopLiveCall(channel.id, targetId, 'silence_command');
-      bumpXiaoaiSpeechEpoch(channel.id, targetId);
-      this.clearFastpathSession(channel.id, targetId);
-      this.notifyCs80Voice({ phase: 'idle' });
-      const stopMusicPromise = this.ctx.runVoiceFastpath({
-        text: '停止播放',
-        channelId: channel.id,
-        platform: channel.platform,
-        targetId,
-        senderId: inbound.senderId,
-        explicitWake: true,
-        allowedPlugins: ['music'],
-      }).catch(() => undefined);
-      if (sshTarget) {
-        const sshRunner = this.deps?.sshRunner ?? defaultSshRunner;
-        await Promise.all([
-          stopMusicPromise,
-          sshRunner(sshTarget, SSH_PAUSE_COMMAND, { timeoutMs: 4_000 }).catch(() => {}),
-          setXiaoaiSpeakerLed(sshTarget, 'off', this.deps?.sshRunner).catch(() => {}),
-        ]);
-      } else {
-        await stopMusicPromise;
-      }
+      await this.executeXiaoaiSilenceStop(channel, targetId, inbound.senderId, sshTarget);
       return { ok: true, action: 'xiaoai_silence' };
     }
     return this.tryHandleVoiceFastpath(channel, inbound, requestId);
@@ -1897,24 +1950,21 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     target: XiaoaiSshTarget,
     command: string,
     speaker?: XiaoaiMatchedSpeaker,
-  ): Promise<{ ok: boolean; result: string; endCall?: boolean; persisted?: boolean }> {
+  ): Promise<{
+    ok: boolean;
+    result: string;
+    endCall?: boolean;
+    silentEndCall?: boolean;
+    endReason?: string;
+    persisted?: boolean;
+  }> {
     const cleanCmd = command.trim();
     if (!cleanCmd) {
       return { ok: false, result: '指令不能为空' };
     }
     if (isXiaoaiSilenceCommand(cleanCmd)) {
-      await this.ctx.runVoiceFastpath({
-        text: '停止播放',
-        channelId: channel.id,
-        platform: channel.platform,
-        targetId: target.id,
-        senderId: target.id,
-        explicitWake: true,
-        allowedPlugins: ['music'],
-      }).catch(() => undefined);
-      const sshRunner = this.deps?.sshRunner ?? defaultSshRunner;
-      await sshRunner(target, SSH_PAUSE_COMMAND, { timeoutMs: 4_000 }).catch(() => {});
-      return { ok: true, result: '已停止播放', endCall: true };
+      await this.executeXiaoaiSilenceStop(channel, target.id, target.id, target);
+      return { ok: true, result: '已停止播放', endCall: true, silentEndCall: true, endReason: 'silence_command' };
     }
 
     const prevEntry = this.getActiveFastpathSession(channel.id, target.id);
@@ -1939,7 +1989,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       }
       this.applyFastpathResultState(channel.id, target.id, prevEntry, fastRes);
       this.handleFastpathMeasureHooks(channel.id, target.id, fastRes);
-      const speech = fastRes.speech?.trim() || '已执行完成';
+      const silentMusicAction = fastRes.plugin === 'music' && (fastRes.ok ?? true) && !fastRes.speech?.trim();
+      const speech = fastRes.speech?.trim() || (silentMusicAction ? '已静默执行，音乐正在播放' : '已执行完成');
       let persisted = false;
       if (this.ctx.coordinator?.recordFastpathTurn) {
         const replyId = randomUUID();
@@ -1974,6 +2025,15 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
           this.ctx.clearMessageDelivered(replyId);
         }
       }
+      if (silentMusicAction) {
+        return {
+          ok: true,
+          result: speech,
+          ...(persisted ? { persisted: true } : {}),
+          endCall: true,
+          silentEndCall: true,
+        };
+      }
       return {
         ok: fastRes.ok ?? true,
         result: speech,
@@ -1986,6 +2046,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       return { ok: false, result: '主脑调度器暂不可用' };
     }
 
+    const musicBefore = this.readMusicPlaybackState();
     const inboundOrigin: MessageOrigin = {
       channel: channel.platform,
       channelId: channel.id,
@@ -1999,7 +2060,13 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       return { ok: false, result: '指令提交失败' };
     }
 
-    return await new Promise<{ ok: boolean; result: string; persisted?: boolean }>((resolve) => {
+    return await new Promise<{
+      ok: boolean;
+      result: string;
+      endCall?: boolean;
+      silentEndCall?: boolean;
+      persisted?: boolean;
+    }>((resolve) => {
       let settled = false;
       let unsubscribe: (() => void) | undefined;
       const finish = (text: string) => {
@@ -2013,8 +2080,16 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
           // Ignore
         }
         const clean = text.trim();
+        const musicAfter = this.readMusicPlaybackState();
+        const startedMusic = musicAfter?.status === 'playing'
+          && (musicBefore?.status !== 'playing' || musicAfter.playEpoch !== musicBefore.playEpoch);
         resolve(clean
-          ? { ok: true, result: clean, persisted: true }
+          ? {
+              ok: true,
+              result: clean,
+              persisted: true,
+              ...(startedMusic ? { endCall: true, silentEndCall: true } : {}),
+            }
           : { ok: false, result: '主脑处理超时，未返回结果', persisted: true });
       };
       this.liveCallReplyWaiters.set(userMsg.id, { resolve: finish });
@@ -2203,6 +2278,10 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         this.notifyCs80Voice({ phase: 'idle' });
         params.onEnded(reason);
         if (!this.ctx.isClosing()) {
+          if (reason === 'silence_command') {
+            void this.executeXiaoaiSilenceStop(params.channel, params.target.id, params.target.id, params.target);
+            return;
+          }
           if (this.isContinuousFastpathActive(params.channel.id, params.target.id)) {
             queueMicrotask(() => {
               void this.armContinuousCapture(params.channel.id, params.target, {

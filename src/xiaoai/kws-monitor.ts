@@ -53,6 +53,7 @@ import {
   extractTrailingXiaoaiWakeKeyword,
   hasLeadingXiaoaiWakeWord,
   isXiaoaiFollowUpCancel,
+  isXiaoaiSilenceCommand,
 } from './utterance-utils.js';
 
 export { computeRms, normalizeUtteranceSamples };
@@ -3221,6 +3222,20 @@ export class XiaoaiKwsMonitor {
       worker.lastSpeechRms = burstMaxRms;
       spotter.reset(worker.kwsStream);
       this.resetKwsIdleGate(worker);
+      if (isXiaoaiSilenceCommand(match.remainder)) {
+        if (this.options.onUtterance) {
+          await this.options.onUtterance({
+            channel: worker.channel,
+            target: worker.target,
+            keyword: match.keyword,
+            text: match.remainder,
+            explicitWake: true,
+            ...(matchedSpeaker ? { speaker: matchedSpeaker } : {}),
+            ...(gateBypassed ? { samples: rescueSamples, sampleRate: SAMPLE_RATE } : {}),
+          });
+        }
+        return;
+      }
       if (this.shouldUseLiveCall(worker, match.keyword) && this.options.startLiveCall) {
         const callEpoch = ++worker.liveCallEpoch;
         worker.activeWakeDoa = rescueDoa;

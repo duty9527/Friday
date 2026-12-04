@@ -549,7 +549,14 @@ export interface XiaoaiLiveCallControllerOptions {
   bargeInMinThreshold?: number;
   lockedAzimuthToleranceDeg?: number;
   midStreamCheckIntervalMs?: number;
-  onRunCommand: (command: string) => Promise<{ ok: boolean; result: string; endCall?: boolean; persisted?: boolean }>;
+  onRunCommand: (command: string) => Promise<{
+    ok: boolean;
+    result: string;
+    endCall?: boolean;
+    silentEndCall?: boolean;
+    endReason?: string;
+    persisted?: boolean;
+  }>;
   onTurnTranscript?: (event: {
     userText: string;
     assistantText: string;
@@ -868,7 +875,11 @@ export class XiaoaiLiveCallController {
       onInputTranscription: (text) => {
         if (this.closed || !text) return;
         this.currentTurnUserText += text;
-        const latestClause = this.currentTurnUserText.split(/[，,。！!？?\n]+/).at(-1)?.trim() ?? '';
+        const latestClause = this.currentTurnUserText
+          .split(/[，,。！!？?\n]+/)
+          .map((part) => part.trim())
+          .filter(Boolean)
+          .at(-1) ?? '';
         if (
           isXiaoaiSilenceCommand(this.currentTurnUserText)
           || isXiaoaiSilenceCommand(latestClause)
@@ -1054,7 +1065,14 @@ export class XiaoaiLiveCallController {
       this.inFlightToolCalls++;
       this.clearIdleTimer();
       this.setPhase('thinking');
-      let outcome: { ok: boolean; result: string; endCall?: boolean; persisted?: boolean };
+      let outcome: {
+        ok: boolean;
+        result: string;
+        endCall?: boolean;
+        silentEndCall?: boolean;
+        endReason?: string;
+        persisted?: boolean;
+      };
       try {
         outcome = await this.onRunCommand(command);
       } catch (err) {
@@ -1069,6 +1087,23 @@ export class XiaoaiLiveCallController {
       }
       if (outcome.persisted) {
         this.currentTurnPersistedViaTool = true;
+      }
+      if (outcome.silentEndCall) {
+        this.pendingEndCall = true;
+        this.session.sendToolResponse([
+          {
+            id: call.id,
+            name: call.name,
+            response: {
+              ok: outcome.ok,
+              result: outcome.result,
+            },
+            scheduling: 'SILENT',
+          },
+        ]);
+        this.player.interrupt();
+        this.close(outcome.endReason ?? 'model_end_call');
+        return;
       }
       if (outcome.endCall) {
         this.pendingEndCall = true;
@@ -1141,6 +1176,12 @@ export class XiaoaiLiveCallController {
 
     if (options?.initialText?.trim()) {
       const clean = options.initialText.trim();
+      if (isXiaoaiSilenceCommand(clean)) {
+        this.log(`检测到初始静音指令 ${JSON.stringify(clean)}，立即中止`);
+        this.player.interrupt();
+        this.close('silence_command');
+        return;
+      }
       this.clearIdleTimer();
       this.resetNoOwnerTimer();
       this.state = 'model_responding';

@@ -1278,8 +1278,18 @@ test('XiaoaiKwsMonitor: Live ASR runs in parallel with speaker verification and 
 test('xiaoai silence command: "闭嘴。" stops music and pauses hardware silently without follow-up dismissal or TTS reply', async () => {
   assert.equal(isXiaoaiSilenceCommand('闭嘴。'), true);
   assert.equal(isXiaoaiSilenceCommand('请闭嘴吧！'), true);
+  assert.equal(isXiaoaiSilenceCommand('闭嘴闭嘴'), true);
+  assert.equal(isXiaoaiSilenceCommand('快闭嘴啊！'), true);
+  assert.equal(isXiaoaiSilenceCommand('星期五，闭嘴！'), true);
+  assert.equal(isXiaoaiSilenceCommand('别唱了'), true);
+  assert.equal(isXiaoaiSilenceCommand('别放歌了。'), true);
+  assert.equal(isXiaoaiSilenceCommand('把音乐关了'), true);
+  assert.equal(isXiaoaiSilenceCommand('停止播放'), true);
   assert.equal(isXiaoaiSilenceCommand('退下呗。'), false);
   assert.equal(isXiaoaiSilenceCommand('打开客厅灯'), false);
+  assert.equal(isXiaoaiSilenceCommand('20分钟后停止放歌'), false);
+  assert.equal(isXiaoaiSilenceCommand('停止称重'), false);
+  assert.equal(isXiaoaiSilenceCommand('别放'), false);
 
   assert.equal(isXiaoaiFollowUpCancel('闭嘴。'), false);
   assert.equal(isXiaoaiFollowUpCancel('退下呗。'), true);

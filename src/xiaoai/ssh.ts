@@ -43,7 +43,7 @@ export const SSH_POLL_COMMAND =
 
 // BusyBox sleep may only accept integers; use usleep first and cap iterations at 2 to avoid 16s stalls.
 export const SSH_PAUSE_COMMAND =
-  'rm -f /tmp/friday_speaking; (ubus call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true); sh -c \'i=0; while [ $i -lt 2 ]; do usleep 250000 2>/dev/null || sleep 1; [ -f /tmp/friday_speaking ] && exit 0; ubus call mediaplayer player_play_operation "{\\"action\\":\\"pause\\"}" >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true; i=$((i+1)); done\' </dev/null >/dev/null 2>&1 &';
+  'rm -f /tmp/friday_speaking; (ubus call mediaplayer player_play_operation \'{"action":"pause","media":"common"}\' >/dev/null 2>&1; ubus call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true); sh -c \'i=0; while [ $i -lt 2 ]; do usleep 250000 2>/dev/null || sleep 1; [ -f /tmp/friday_speaking ] && exit 0; ubus call mediaplayer player_play_operation "{\\"action\\":\\"pause\\",\\"media\\":\\"common\\"}" >/dev/null 2>&1; ubus call mediaplayer player_play_operation "{\\"action\\":\\"pause\\"}" >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true; i=$((i+1)); done\' </dev/null >/dev/null 2>&1 &';
 
 export const SSH_PLAY_STATUS_COMMAND = 'ubus call mediaplayer player_get_play_status 2>/dev/null || true';
 const XIAOAI_WAKE_CHIME_PATH = '/usr/share/sound-vendor/AiNiRobot/wakeup_zai_01.wav';
@@ -324,8 +324,8 @@ function buildWakeCacheStoreSnippet(greetingText: string, cacheFile: string): st
 
 export function buildXiaoaiWakeCommand(options?: { chime?: boolean; greetingText?: string }): string {
   const prepCmd = 'rm -f /tmp/friday_speaking';
-  const pauseCmd = '((ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &)';
-  const syncPauseCmd = '(ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true)';
+  const pauseCmd = '((ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause","media":"common"}\' >/dev/null 2>&1; ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true) </dev/null >/dev/null 2>&1 &)';
+  const syncPauseCmd = '(ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause","media":"common"}\' >/dev/null 2>&1; ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true)';
   const fallbackPlay = `ubus -t 2 call qplayer play '{"play":"${XIAOAI_WAKE_CHIME_PATH}"}' >/dev/null 2>&1 || /usr/bin/miplayer -f '${XIAOAI_WAKE_CHIME_PATH}' </dev/null >/dev/null 2>&1 || true`;
   const ledCmd = 'tok="$$_$(date +%s)"; echo "$tok" >/tmp/friday_led_tok; (/bin/shut_led 2 >/dev/null 2>&1 || true); (/bin/show_led 1 >/dev/null 2>&1 || true); (sh -c \'sleep 15; [ "$(cat /tmp/friday_led_tok 2>/dev/null)" = "\'"$tok"\'" ] && /bin/shut_led 1 >/dev/null 2>&1 || true\' </dev/null >/dev/null 2>&1 &)';
   const cleanGreeting = options?.greetingText?.replace(/["\\$`\r\n]/g, '').trim();

@@ -22,7 +22,7 @@ import {
   type XiaoaiLiveCallSessionLike,
 } from '../src/xiaoai/live-call.js';
 import { XiaoaiLivePcmPlayer, type XiaoaiLivePcmPlayerLike } from '../src/xiaoai/live-player.js';
-import type { XiaoaiSshRunner } from '../src/xiaoai/ssh.js';
+import { SSH_PAUSE_COMMAND, type XiaoaiSshRunner } from '../src/xiaoai/ssh.js';
 
 async function until(fn: () => boolean, timeoutMs = 4_000, stepMs = 15): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -1299,4 +1299,185 @@ test('createGeminiLiveCallSession captures non-empty WebSocket handshake failure
   assert.equal(errors.length, 1);
   assert.match(errors[0]!, /WebSocket error/);
   assert.match(session.getFailureReason?.() ?? '', /WebSocket error/);
+});
+
+test('XiaoaiLiveCallController handles trailing-punctuation silence, initialText silence, and SILENT music-start tool call', async () => {
+  // 1. Trailing punctuation ("大千世界，闭嘴。") still extracts "闭嘴" as latestClause and ends immediately
+  const s1 = new MockLiveCallSession();
+  const p1 = new MockLivePlayer();
+  const ended1: string[] = [];
+  const c1 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s1,
+    player: p1,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onEnded: (r) => ended1.push(r),
+  });
+  c1.seedInitialTurn({ initialText: '播放音乐' });
+  s1.handlers.onAudioChunk?.(Buffer.alloc(1600, 3));
+  s1.handlers.onInputTranscription?.('大千世界，闭嘴。');
+  await until(() => ended1.length === 1);
+  assert.equal(ended1[0], 'silence_command');
+  assert.equal(p1.interruptCount, 1);
+
+  // 2. initialText silence closes immediately without sending text to Gemini Live
+  const s2 = new MockLiveCallSession();
+  const p2 = new MockLivePlayer();
+  const ended2: string[] = [];
+  const c2 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s2,
+    player: p2,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onEnded: (r) => ended2.push(r),
+  });
+  c2.seedInitialTurn({ initialText: '闭嘴！' });
+  await until(() => ended2.length === 1);
+  assert.equal(ended2[0], 'silence_command');
+  assert.equal(s2.clientTexts.length, 0);
+
+  // 3. silentEndCall tool response uses SILENT scheduling, interrupts player, and closes immediately
+  const s3 = new MockLiveCallSession();
+  const p3 = new MockLivePlayer();
+  const ended3: string[] = [];
+  const c3 = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session: s3,
+    player: p3,
+    onRunCommand: async () => ({
+      ok: true,
+      result: '已静默执行，音乐正在播放',
+      endCall: true,
+      silentEndCall: true,
+      persisted: true,
+    }),
+    onEnded: (r) => ended3.push(r),
+  });
+  c3.seedInitialTurn({ initialText: '播放一首许嵩的歌' });
+  s3.handlers.onToolCall?.([
+    { id: 'fc-music', name: 'run_friday_command', args: { command: '播放一首许嵩的歌' } },
+  ]);
+  await until(() => ended3.length === 1);
+  assert.equal(ended3[0], 'model_end_call');
+  assert.equal(s3.toolResponses[0]?.[0]?.scheduling, 'SILENT');
+  assert.equal(p3.interruptCount, 1);
+});
+
+test('XiaoaiChannelAdapter Live call pauses music on wake and stops music + hardware on silence_command without re-arming capture', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'friday-live-silence-'));
+  const realHome = await realpath(home);
+  const sshCalls: string[] = [];
+  const fastpathTexts: string[] = [];
+  let audioStream: PassThrough | undefined;
+  const createdSessions: MockLiveCallSession[] = [];
+
+  const pluginDir = join(realHome, 'plugins', 'music');
+  await mkdir(pluginDir, { recursive: true });
+  await writeFile(join(pluginDir, 'plugin.json'), JSON.stringify({
+    name: 'music',
+    version: '1.0.0',
+    description: 'Test music plugin',
+    enabled: true,
+    runtime: 'in-process',
+    voiceFastpath: true,
+    entry: 'index.mjs',
+    actions: [],
+  }));
+  await writeFile(join(pluginDir, 'index.mjs'), `
+    export async function handleVoiceFastpath(req) {
+      const t = String(req?.text || '');
+      if (t === '暂停音乐') {
+        return { handled: true, ok: true, plugin: 'music', action: 'pause', speech: '已暂停播放' };
+      }
+      if (t === '停止播放') {
+        return { handled: true, ok: true, plugin: 'music', action: 'stop', speech: '已停止播放' };
+      }
+      return { handled: false };
+    }
+  `);
+  await writeFile(join(pluginDir, 'playback-state.json'), JSON.stringify({
+    status: 'playing',
+    playEpoch: 7,
+  }));
+
+  const coordinator = new Coordinator(realHome, offlineFactory(15));
+  await coordinator.ready();
+  const origRunFastpath = (coordinator.im as unknown as { ctx: { runVoiceFastpath: (req: { text: string; allowedPlugins?: readonly string[] }) => Promise<unknown> } }).ctx.runVoiceFastpath;
+  (coordinator.im as unknown as { ctx: { runVoiceFastpath: (req: { text: string; allowedPlugins?: readonly string[] }) => Promise<unknown> } }).ctx.runVoiceFastpath = async (req) => {
+    fastpathTexts.push(req.text);
+    return origRunFastpath(req);
+  };
+
+  try {
+    coordinator.im.xiaoaiDeps = {
+      sshRunner: async (_target, cmd) => {
+        sshCalls.push(cmd);
+        return { stdout: '{"code":0}', stderr: '', code: 0 };
+      },
+      kwsCooldownMs: 15,
+      kwsProbeDurationMs: 25,
+      kwsChimeDiscardMs: 15,
+      kwsEndSilenceMs: 40,
+      kwsMaxWaitSpeechMs: 250,
+      liveCallTimeouts: {
+        initialWaitTimeoutMs: 4_000,
+        idleHangupTimeoutMs: 200,
+        endSilenceMs: 40,
+        verifyBufferMs: 60,
+      },
+      liveCallSessionFactory: () => {
+        const s = new MockLiveCallSession();
+        createdSessions.push(s);
+        return s;
+      },
+      livePlayerFactory: () => new MockLivePlayer(),
+      kwsStreamFactory: () => {
+        audioStream = new PassThrough();
+        return { stdout: audioStream, kill: () => audioStream?.end(), onClose: () => {} };
+      },
+      kwsSpotterFactory: () => {
+        const state = { peak: 0 };
+        return {
+          createStream: () => ({ state }),
+          acceptWaveform: (_s, samples) => {
+            for (const v of samples) {
+              const abs = Math.abs(v);
+              if (abs > state.peak) state.peak = abs;
+            }
+          },
+          isReady: () => state.peak >= 0.65,
+          decode: () => {},
+          getResult: () => (state.peak >= 0.65 ? '你好星期五' : ''),
+          reset: () => { state.peak = 0; },
+        };
+      },
+      kwsRecognizerFactory: () => ({ transcribe: async () => '' }),
+    };
+
+    coordinator.im.saveChannel({
+      id: 'xiaoai-lx06',
+      platform: 'xiaoai',
+      name: '小爱静音测试',
+      apiBase: 'ssh://lx06=root@192.0.2.104?prefix=星期五,Friday',
+      pollIntervalMs: 50,
+      notifyAll: false,
+    });
+
+    await until(() => Boolean(audioStream));
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0.75, 16)));
+    audioStream!.write(encodeFloatToPcm16(makeSamples(0.15, 480)));
+    await until(() => createdSessions.length === 1 && fastpathTexts.includes('暂停音乐'));
+
+    // User yells "闭嘴闭嘴" mid-call -> stops music plugin, runs SSH_PAUSE_COMMAND, shuts LED off
+    createdSessions[0]!.handlers.onInputTranscription?.('闭嘴闭嘴');
+    await until(() => createdSessions[0]!.closed);
+    await until(() => fastpathTexts.includes('停止播放') && sshCalls.includes(SSH_PAUSE_COMMAND));
+    assert.equal(sshCalls.some((c) => c.includes('/bin/shut_led 1')), true);
+  } finally {
+    await coordinator.close();
+    await rm(home, { recursive: true, force: true });
+  }
 });

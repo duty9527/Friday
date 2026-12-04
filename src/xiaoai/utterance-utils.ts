@@ -170,9 +170,19 @@ export function stripLeadingAssistantWake(rawText: string): string {
  */
 /** Matches an explicit XiaoAI silence / shut-up command meant to stop playback silently. */
 export function isXiaoaiSilenceCommand(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  return /^(?:请)?闭嘴(?:吧|呗|啦|咯|呀)?[。，,！!？?\s]*$/i.test(trimmed);
+  const cleaned = stripLeadingAssistantWake(text).trim();
+  if (!cleaned) return false;
+  const compact = cleaned.replace(/[\s，,。！!？?、；;…~～]+/g, '');
+  if (!compact) return false;
+  if (/^(?:(?:请|快|赶紧|赶快|立刻|马上|给我|你给我|快给我|你|先)?(?:闭嘴|住嘴)(?:吧|呗|啦|咯|呀|啊|了|行不行|行吗|好吗|好不好)?)+$/i.test(compact)) {
+    return true;
+  }
+  if (/^(?:please)?shutup$/i.test(compact)) {
+    return true;
+  }
+  return /^(?:(?:请|快|赶紧|赶快|立刻|马上|给我|帮我)?(?:(?:把)?(?:音乐|歌|歌曲)(?:关掉|关闭|关了|停掉|停了|停止)|(?:停止|关掉|关闭|停掉|停下|结束)(?:播放|放歌|放音乐|音乐))|(?:请|快|赶紧|赶快|立刻|马上)?(?:别|不要)(?:(?:唱|放|播)了|(?:放歌|放音乐|播放)(?:了)?))(?:吧|呗|啦|咯|呀|啊)?$/i.test(
+    compact,
+  );
 }
 
 export function isXiaoaiFollowUpCancel(

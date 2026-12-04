@@ -356,6 +356,61 @@ test('LX06 playback, queue, volume/loop/timer, stop fallback, and auto-advance w
   }
 });
 
+test('music watcher treats early status=0 on a known-duration track as stopped instead of advancing', async () => {
+  const { root, homeDir, musicDir } = makeTempWorkspace();
+  try {
+    writeFileSync(join(musicDir, '许嵩 - 大千世界.mp3'), Buffer.from('ID3daqianshijie'));
+    writeFileSync(join(musicDir, '许嵩 - 半城烟沙.mp3'), Buffer.from('ID3banchengyansha'));
+    const pluginDataDir = join(homeDir, 'plugins', 'music');
+
+    await runAction('config', {
+      musicDir,
+      streamBaseUrl: 'http://192.168.31.124:3210',
+      speakerSsh: 'lx06=root@192.168.31.104',
+    }, { homeDir, pluginDataDir });
+    const scanDeps = {
+      ffprobePath: 'ffprobe',
+      execFileFn: async () => ({
+        stdout: JSON.stringify({ format: { duration: '240' } }),
+        stderr: '',
+      }),
+    };
+    await scanLibrary(pluginDataDir, musicDir, { quick: false }, scanDeps);
+
+    let lxStatusCode = 1;
+    let playUrlCalls = 0;
+    const deps = {
+      watcherIntervalMs: 50,
+      watcherFastIntervalMs: 50,
+      sshRunner: async (_target: unknown, remoteCmd: string) => {
+        if (remoteCmd.includes('player_play_url')) {
+          playUrlCalls += 1;
+        }
+        if (remoteCmd.includes('player_get_play_status')) {
+          return { stdout: JSON.stringify({ code: 0, info: JSON.stringify({ status: lxStatusCode, volume: 50, loop_type: 0 }) }), stderr: '', code: 0 };
+        }
+        return { stdout: '{"code":0}', stderr: '', code: 0 };
+      },
+    };
+
+    const p1 = await runAction('play', { query: '大千世界' }, { homeDir, pluginDataDir }, deps);
+    assert.equal(p1.ok, true);
+    assert.equal(playUrlCalls, 1);
+
+    await delay(90);
+    lxStatusCode = 0;
+    await delay(170);
+
+    const dash = await runAction('dashboard', { live: false }, { homeDir, pluginDataDir }, deps);
+    assert.equal(playUrlCalls, 1, 'Watcher must NOT advance to next song on premature status=0 stop');
+    assert.equal(dash.data?.status, 'stopped');
+    assert.equal(dash.data?.currentTrack?.title, '大千世界');
+  } finally {
+    stopAllMusicWatchers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('online music search, SSRF URL rejection, and download-to-library', async () => {
   const { root, homeDir, musicDir } = makeTempWorkspace();
   try {
@@ -846,6 +901,8 @@ test('streaming download progress parsing, live dashboard progress, active-job p
 test('music voice fastpath parses playback commands silently and bails out on TV/download/complex utterances', async () => {
   assert.deepEqual(parseMusicVoiceUtterance('星期五，放首歌'), { kind: 'play', shuffle: true });
   assert.deepEqual(parseMusicVoiceUtterance('播放《晴天》'), { kind: 'play', query: '晴天' });
+  assert.deepEqual(parseMusicVoiceUtterance('播放一首许嵩的歌'), { kind: 'play', query: '许嵩' });
+  assert.deepEqual(parseMusicVoiceUtterance('播放好听的歌'), { kind: 'play', query: '好听的歌' });
   assert.deepEqual(parseMusicVoiceUtterance('帮我播放一首王力宏的心跳'), { kind: 'play', query: '王力宏的心跳' });
   assert.deepEqual(parseMusicVoiceUtterance('播放《新上海滩》'), { kind: 'play', query: '新上海滩' });
   assert.deepEqual(parseMusicVoiceUtterance('下一首'), { kind: 'next' });

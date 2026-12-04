@@ -127,7 +127,7 @@ export class XiaoaiLivePcmPlayer implements XiaoaiLivePcmPlayerLike {
       'touch /tmp/friday_speaking;',
       '(/bin/shut_led 1 >/dev/null 2>&1 || true);',
       '(/bin/show_led 2 >/dev/null 2>&1 || true);',
-      '(ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true);',
+      '(ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause","media":"common"}\' >/dev/null 2>&1; ubus -t 1 call mediaplayer player_play_operation \'{"action":"pause"}\' >/dev/null 2>&1 || mphelper pause >/dev/null 2>&1 || true);',
       `if [ ! -L "$PIDFILE" ]; then printf '%s %s\\n' "$$" ${qTag} > "$PIDFILE"; fi;`,
       'exec /usr/bin/aplay -D notify -t raw -f S16_LE -r 24000 -c 1 -B 320000 -F 40000 -q',
     ].join(' ');
