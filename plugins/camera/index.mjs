@@ -42,6 +42,12 @@ import {
   getStorageOverview,
   scanCameraRecordings,
 } from './recordings.mjs';
+import {
+  getDeviceFeatures,
+  setAutoTrack,
+  setDeviceFeatures,
+  setPrivacyMask,
+} from './slp.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -52,6 +58,9 @@ export const ACTIONS = [
   'analyze',
   'ptz',
   'presets',
+  'privacy',
+  'track',
+  'features',
   'recordings',
   'archive',
   'delete-saved',
@@ -817,6 +826,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       let ptzStatus = null;
       let presets = [];
       let online = null;
+      let features = null;
 
       if (selectedCam && (action === 'status' || args?.live === true)) {
         try {
@@ -830,6 +840,9 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           ptzStatus = await getPtzStatus(selectedCam, 'profile_1', onvifOpts).catch(() => null);
           presets = await getPresets(selectedCam, 'profile_1', onvifOpts).catch(() => []);
         }
+      }
+      if (selectedCam) {
+        features = await getDeviceFeatures(selectedCam, { fetchFn, timeoutMs: 2500 }).catch(() => null);
       }
 
       const streamUrls = selectedCam
@@ -857,6 +870,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         onvifTime,
         ptzStatus,
         presets,
+        features,
         go2rtc,
         recorder: recorderStatus,
         storage: {
@@ -1074,6 +1088,67 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         writeJsonAtomic(statusFile, { ...prev, lastNtpSyncAt: nowMs });
       }
       return success('本地校时成功', `已使用主机本地时间同步 ${cam.name} (${cam.host}) 时钟（${res.timeZone}）`, res);
+    }
+
+    if (action === 'privacy') {
+      const enabled = args?.enabled === undefined ? true : Boolean(args.enabled);
+      const features = await setPrivacyMask(cam, enabled, { fetchFn, timeoutMs: 5000 });
+      return success(
+        enabled ? '已开启隐私遮蔽' : '已恢复监控画面',
+        `${cam.name} 物理隐私遮蔽已${features.privacy ? '开启（镜头已藏入机身）' : '关闭（镜头已恢复）'}`,
+        { cameraId: cam.id, features },
+      );
+    }
+
+    if (action === 'track') {
+      const enabled = args?.enabled === undefined ? true : Boolean(args.enabled);
+      const peopleOnly = args?.peopleOnly === undefined ? true : Boolean(args.peopleOnly);
+      const features = await setAutoTrack(cam, { enabled, peopleOnly }, { fetchFn, timeoutMs: 5000 });
+      return success(
+        enabled ? '已开启自动跟人' : '已关闭自动跟人',
+        `${cam.name} ${features.autoTrack ? `已开启自动追踪（${features.autoTrackPeopleOnly ? '仅追人形' : '全目标'}）` : '已关闭自动追踪'}`,
+        { cameraId: cam.id, features },
+      );
+    }
+
+    if (action === 'features') {
+      const op = String(args?.op ?? 'get').trim().toLowerCase();
+      if (op === 'get') {
+        const features = await getDeviceFeatures(cam, { fetchFn, timeoutMs: 5000 });
+        return success(
+          '摄像头内置功能状态',
+          `${cam.name}｜隐私遮蔽:${features.privacy ? '开' : '关'}｜自动跟人:${features.autoTrack ? '开' : '关'}｜WDR:${features.wideDynamic ? '开' : '关'}｜3D降噪:${features.noiseReduce3d ? '开' : '关'}｜畸变矫正:${features.ldc ? '开' : '关'}｜定时重启:${features.timingReboot?.enabled ? '开' : '关'}`,
+          { cameraId: cam.id, features },
+        );
+      }
+      if (op === 'set') {
+        /** @type {Record<string, any>} */
+        const patch = {};
+        if (args?.privacy !== undefined) patch.privacy = Boolean(args.privacy);
+        if (args?.autoTrack !== undefined) patch.autoTrack = Boolean(args.autoTrack);
+        if (args?.autoTrackPeopleOnly !== undefined) patch.autoTrackPeopleOnly = Boolean(args.autoTrackPeopleOnly);
+        if (args?.led !== undefined) patch.led = Boolean(args.led);
+        if (args?.timingReboot !== undefined) patch.timingReboot = Boolean(args.timingReboot);
+        if (args?.rebootDay !== undefined) patch.rebootDay = String(args.rebootDay);
+        if (args?.rebootTime !== undefined) patch.rebootTime = String(args.rebootTime);
+        if (args?.wideDynamic !== undefined) patch.wideDynamic = Boolean(args.wideDynamic);
+        if (args?.noiseReduce3d !== undefined) patch.noiseReduce3d = Boolean(args.noiseReduce3d);
+        if (args?.ldc !== undefined) patch.ldc = Boolean(args.ldc);
+
+        const res = await setDeviceFeatures(cam, patch, { fetchFn, timeoutMs: 6000 });
+        const errKeys = Object.keys(res.errors);
+        const msg = errKeys.length > 0
+          ? `已应用 ${res.applied.join(', ') || '0 项'}；部分受限：${errKeys.map(k => `${k}(${res.errors[k]})`).join('；')}`
+          : `已更新 ${cam.name} 内置功能：${res.applied.join(', ') || '无变更'}`;
+        return {
+          ok: res.applied.length > 0 || errKeys.length === 0,
+          notify: false,
+          title: '内置功能更新',
+          message: msg,
+          data: { cameraId: cam.id, ...res },
+        };
+      }
+      return failure('未知 features 操作', `不支持 op=${op}`);
     }
 
     return failure('未知动作', `camera 插件不支持动作: ${action}`);

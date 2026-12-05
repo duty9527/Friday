@@ -27,6 +27,13 @@ import {
   enforceDiskQuota,
   scanCameraRecordings,
 } from '../plugins/camera/recordings.mjs';
+import {
+  encodeSlpPassword,
+  getDeviceFeatures,
+  setAutoTrack,
+  setDeviceFeatures,
+  setPrivacyMask,
+} from '../plugins/camera/slp.mjs';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -330,6 +337,97 @@ test('camera plugin config redaction, dashboard URLs, snapshot & AI analyze', as
     assert.equal(viaHost.ok, true);
     assert.equal(viaHost.plugin, 'camera');
     assert.equal((viaHost.data as any).selectedCamera.id, 'living-room');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('TP-LINK SLP encoding, features get/set, and plugin privacy/track/features actions', async () => {
+  const encoded = encodeSlpPassword('We9621895_dummy');
+  assert.ok(encoded.length >= 15);
+  assert.doesNotMatch(encoded, /We9621895_dummy/);
+
+  const state: Record<string, any> = {
+    lens_mask: { lens_mask_info: { enabled: 'off' } },
+    target_track: { target_track_info: { enabled: 'off', people_enabled: 'off', track_mode: 'pan', back_time: '30' } },
+    led: { config: { enabled: 'on' } },
+    timing_reboot: { reboot: { enabled: 'off', day: '7', time: '03%3a00%3a00' } },
+    image: {
+      common: { wide_dynamic: 'off', noise_reduce_3d: 'off' },
+      switch: { ldc_dynamic_mode: 'off', night_vision_mode: 'inf_night_vision' },
+    },
+  };
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    if (url.endsWith('/')) {
+      return new Response(JSON.stringify({ error_code: 0, stok: 'mock-stok-123' }), { status: 200 });
+    }
+    if (url.includes('/stok=mock-stok-123/ds')) {
+      if (body.method === 'get') {
+        const out: Record<string, any> = { error_code: 0 };
+        for (const key of Object.keys(body)) {
+          if (key !== 'method' && state[key]) out[key] = state[key];
+        }
+        return new Response(JSON.stringify(out), { status: 200 });
+      }
+      if (body.method === 'set') {
+        if (body.lens_mask?.lens_mask_info) Object.assign(state.lens_mask.lens_mask_info, body.lens_mask.lens_mask_info);
+        if (body.target_track?.target_track_info) Object.assign(state.target_track.target_track_info, body.target_track.target_track_info);
+        if (body.led?.config) Object.assign(state.led.config, body.led.config);
+        if (body.timing_reboot?.reboot) Object.assign(state.timing_reboot.reboot, body.timing_reboot.reboot);
+        if (body.image?.common) Object.assign(state.image.common, body.image.common);
+        if (body.image?.switch) Object.assign(state.image.switch, body.image.switch);
+        return new Response(JSON.stringify({ error_code: 0 }), { status: 200 });
+      }
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const cam = { host: '192.0.2.56', username: 'admin', password: 'dummy-password' };
+  const initial = await getDeviceFeatures(cam, { fetchFn: mockFetch });
+  assert.equal(initial.privacy, false);
+  assert.equal(initial.autoTrack, false);
+  assert.equal(initial.timingReboot?.time, '03:00:00');
+
+  const priv = await setPrivacyMask(cam, true, { fetchFn: mockFetch });
+  assert.equal(priv.privacy, true);
+
+  const trk = await setAutoTrack(cam, { enabled: true, peopleOnly: true }, { fetchFn: mockFetch });
+  assert.equal(trk.autoTrack, true);
+  assert.equal(trk.autoTrackPeopleOnly, true);
+
+  const patched = await setDeviceFeatures(
+    cam,
+    { privacy: false, timingReboot: true, wideDynamic: true, noiseReduce3d: true, ldc: true },
+    { fetchFn: mockFetch },
+  );
+  assert.deepEqual(patched.errors, {});
+  assert.equal(patched.features.privacy, false);
+  assert.equal(patched.features.timingReboot?.enabled, true);
+  assert.equal(patched.features.wideDynamic, true);
+  assert.equal(patched.features.noiseReduce3d, true);
+  assert.equal(patched.features.ldc, true);
+
+  // Test plugin actions end-to-end
+  const home = makeTempDir('friday-cam-slp-plug-');
+  try {
+    const deps = { homeDir: home, fetch: mockFetch };
+    await runCamera('config', { op: 'upsert-camera', camera: { id: 'living-room', host: '192.0.2.56', password: 'dummy-password' } }, deps);
+
+    const pRes = await runCamera('privacy', { enabled: true }, deps);
+    assert.equal(pRes.ok, true);
+    assert.equal((pRes.data as any).features.privacy, true);
+
+    const tRes = await runCamera('track', { enabled: false }, deps);
+    assert.equal(tRes.ok, true);
+    assert.equal((tRes.data as any).features.autoTrack, false);
+
+    const fRes = await runCamera('features', { op: 'set', privacy: false, led: false }, deps);
+    assert.equal(fRes.ok, true);
+    assert.equal((fRes.data as any).features.privacy, false);
+    assert.equal((fRes.data as any).features.led, false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

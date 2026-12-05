@@ -8,14 +8,17 @@ import {
   CameraIcon,
   ClockIcon,
   DownloadIcon,
+  EyeOffIcon,
   FilmIcon,
   HardDriveIcon,
+  LightbulbIcon,
   PlayIcon,
   PlusIcon,
   RefreshCwIcon,
   SparklesIcon,
   SquareIcon,
   Trash2Icon,
+  UserCheckIcon,
   VideoIcon,
   XIcon,
 } from 'lucide-react';
@@ -65,6 +68,24 @@ interface PresetItemView {
   y: number | null;
 }
 
+interface CameraFeaturesView {
+  privacy: boolean | null;
+  autoTrack: boolean | null;
+  autoTrackPeopleOnly: boolean | null;
+  trackMode?: string | null;
+  backTimeSec?: number | null;
+  led: boolean | null;
+  timingReboot: {
+    enabled: boolean;
+    day: string;
+    time: string;
+  } | null;
+  wideDynamic: boolean | null;
+  noiseReduce3d: boolean | null;
+  ldc: boolean | null;
+  nightVisionMode?: string | null;
+}
+
 interface CameraDashboardPayload {
   updatedAt?: number;
   config: {
@@ -92,6 +113,7 @@ interface CameraDashboardPayload {
     utcIso?: string | null;
   } | null;
   presets?: PresetItemView[];
+  features?: CameraFeaturesView | null;
   go2rtc: {
     running: boolean;
     streamCount: number;
@@ -193,6 +215,15 @@ export default function CameraSurface() {
   const [camFormEnabled, setCamFormEnabled] = useState(true);
   const [camFormRecord, setCamFormRecord] = useState(true);
 
+  // Device built-in features state (SLP)
+  const [featPrivacy, setFeatPrivacy] = useState(false);
+  const [featAutoTrack, setFeatAutoTrack] = useState(false);
+  const [featLed, setFeatLed] = useState(true);
+  const [featReboot, setFeatReboot] = useState(false);
+  const [featWdr, setFeatWdr] = useState(false);
+  const [feat3dNr, setFeat3dNr] = useState(false);
+  const [featLdc, setFeatLdc] = useState(false);
+
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -234,6 +265,15 @@ export default function CameraSurface() {
           setCamFormPass('');
           setCamFormEnabled(d.selectedCamera.enabled);
           setCamFormRecord(d.selectedCamera.record);
+        }
+        if (d.features) {
+          setFeatPrivacy(Boolean(d.features.privacy));
+          setFeatAutoTrack(Boolean(d.features.autoTrack));
+          setFeatLed(d.features.led !== false);
+          setFeatReboot(Boolean(d.features.timingReboot?.enabled));
+          setFeatWdr(Boolean(d.features.wideDynamic));
+          setFeat3dNr(Boolean(d.features.noiseReduce3d));
+          setFeatLdc(Boolean(d.features.ldc));
         }
       }
     },
@@ -533,6 +573,73 @@ export default function CameraSurface() {
       if (res.ok) {
         setCamFormPass('');
         void loadDashboard(true, true, camFormId.trim().toLowerCase());
+      }
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleToggleFeature = async (key: 'privacy' | 'autoTrack' | 'led', nextVal: boolean) => {
+    const camId = data?.selectedCamera?.id;
+    if (!camId) return;
+    setBusyAction(`feat:${key}`);
+    try {
+      const res = await callCamera<{ features?: CameraFeaturesView }>('features', {
+        cameraId: camId,
+        op: 'set',
+        [key]: nextVal,
+        ...(key === 'autoTrack' ? { autoTrackPeopleOnly: true } : {}),
+      });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      if (res.data?.features) {
+        const f = res.data.features;
+        setData(prev => (prev ? { ...prev, features: f } : prev));
+        setFeatPrivacy(Boolean(f.privacy));
+        setFeatAutoTrack(Boolean(f.autoTrack));
+        setFeatLed(f.led !== false);
+      }
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleSaveFeatures = async (e: FormEvent) => {
+    e.preventDefault();
+    const camId = data?.selectedCamera?.id;
+    if (!camId) return;
+    setBusyAction('save-features');
+    try {
+      const res = await callCamera<{ features?: CameraFeaturesView }>('features', {
+        cameraId: camId,
+        op: 'set',
+        privacy: featPrivacy,
+        autoTrack: featAutoTrack,
+        autoTrackPeopleOnly: true,
+        led: featLed,
+        timingReboot: featReboot,
+        rebootDay: '7',
+        rebootTime: '03:00:00',
+        wideDynamic: featWdr,
+        noiseReduce3d: feat3dNr,
+        ldc: featLdc,
+      });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      if (res.data?.features) {
+        const f = res.data.features;
+        setData(prev => (prev ? { ...prev, features: f } : prev));
+        setFeatPrivacy(Boolean(f.privacy));
+        setFeatAutoTrack(Boolean(f.autoTrack));
+        setFeatLed(f.led !== false);
+        setFeatReboot(Boolean(f.timingReboot?.enabled));
+        setFeatWdr(Boolean(f.wideDynamic));
+        setFeat3dNr(Boolean(f.noiseReduce3d));
+        setFeatLdc(Boolean(f.ldc));
       }
     } catch (err) {
       if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
@@ -875,6 +982,40 @@ export default function CameraSurface() {
                     </form>
                   </div>
                 </div>
+
+                {/* Compact built-in device quick toggles */}
+                <div className="flex flex-wrap items-center gap-1.5 border-t pt-2">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={data?.features?.privacy ? 'destructive' : 'outline'}
+                    disabled={Boolean(busyAction)}
+                    onClick={() => void handleToggleFeature('privacy', !data?.features?.privacy)}
+                  >
+                    <EyeOffIcon className="size-3" />
+                    <span>{data?.features?.privacy ? '隐私遮蔽中' : '隐私遮蔽'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={data?.features?.autoTrack ? 'default' : 'outline'}
+                    disabled={Boolean(busyAction)}
+                    onClick={() => void handleToggleFeature('autoTrack', !data?.features?.autoTrack)}
+                  >
+                    <UserCheckIcon className="size-3" />
+                    <span>{data?.features?.autoTrack ? '自动跟人:开' : '自动跟人'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={data?.features?.led !== false ? 'secondary' : 'outline'}
+                    disabled={Boolean(busyAction)}
+                    onClick={() => void handleToggleFeature('led', !(data?.features?.led ?? true))}
+                  >
+                    <LightbulbIcon className="size-3" />
+                    <span>{data?.features?.led === false ? '指示灯:关' : '指示灯:开'}</span>
+                  </Button>
+                </div>
               </div>
 
               {/* Flexible AI Vision card: internal scroll for long answers */}
@@ -1180,6 +1321,54 @@ export default function CameraSurface() {
                   <Button type="submit" size="sm" variant="outline" loading={busyAction === 'save-global'}>
                     保存存储与模型配置
                   </Button>
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card className="lg:col-span-2">
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm">摄像头端侧内置功能（纯本地生效）</CardTitle>
+                <CardDescription className="text-xs">
+                  直接写入摄像头本地固件，不依赖云端或手机 App；开启 WDR、3D 降噪与定时重启可兼顾画质与 7×24 稳定性。
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={e => void handleSaveFeatures(e)} className="flex flex-col gap-3">
+                  <div className="grid gap-2.5 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={featReboot} onCheckedChange={v => setFeatReboot(Boolean(v))} />
+                      <span>每周定时重启（周日 03:00）</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={featWdr} onCheckedChange={v => setFeatWdr(Boolean(v))} />
+                      <span>宽动态（WDR 防逆光）</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={feat3dNr} onCheckedChange={v => setFeat3dNr(Boolean(v))} />
+                      <span>3D 数字降噪（夜景降码率）</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={featLdc} onCheckedChange={v => setFeatLdc(Boolean(v))} />
+                      <span>广角畸变矫正（LDC）</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={featAutoTrack} onCheckedChange={v => setFeatAutoTrack(Boolean(v))} />
+                      <span>人形自动跟拍（水平）</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={featPrivacy} onCheckedChange={v => setFeatPrivacy(Boolean(v))} />
+                      <span>物理隐私遮蔽（藏镜）</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={featLed} onCheckedChange={v => setFeatLed(Boolean(v))} />
+                      <span>机身状态指示灯</span>
+                    </label>
+                  </div>
+                  <div className="flex items-center justify-end">
+                    <Button type="submit" size="sm" disabled={!selectedCam} loading={busyAction === 'save-features'}>
+                      应用端侧内置功能
+                    </Button>
+                  </div>
                 </form>
               </CardContent>
             </Card>

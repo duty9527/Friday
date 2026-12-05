@@ -174,6 +174,9 @@ const ACTION_FALLBACK_LABELS: Record<string, string> = {
   'delete-saved': '删除归档',
   clip: '截取短片',
   'ntp-sync': '本地校时',
+  privacy: '隐私遮蔽',
+  track: '自动跟人',
+  features: '内置功能',
 };
 
 const PARAM_KEY_LABELS: Record<string, string> = {
@@ -248,6 +251,13 @@ const PARAM_KEY_LABELS: Record<string, string> = {
   startSec: '起始秒数',
   stageFile: '暂存附件',
   presetToken: '预置位编号',
+  enabled: '开关',
+  peopleOnly: '仅追人形',
+  wideDynamic: '宽动态',
+  noiseReduce3d: '3D降噪',
+  ldc: '畸变矫正',
+  timingReboot: '定时重启',
+  led: '指示灯',
 };
 
 const PLATFORM_LABELS: Record<string, string> = {
