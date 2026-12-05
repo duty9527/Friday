@@ -17,7 +17,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { isSafePreviewImageUrl } from '@/components/shared/safeUrl';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -26,6 +25,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 type CardSize = '1x1' | '2x1' | '1x2' | '2x2';
 
@@ -298,7 +298,6 @@ export default function Cs80FaceSurface() {
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   const [deletePageOpen, setDeletePageOpen] = useState(false);
   const [deleteCardTarget, setDeleteCardTarget] = useState<Cs80CardSpec | null>(null);
@@ -361,13 +360,12 @@ export default function Cs80FaceSurface() {
         if (res.ok && res.data) {
           if (editRevRef.current !== startRev) setDirty(true);
           applyPayload(res.data);
-          if (!background) setStatus(null);
         } else if (!background) {
-          setStatus({ text: res.message || 'CS80 守护进程尚未响应，请确认服务已启动。', tone: 'warn' });
+          notify('warn', res.message || 'CS80 守护进程尚未响应，请确认服务已启动。');
         }
       } catch (err) {
         if (signal?.aborted || !mountedRef.current || seq !== seqRef.current) return;
-        if (!background) setStatus({ text: `读取 CS80 副屏数据失败：${errorText(err)}`, tone: 'err' });
+        if (!background) notify('err', `读取 CS80 副屏数据失败：${errorText(err)}`);
       }
     },
     [applyPayload, authExpired, callFace],
@@ -427,12 +425,11 @@ export default function Cs80FaceSurface() {
         if (isSafePreviewImageUrl(res.data.previewDataUrl)) {
           setPreviewUrl(res.data.previewDataUrl!);
         }
-        setStatus(null);
       } else {
-        setStatus({ text: res.message || '同步副屏布局失败', tone: 'err' });
+        notify('err', res.message || '同步副屏布局失败');
       }
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: `同步副屏布局失败：${errorText(err)}`, tone: 'err' });
+      if (mountedRef.current) notify('err', `同步副屏布局失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -443,9 +440,8 @@ export default function Cs80FaceSurface() {
     setBusy(true);
     try {
       await fn();
-      if (mountedRef.current) setStatus(null);
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: `${errPrefix}：${errorText(err)}`, tone: 'err' });
+      if (mountedRef.current) notify('err', `${errPrefix}：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -464,7 +460,7 @@ export default function Cs80FaceSurface() {
     e.preventDefault();
     const text = bannerText.trim();
     if (!text) {
-      setStatus({ text: '请输入要投送到副屏跑马灯的文字内容。', tone: 'warn' });
+      notify('warn', '请输入要投送到副屏跑马灯的文字内容。');
       return;
     }
     await runSimpleAction('发送横幅消息失败', async () => {
@@ -606,11 +602,6 @@ export default function Cs80FaceSurface() {
           </div>
         </div>
 
-        {status && (
-          <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-            <AlertDescription className="text-xs">{status.text}</AlertDescription>
-          </Alert>
-        )}
 
         <Card>
           <CardHeader className="pb-2">
@@ -731,7 +722,7 @@ export default function Cs80FaceSurface() {
                   disabled={busy}
                   onClick={() => void runSimpleAction('试音失败', async () => {
                     const res = await callFace('sound', { chime: c.key, force: true });
-                    if (!res.ok) setStatus({ text: res.message || '喇叭试音失败', tone: 'err' });
+                    if (!res.ok) notify('err', res.message || '喇叭试音失败');
                   })}
                 >
                   {c.label}
@@ -773,14 +764,13 @@ export default function Cs80FaceSurface() {
                   if (!mountedRef.current) return;
                   if (res.ok) {
                     if (clearNightDirty) setNightHoursDirty(false);
-                    setStatus(null);
                     await refreshDashboard(true);
                   } else {
-                    setStatus({ text: res.message || '更新待机策略失败', tone: 'err' });
+                    notify('err', res.message || '更新待机策略失败');
                   }
                 } catch (err) {
                   if (mountedRef.current) {
-                    setStatus({ text: `更新待机策略失败：${errorText(err)}`, tone: 'err' });
+                    notify('err', `更新待机策略失败：${errorText(err)}`);
                   }
                 } finally {
                   if (mountedRef.current) setBusy(false);
@@ -1143,7 +1133,7 @@ export default function Cs80FaceSurface() {
                           const next = cloneLayout(draftLayout);
                           const pg = next.pages[activePageIdx];
                           if (!pg || pg.cards.length >= 8) {
-                            setStatus({ text: '单页最多配置 8 张卡片，请新增副页。', tone: 'warn' });
+                            notify('warn', '单页最多配置 8 张卡片，请新增副页。');
                             return;
                           }
                           pg.cards.push({

@@ -9,7 +9,6 @@ import {
   ViewFullButton,
   type FullContentPayload,
 } from '@/components/shared/FullContentViewer';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -19,6 +18,7 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Textarea } from '@/components/ui/textarea';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 function timerStatusRank(timer: TimerView): number {
   if (timer.fatiguePaused || timer.lastRunStatus === 'fatigue_paused') return 0;
@@ -47,7 +47,6 @@ export function TimerHub() {
   const [deliverChannelId, setDeliverChannelId] = useState('');
 
   const [busy, setBusy] = useState(false);
-  const [errMsg, setErrMsg] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<TimerView | null>(null);
   const [viewerPayload, setViewerPayload] = useState<FullContentPayload | null>(null);
 
@@ -55,12 +54,12 @@ export function TimerHub() {
 
   const toggleTimer = async (t: TimerView, enabled: boolean) => {
     setBusy(true);
-    setErrMsg('');
     try {
       await api('/api/timer-toggle', { id: t.id, enabled });
       await refreshView();
+      notify('ok', `已${enabled ? '启用' : '暂停'}「${t.name}」`);
     } catch (e) {
-      setErrMsg(`切换失败：${errorText(e)}`);
+      notify('err', `切换失败：${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -68,12 +67,12 @@ export function TimerHub() {
 
   const completeTimer = async (t: TimerView) => {
     setBusy(true);
-    setErrMsg('');
     try {
       await api('/api/timer-complete', { id: t.id });
       await refreshView();
+      notify('ok', `已标记完成「${t.name}」`);
     } catch (e) {
-      setErrMsg(`标记失败：${errorText(e)}`);
+      notify('err', `标记失败：${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -81,14 +80,15 @@ export function TimerHub() {
 
   const removeTimer = async () => {
     if (!deleteTarget) return;
+    const removedName = deleteTarget.name;
     setBusy(true);
-    setErrMsg('');
     try {
       await api('/api/timer-remove', { id: deleteTarget.id });
       setDeleteTarget(null);
       await refreshView();
+      notify('ok', `已删除定时任务「${removedName}」`);
     } catch (e) {
-      setErrMsg(`删除失败：${errorText(e)}`);
+      notify('err', `删除失败：${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -106,27 +106,26 @@ export function TimerHub() {
     const parsedMaxFail = Number.isInteger(rawMaxFail) && rawMaxFail >= 1 && rawMaxFail <= 100 ? rawMaxFail : undefined;
 
     if (!trimmedName) {
-      setErrMsg('请填写定时任务名称');
+      notify('warn', '请填写定时任务名称');
       return;
     }
     if (once && trimmedGoal) {
-      setErrMsg('单次定时提醒与终态目标条件不可同时设置');
+      notify('warn', '单次定时提醒与终态目标条件不可同时设置');
       return;
     }
     if (!trimmedInst && !plugin) {
-      setErrMsg('请填写执行指令或指定插件动作');
+      notify('warn', '请填写执行指令或指定插件动作');
       return;
     }
     if (trimmedDaily && !/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmedDaily)) {
-      setErrMsg('每日定点时间格式应为 HH:mm（例如 09:30）');
+      notify('warn', '每日定点时间格式应为 HH:mm（例如 09:30）');
       return;
     }
     if (!trimmedDaily && (!Number.isFinite(sec) || sec < 5 || sec > 604800)) {
-      setErrMsg('间隔秒数须为 5 ~ 604800 之间的数字');
+      notify('warn', '间隔秒数须为 5 ~ 604800 之间的数字');
       return;
     }
 
-    setErrMsg('');
     setBusy(true);
     try {
       await api<TimerView>('/api/timer-add', {
@@ -148,8 +147,9 @@ export function TimerHub() {
       setGoalCondition('');
       setPluginSpec('');
       await refreshView();
+      notify('ok', `已创建定时任务「${trimmedName}」`);
     } catch (e) {
-      setErrMsg(`创建失败：${errorText(e)}`);
+      notify('err', `创建失败：${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -157,12 +157,6 @@ export function TimerHub() {
 
   return (
     <div className="space-y-4">
-      {errMsg && (
-        <Alert variant="error">
-          <AlertDescription className="text-xs">{errMsg}</AlertDescription>
-        </Alert>
-      )}
-
       {/* Quick Create Form */}
       <Card>
         <CardHeader className="pb-2">

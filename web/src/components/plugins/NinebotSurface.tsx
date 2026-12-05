@@ -20,6 +20,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 import { useTheme } from '@/lib/theme';
 
 type ChartGranularity = 'year' | 'month' | 'week' | 'day';
@@ -219,9 +220,7 @@ export default function NinebotSurface() {
   const [chartMetric, setChartMetric] = useState<ChartMetric>('distance');
   const [tripsLoading, setTripsLoading] = useState(false);
   const [tripSyncing, setTripSyncing] = useState(false);
-  const [tripSyncNote, setTripSyncNote] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   // Login & config with draftDirty guard
   const [draftDirty, setDraftDirty] = useState(false);
@@ -299,10 +298,10 @@ export default function NinebotSurface() {
         });
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
         if (res.ok && res.data) applyDashboard(res.data);
-        else if (!quiet) setStatus({ text: res.message || '读取九号电摩看板失败', tone: 'err' });
+        else if (!quiet) notify('err', res.message || '读取九号电摩看板失败');
       } catch (err) {
         if (!mountedRef.current || seq !== seqRef.current) return;
-        if (!quiet) setStatus({ text: errorText(err), tone: 'err' });
+        if (!quiet) notify('err', errorText(err));
       }
     },
     [applyDashboard, authExpired, callNinebot],
@@ -355,11 +354,11 @@ export default function NinebotSurface() {
             viewStateRef.current.tripPage = res.data.tripPage.page;
           }
         } else if (!res.ok) {
-          setTripSyncNote({ text: res.message || '读取本地行程失败', tone: 'err' });
+          notify('err', res.message || '读取本地行程失败');
         }
       } catch (err) {
         if (!mountedRef.current || seq !== tripsSeqRef.current) return;
-        setTripSyncNote({ text: errorText(err), tone: 'err' });
+        notify('err', errorText(err));
       } finally {
         if (mountedRef.current && seq === tripsSeqRef.current) {
           setTripsLoading(false);
@@ -372,11 +371,11 @@ export default function NinebotSurface() {
   const runBusy = async (label: string, fn: () => Promise<void>) => {
     if (busy || tripSyncing || authExpired) return;
     setBusy(true);
-    setStatus({ text: label, tone: 'warn' });
+    notify('warn', label);
     try {
       await fn();
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: errorText(err), tone: 'err' });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -385,7 +384,7 @@ export default function NinebotSurface() {
   const handleSyncTrips = async () => {
     if (busy || tripSyncing || authExpired) return;
     setTripSyncing(true);
-    setTripSyncNote({ text: '正在检查最新行程并同步近一年历史记录…', tone: 'warn' });
+    notify('warn', '正在检查最新行程并同步近一年历史记录…', { id: 'ninebot-trip-sync' });
     try {
       let totalAdded = 0;
       let ranBackfill = false;
@@ -403,10 +402,9 @@ export default function NinebotSurface() {
         }, 90_000);
         if (!mountedRef.current || authExpired) break;
         if (!res.ok || !res.data) {
-          const errText = res.message || '行程同步失败';
-          setTripSyncNote({ text: errText, tone: 'err' });
-          setStatus({ text: errText, tone: 'err' });
-          break;
+        const errText = res.message || '行程同步失败';
+        notify('err', errText, { id: 'ninebot-trip-sync' });
+        break;
         }
 
         totalAdded += res.data.syncBatch?.addedCount ?? 0;
@@ -426,10 +424,11 @@ export default function NinebotSurface() {
         const syncInfo = res.data.tripSync;
         const pendingCount = syncInfo?.pendingMonths?.length ?? 0;
         if (syncInfo && !syncInfo.yearComplete && pendingCount > 0) {
-          setTripSyncNote({
-            text: `正在首次回溯近一年行程（已完成 ${syncInfo.completedMonthCount}/${syncInfo.totalWindowMonths} 个月，已新增 ${totalAdded} 段）…`,
-            tone: 'warn',
-          });
+          notify(
+            'warn',
+            `正在首次回溯近一年行程（已完成 ${syncInfo.completedMonthCount}/${syncInfo.totalWindowMonths} 个月，已新增 ${totalAdded} 段）…`,
+            { id: 'ninebot-trip-sync' },
+          );
           continue;
         }
 
@@ -437,15 +436,12 @@ export default function NinebotSurface() {
         const doneMsg = ranBackfill
           ? `近一年行程同步完成（12 个月，本次新增 ${totalAdded} 段，共缓存 ${totalCached} 段）。`
           : `已完成增量同步（本次新增 ${totalAdded} 段，共缓存 ${totalCached} 段）。`;
-        setTripSyncNote({ text: doneMsg, tone: 'ok' });
-        setStatus({ text: doneMsg, tone: 'ok' });
+        notify('ok', doneMsg, { id: 'ninebot-trip-sync' });
         break;
       }
     } catch (err) {
       if (mountedRef.current) {
-        const msg = errorText(err);
-        setTripSyncNote({ text: msg, tone: 'err' });
-        setStatus({ text: msg, tone: 'err' });
+        notify('err', errorText(err), { id: 'ninebot-trip-sync' });
       }
     } finally {
       if (mountedRef.current) setTripSyncing(false);
@@ -455,14 +451,14 @@ export default function NinebotSurface() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password) {
-      setStatus({ text: '请输入九号账号手机号与密码。', tone: 'warn' });
+      notify('warn', '请输入九号账号手机号与密码。');
       return;
     }
     const pwd = password;
     setPassword('');
     await runBusy('正在登录九号账号并自动发现绑定车辆…', async () => {
       const res = await callNinebot('login', { username: username.trim(), password: pwd, areaCode }, 30_000);
-      setStatus({ text: res.message || (res.ok ? '登录成功' : '登录失败'), tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || (res.ok ? '登录成功' : '登录失败'));
       if (res.ok) {
         setDraftDirty(false);
         await callNinebot('status', {}, 30_000).catch(() => undefined);
@@ -485,7 +481,7 @@ export default function NinebotSurface() {
       };
       if (dsKey.trim()) args.deviceServiceKey = dsKey.trim();
       const res = await callNinebot('config', args);
-      setStatus({ text: res.message || (res.ok ? '配置已保存' : '保存失败'), tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || (res.ok ? '配置已保存' : '保存失败'));
       if (res.ok) {
         setDsKey('');
         setDraftDirty(false);
@@ -550,7 +546,7 @@ export default function NinebotSurface() {
                 const sn = e.target.value;
                 void runBusy(`切换车辆 ${sn}…`, async () => {
                   const res = await callNinebot('vehicles', { selectSn: sn }, 20_000);
-                  setStatus({ text: res.message || '已切换车辆', tone: res.ok ? 'ok' : 'err' });
+                  notify(res.ok ? 'ok' : 'err', res.message || '已切换车辆');
                   setTripPage(1);
                   viewStateRef.current.tripPage = 1;
                   await loadDashboard(true);
@@ -573,16 +569,16 @@ export default function NinebotSurface() {
               try {
                 const tripRes = await callNinebot('trips', { sync: 'incremental', tripPage: 1, tripPageSize: 10 }, 45_000);
                 if (!tripRes.ok) {
-                  setTripSyncNote({ text: tripRes.message || '增量同步最新行程失败', tone: 'warn' });
+                  notify('warn', tripRes.message || '增量同步最新行程失败');
                 } else {
                   setTripPage(1);
                   viewStateRef.current.tripPage = 1;
                 }
               } catch (err) {
-                setTripSyncNote({ text: `车况已同步，行程增量更新失败：${errorText(err)}`, tone: 'warn' });
+                notify('warn', `车况已同步，行程增量更新失败：${errorText(err)}`);
               }
             }
-            setStatus({ text: res.message || '同步完成', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '同步完成');
             await loadDashboard(true);
           })}>
             <RefreshCwIcon className="size-3.5" />
@@ -590,7 +586,7 @@ export default function NinebotSurface() {
           </Button>
           <Button size="xs" disabled={actionDisabled} onClick={() => void runBusy('执行安全与补能巡检…', async () => {
             const res = await callNinebot('patrol', { force: true }, 30_000);
-            setStatus({ text: res.message || '巡检完成', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '巡检完成');
             await loadDashboard(true);
           })}>
             <ShieldCheckIcon className="size-3.5" />
@@ -599,11 +595,6 @@ export default function NinebotSurface() {
         </div>
       </div>
 
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       {/* Vehicle Hero */}
       {snap && (
@@ -845,11 +836,6 @@ export default function NinebotSurface() {
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
-          {tripSyncNote && (
-            <Alert variant={tripSyncNote.tone === 'err' ? 'error' : tripSyncNote.tone === 'warn' ? 'warning' : 'success'}>
-              <AlertDescription className="text-xs">{tripSyncNote.text}</AlertDescription>
-            </Alert>
-          )}
 
           {!tripPageItems.length ? (
             <p className="py-4 text-center text-xs text-muted-foreground">暂无行程记录，点击右上角「同步行程」获取近一年数据。</p>
@@ -1007,7 +993,7 @@ export default function NinebotSurface() {
           setClearCredsOpen(false);
           await runBusy('清除九号账号凭据…', async () => {
             const res = await callNinebot('config', { clearCredentials: true });
-            setStatus({ text: res.message || '已清除凭据', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '已清除凭据');
             setDraftDirty(false);
             await loadDashboard(true);
           });

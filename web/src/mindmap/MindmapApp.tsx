@@ -63,6 +63,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from '@/components/ui/sheet';
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs';
+import { notify } from '@/lib/notify';
 import { useTheme } from '@/lib/theme';
 
 type ViewMode = 'session' | 'overview' | 'list';
@@ -167,7 +168,6 @@ export function MindmapApp() {
   const [loadedFlows, setLoadedFlows] = useState<MindmapTaskFlow[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [errMsg, setErrMsg] = useState('');
 
   const [viewMode, setViewMode] = useState<ViewMode>('session');
   const [filterKind, setFilterKind] = useState<FilterKind>('all');
@@ -210,7 +210,6 @@ export function MindmapApp() {
   const refreshMindmap = useCallback(async () => {
     if (authExpired) return;
     setLoading(true);
-    setErrMsg('');
     try {
       const data = await http.api<MindmapSnapshot>('/api/mindmap?limit=120');
       setSnapshot(data);
@@ -223,7 +222,7 @@ export function MindmapApp() {
       });
     } catch (err) {
       if (!(err instanceof ApiError && err.status === 401)) {
-        setErrMsg(`加载流程图失败：${errorText(err)}`);
+        notify('err', `加载流程图失败：${errorText(err)}`);
       }
     } finally {
       setLoading(false);
@@ -256,7 +255,7 @@ export function MindmapApp() {
           : older,
       );
     } catch (err) {
-      setErrMsg(`加载历史会话失败：${errorText(err)}`);
+      notify('err', `加载历史会话失败：${errorText(err)}`);
     } finally {
       setLoadingMore(false);
     }
@@ -546,11 +545,6 @@ export function MindmapApp() {
           <AlertDescription className="text-xs">
             当前页面缺少或失效了访问令牌。请返回 <a href="/" className="underline font-medium">F.R.I.D.A.Y. 主控台</a> 或通过携带令牌的本地链接打开。
           </AlertDescription>
-        </Alert>
-      )}
-      {errMsg && (
-        <Alert variant="error" className="mx-3 mt-2 shrink-0">
-          <AlertDescription className="text-xs">{errMsg}</AlertDescription>
         </Alert>
       )}
 

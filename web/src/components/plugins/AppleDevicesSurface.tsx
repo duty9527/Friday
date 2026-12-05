@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -27,6 +26,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface ApplePlaceMatch {
   name: string;
@@ -190,7 +190,6 @@ export default function AppleDevicesSurface() {
   const [data, setData] = useState<ApplePluginStatusData | null>(() => cachedAppleStatus);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   // Auth inputs
   const [appleId, setAppleId] = useState('');
@@ -272,7 +271,7 @@ export default function AppleDevicesSurface() {
 
           if (!staleOrEmpty) {
             if (!preserveBanner && !cacheRes.ok) {
-              setStatus({ text: cacheRes.message, tone: 'err' });
+              notify('err', cacheRes.message);
             }
             return;
           }
@@ -283,7 +282,7 @@ export default function AppleDevicesSurface() {
             if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
             if (liveRes.data) applyData(liveRes.data);
             if (!preserveBanner && !liveRes.ok) {
-              setStatus({ text: liveRes.message, tone: 'err' });
+              notify('err', liveRes.message);
             }
           } finally {
             if (mountedRef.current && seq === seqRef.current) setSyncing(false);
@@ -291,7 +290,7 @@ export default function AppleDevicesSurface() {
           return;
         } catch (err) {
           if (!mountedRef.current || seq !== seqRef.current) return;
-          if (!preserveBanner) setStatus({ text: `读取 Apple Find My 失败：${errorText(err)}`, tone: 'err' });
+          if (!preserveBanner) notify('err', `读取 Apple Find My 失败：${errorText(err)}`);
         } finally {
           if (mountedRef.current && seq === seqRef.current) setBusy(false);
         }
@@ -307,11 +306,11 @@ export default function AppleDevicesSurface() {
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
         if (res.data) applyData(res.data);
         if (!preserveBanner && (mode === 'refresh' || !res.ok)) {
-          setStatus({ text: res.message, tone: res.ok ? 'ok' : 'err' });
+          notify(res.ok ? 'ok' : 'err', res.message);
         }
       } catch (err) {
         if (!mountedRef.current || seq !== seqRef.current) return;
-        if (!preserveBanner) setStatus({ text: `读取 Apple Find My 失败：${errorText(err)}`, tone: 'err' });
+        if (!preserveBanner) notify('err', `读取 Apple Find My 失败：${errorText(err)}`);
       } finally {
         if (mountedRef.current && seq === seqRef.current) setBusy(false);
       }
@@ -327,23 +326,24 @@ export default function AppleDevicesSurface() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!appleId.trim() || !password) {
-      setStatus({ text: '请输入 Apple ID 账号与主密码。', tone: 'warn' });
+      notify('warn', '请输入 Apple ID 账号与主密码。');
       return;
     }
     const pwd = password;
     setPassword('');
     setBusy(true);
-    setStatus({ text: '正在连接苹果认证服务器…', tone: 'warn' });
+    notify('warn', '正在连接苹果认证服务器…', { id: 'apple-auth-login' });
     try {
       const res = await callApple('auth-login', { appleId: appleId.trim(), password: pwd, region });
       if (!mountedRef.current) return;
       if (res.data) applyData(res.data, true);
-      setStatus({
-        text: res.message,
-        tone: res.ok ? (res.data?.authState === 'pending_2fa' ? 'warn' : 'ok') : 'err',
-      });
+      notify(
+        res.ok ? (res.data?.authState === 'pending_2fa' ? 'warn' : 'ok') : 'err',
+        res.message,
+        { id: 'apple-auth-login' },
+      );
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: `登录失败：${errorText(err)}`, tone: 'err' });
+      if (mountedRef.current) notify('err', `登录失败：${errorText(err)}`, { id: 'apple-auth-login' });
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -353,7 +353,7 @@ export default function AppleDevicesSurface() {
     e.preventDefault();
     const code = twoFaCode.trim();
     if (!/^\d{6}$/.test(code)) {
-      setStatus({ text: '请输入 6 位数字双重认证验证码。', tone: 'warn' });
+      notify('warn', '请输入 6 位数字双重认证验证码。');
       return;
     }
     setBusy(true);
@@ -362,9 +362,9 @@ export default function AppleDevicesSurface() {
       if (!mountedRef.current) return;
       if (res.ok) setTwoFaCode('');
       if (res.data) applyData(res.data, true);
-      setStatus({ text: res.message, tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message);
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: `2FA 验证失败：${errorText(err)}`, tone: 'err' });
+      if (mountedRef.current) notify('err', `2FA 验证失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -386,10 +386,10 @@ export default function AppleDevicesSurface() {
       });
       if (!mountedRef.current) return;
       if (res.ok) setCfgDirty(false);
-      setStatus({ text: res.message, tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message);
       await loadStatus('cache', true);
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: `保存配置失败：${errorText(err)}`, tone: 'err' });
+      if (mountedRef.current) notify('err', `保存配置失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -433,12 +433,6 @@ export default function AppleDevicesSurface() {
           )}
         </div>
       </div>
-
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       {/* Auth Section when not authenticated */}
       {data?.authState !== 'authenticated' && (
@@ -503,7 +497,7 @@ export default function AppleDevicesSurface() {
                       const res = await callApple('auth-sms', {});
                       if (res.data) applyData(res.data);
                       if (res.ok) setTwoFaMode('sms');
-                      setStatus({ text: res.message, tone: res.ok ? 'ok' : 'err' });
+                      notify(res.ok ? 'ok' : 'err', res.message);
                     } finally {
                       setBusy(false);
                     }
@@ -521,7 +515,7 @@ export default function AppleDevicesSurface() {
                     try {
                       const res = await callApple('auth-verify', { bypass2fa: true });
                       if (res.data) applyData(res.data, true);
-                      setStatus({ text: res.message, tone: res.ok ? 'ok' : 'err' });
+                      notify(res.ok ? 'ok' : 'err', res.message);
                     } finally {
                       setBusy(false);
                     }
@@ -629,7 +623,7 @@ export default function AppleDevicesSurface() {
                           setBusy(true);
                           try {
                             const res = await callApple('play-sound', { device: dev.id });
-                            setStatus({ text: res.message || `已向 ${dev.name} 发送响铃指令`, tone: res.ok ? 'ok' : 'err' });
+                            notify(res.ok ? 'ok' : 'err', res.message || `已向 ${dev.name} 发送响铃指令`);
                           } finally {
                             setBusy(false);
                           }
@@ -701,7 +695,7 @@ export default function AppleDevicesSurface() {
           setBusy(true);
           try {
             const res = await callApple('logout', {});
-            setStatus({ text: res.message, tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message);
             await loadStatus('cache', true);
           } finally {
             setBusy(false);

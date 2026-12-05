@@ -126,7 +126,7 @@ class PluginSurfaceErrorBoundary extends Component<
     if (this.state.error) {
       return (
         <Alert variant="error">
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <AlertDescription className="flex flex-row flex-wrap items-center justify-between gap-2 text-xs">
             <span>插件面板 ({this.props.surfaceName}) 加载失败：{this.state.error.message}</span>
             <div className="flex gap-1.5">
               <Button size="xs" variant="outline" onClick={() => this.setState({ error: null })}>重试</Button>

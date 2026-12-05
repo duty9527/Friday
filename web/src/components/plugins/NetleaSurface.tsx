@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -22,6 +21,7 @@ import { Label } from '@/components/ui/label';
 import { Slider } from '@/components/ui/slider';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface NetleaChannels {
   red: number;
@@ -148,7 +148,6 @@ export default function NetleaSurface() {
   const [data, setData] = useState<NetleaDashboardPayload | null>(null);
   const [tab, setTab] = useState<'schedule' | 'preset' | 'manual'>('schedule');
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   // Quick control
   const [tempMinutes, setTempMinutes] = useState('60');
@@ -255,7 +254,7 @@ export default function NetleaSurface() {
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
         if (res.ok && res.data) applyDashboard(res.data, forceInputs);
       } catch (err) {
-        if (mountedRef.current) setStatus({ text: `读取水草灯失败：${errorText(err)}`, tone: 'err' });
+        if (mountedRef.current) notify('err', `读取水草灯失败：${errorText(err)}`);
       }
     },
     [applyDashboard, authExpired, callNetlea],
@@ -264,7 +263,7 @@ export default function NetleaSurface() {
   const syncLive = useCallback(async () => {
     if (busy || authExpired) return;
     setBusy(true);
-    setStatus({ text: '正在蓝牙直连同步灯具实时状态、临时配置与行程…', tone: 'warn' });
+    notify('warn', '正在蓝牙直连同步灯具实时状态、临时配置与行程…');
     const seq = ++seqRef.current;
     try {
       const res = await callNetlea<NetleaDashboardPayload>('dashboard', { refresh: true });
@@ -272,12 +271,12 @@ export default function NetleaSurface() {
       if (res.ok && res.data) {
         setSchedDirty(false);
         applyDashboard(res.data, true);
-        setStatus({ text: res.message || '已从鱼缸灯同步实时状态与行程', tone: 'ok' });
+        notify('ok', res.message || '已从鱼缸灯同步实时状态与行程');
       } else {
-        setStatus({ text: res.message || '实时同步失败', tone: 'err' });
+        notify('err', res.message || '实时同步失败');
       }
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: `实时同步失败：${errorText(err)}`, tone: 'err' });
+      if (mountedRef.current) notify('err', `实时同步失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -301,11 +300,11 @@ export default function NetleaSurface() {
   ): Promise<boolean> => {
     if (busy || authExpired) return false;
     setBusy(true);
-    setStatus({ text: pendingText, tone: 'warn' });
+    notify('warn', pendingText);
     try {
       const res = await callNetlea(action, args);
       if (!mountedRef.current) return false;
-      setStatus({ text: res.message || (res.ok ? '指令已生效' : '指令失败'), tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || (res.ok ? '指令已生效' : '指令失败'));
       if (res.ok) {
         if (opts.clearDirty) setSchedDirty(false);
         await refresh(Boolean(opts.forceInputs));
@@ -313,7 +312,7 @@ export default function NetleaSurface() {
       }
       return false;
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: errorText(err), tone: 'err' });
+      if (mountedRef.current) notify('err', errorText(err));
       return false;
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -414,7 +413,7 @@ export default function NetleaSurface() {
     });
     setEditingTripIndex(-2);
     setSchedDirty(true);
-    setStatus({ text: '已更新本地时段列表，请点击「保存并下发行程」写入灯具。', tone: 'warn' });
+    notify('warn', '已更新本地时段列表，请点击「保存并下发行程」写入灯具。');
   };
 
   // Spectrum SVG bars (pure SVG presentation attributes)
@@ -604,11 +603,6 @@ export default function NetleaSurface() {
         </div>
       </div>
 
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       {/* Quick brightness */}
       <Card>

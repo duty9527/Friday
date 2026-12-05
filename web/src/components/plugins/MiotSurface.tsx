@@ -18,7 +18,6 @@ import {
   type FullContentPayload,
 } from '@/components/shared/FullContentViewer';
 import { isSafeHttpUrl } from '@/components/shared/safeUrl';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -28,6 +27,7 @@ import { Label } from '@/components/ui/label';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface MiotDeviceItem {
   did: string;
@@ -142,7 +142,6 @@ export default function MiotSurface() {
   const [logFilterGraphId, setLogFilterGraphId] = useState('');
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   // Create geek schedule form
   const [geekOpen, setGeekOpen] = useState(false);
@@ -240,8 +239,8 @@ export default function MiotSurface() {
               syncConfigFields(liveRes.data.config);
             }
             if (!preserveBanner) {
-              if (!liveRes.ok) setStatus({ text: liveRes.message || '读取米家中枢失败', tone: 'err' });
-              else if (liveRes.data?.degraded) setStatus({ text: liveRes.message, tone: 'warn' });
+              if (!liveRes.ok) notify('err', liveRes.message || '读取米家中枢失败');
+              else if (liveRes.data?.degraded) notify('warn', liveRes.message);
             }
           } finally {
             if (mountedRef.current && seq === seqRef.current) setSyncing(false);
@@ -249,7 +248,7 @@ export default function MiotSurface() {
           return;
         } catch (err) {
           if (!mountedRef.current || seq !== seqRef.current) return;
-          if (!preserveBanner) setStatus({ text: `加载米家中枢失败：${errorText(err)}`, tone: 'err' });
+          if (!preserveBanner) notify('err', `加载米家中枢失败：${errorText(err)}`);
         } finally {
           if (mountedRef.current && seq === seqRef.current) setBusy(false);
         }
@@ -272,13 +271,13 @@ export default function MiotSurface() {
           syncConfigFields(res.data.config);
         }
         if (!preserveBanner) {
-          if (!res.ok) setStatus({ text: res.message || '读取米家中枢失败', tone: 'err' });
-          else if (res.data?.degraded) setStatus({ text: res.message, tone: 'warn' });
-          else if (mode === 'live' || mode === 'refresh') setStatus({ text: res.message || '中枢状态已刷新', tone: 'ok' });
+          if (!res.ok) notify('err', res.message || '读取米家中枢失败');
+          else if (res.data?.degraded) notify('warn', res.message);
+          else if (mode === 'live' || mode === 'refresh') notify('ok', res.message || '中枢状态已刷新');
         }
       } catch (err) {
         if (!mountedRef.current || seq !== seqRef.current) return;
-        if (!preserveBanner) setStatus({ text: `加载米家中枢失败：${errorText(err)}`, tone: 'err' });
+        if (!preserveBanner) notify('err', `加载米家中枢失败：${errorText(err)}`);
       } finally {
         if (mountedRef.current && seq === seqRef.current) setBusy(false);
       }
@@ -299,16 +298,16 @@ export default function MiotSurface() {
   ): Promise<boolean> => {
     if (busy || authExpired) return false;
     setBusy(true);
-    setStatus({ text: pendingText, tone: 'warn' });
+    notify('warn', pendingText);
     try {
       const res = await runMiot(action, args);
       if (!mountedRef.current) return false;
-      setStatus({ text: res.message || (res.ok ? '操作成功' : '操作失败'), tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || (res.ok ? '操作成功' : '操作失败'));
       setBusy(false);
       if (res.ok) await loadDashboard(reloadMode, true);
       return res.ok;
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: `操作失败：${errorText(err)}`, tone: 'err' });
+      if (mountedRef.current) notify('err', `操作失败：${errorText(err)}`);
       return false;
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -345,14 +344,14 @@ export default function MiotSurface() {
     const name = geekName.trim();
     const did = geekDid.trim();
     if (!name || !did) {
-      setStatus({ text: '请填写规则名称并选择蓝牙 Mesh 设备。', tone: 'warn' });
+      notify('warn', '请填写规则名称并选择蓝牙 Mesh 设备。');
       return;
     }
     const rules: Array<{ time: string; did: string; on: boolean }> = [];
     if (geekOnTime.trim()) rules.push({ time: geekOnTime.trim(), did, on: true });
     if (geekOffTime.trim()) rules.push({ time: geekOffTime.trim(), did, on: false });
     if (!rules.length) {
-      setStatus({ text: '请至少填写一个开启或关闭时间。', tone: 'warn' });
+      notify('warn', '请至少填写一个开启或关闭时间。');
       return;
     }
     const ok = await runAndReload(
@@ -370,7 +369,7 @@ export default function MiotSurface() {
   const createVar = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!varScope.trim() || !varId.trim()) {
-      setStatus({ text: '请填写变量 Scope 与 ID。', tone: 'warn' });
+      notify('warn', '请填写变量 Scope 与 ID。');
       return;
     }
     const ok = await runAndReload(
@@ -433,11 +432,6 @@ export default function MiotSurface() {
         </div>
       </div>
 
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       {/* Gateway KPI Summary */}
       <div className="grid gap-2 sm:grid-cols-4">

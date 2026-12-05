@@ -13,7 +13,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { FullContentDialog, type FullContentPayload } from '@/components/shared/FullContentViewer';
 import { TrendLineChart, type TrendPoint } from '@/components/shared/MetricCharts';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -23,6 +22,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface HealthProfile {
   id: string;
@@ -226,7 +226,6 @@ export default function HealthScaleSurface() {
   const [showAllRecords, setShowAllRecords] = useState(false);
   const [viewerPayload, setViewerPayload] = useState<FullContentPayload | null>(null);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   // Profile form states
   const [profileOpen, setProfileOpen] = useState(false);
@@ -325,14 +324,14 @@ export default function HealthScaleSurface() {
         const res = await runHealth<HealthDashboardData>('dashboard', targetId ? { profileId: targetId } : {});
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
         if (!res.ok || !res.data) {
-          if (!opts.quiet) setStatus({ text: res.message || '读取健康看板失败', tone: 'err' });
+          if (!opts.quiet) notify('err', res.message || '读取健康看板失败');
           return;
         }
         lastPhaseRef.current = res.data.liveSession?.phase || '';
         applyDashboard(res.data);
       } catch (err) {
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
-        if (!opts.quiet) setStatus({ text: `读取健康数据失败：${errorText(err)}`, tone: 'err' });
+        if (!opts.quiet) notify('err', `读取健康数据失败：${errorText(err)}`);
       }
     },
     [applyDashboard, authExpired, dashboard?.activeProfileId, runHealth],
@@ -374,11 +373,11 @@ export default function HealthScaleSurface() {
           } else if (ACTIVE_PHASES.has(prevPhase)) {
             if (nextPhase === 'completed') {
               setInspectedRecordId(null);
-              setStatus({ text: res.data.session?.message || '实测完成并已自动分析入库。', tone: 'ok' });
+              notify('ok', res.data.session?.message || '实测完成并已自动分析入库。');
             } else if (nextPhase === 'error' || nextPhase === 'timeout') {
-              setStatus({ text: res.data.session?.error || res.data.session?.message || '蓝牙测量未完成', tone: 'warn' });
+              notify('warn', res.data.session?.error || res.data.session?.message || '蓝牙测量未完成');
             } else if (nextPhase === 'stopped') {
-              setStatus({ text: res.data.session?.message || '已停止蓝牙测量', tone: 'warn' });
+              notify('warn', res.data.session?.message || '已停止蓝牙测量');
             }
           }
         } else {
@@ -386,7 +385,7 @@ export default function HealthScaleSurface() {
         }
       } catch (err) {
         if (ac.signal.aborted || cancelled) return;
-        setStatus({ text: `轮询测量状态失败：${errorText(err)}`, tone: 'warn' });
+        notify('warn', `轮询测量状态失败：${errorText(err)}`);
         timer = setTimeout(() => void pollOnce(), 1500);
       }
     };
@@ -411,7 +410,7 @@ export default function HealthScaleSurface() {
   const startMeasure = async () => {
     if (busy || !dashboard?.activeProfile || authExpired) return;
     setBusy(true);
-    setStatus({ text: '正在唤醒蓝牙适配器和沃莱 A1，请赤脚站上体脂秤…', tone: 'warn' });
+    notify('warn', '正在唤醒蓝牙适配器和沃莱 A1，请赤脚站上体脂秤…');
     ++seqRef.current;
     try {
       const args: Record<string, unknown> = { timeoutSec: 45 };
@@ -420,16 +419,16 @@ export default function HealthScaleSurface() {
       const res = await runHealth<{ session: HealthLiveSession }>('measure-start', args);
       if (!mountedRef.current) return;
       if (!res.ok) {
-        setStatus({ text: res.message || '启动蓝牙测量失败', tone: 'err' });
+        notify('err', res.message || '启动蓝牙测量失败');
         return;
       }
       if (res.data?.session) {
         lastPhaseRef.current = res.data.session.phase;
         setDashboard(prev => (prev ? { ...prev, liveSession: res.data!.session } : prev));
       }
-      setStatus({ text: res.message || '已启动实时测量，请赤脚上秤并保持静止。', tone: 'ok' });
+      notify('ok', res.message || '已启动实时测量，请赤脚上秤并保持静止。');
     } catch (err) {
-      setStatus({ text: `启动上秤测量失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `启动上秤测量失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -446,10 +445,10 @@ export default function HealthScaleSurface() {
       );
       if (!mountedRef.current) return;
       setDashboard(prev => (prev && res.data ? { ...prev, liveSession: res.data.session } : prev));
-      setStatus({ text: res.message || '已停止当前测量会话', tone: 'warn' });
+      notify('warn', res.message || '已停止当前测量会话');
       await refreshDashboard({ quiet: true });
     } catch (err) {
-      setStatus({ text: `停止测量失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `停止测量失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -459,14 +458,14 @@ export default function HealthScaleSurface() {
     if (busy || authExpired) return;
     setBusy(true);
     ++seqRef.current;
-    setStatus({ text: '正在通过 BlueZ 扫描附近沃莱 A1 (AFU-WL*) 体脂秤…', tone: 'warn' });
+    notify('warn', '正在通过 BlueZ 扫描附近沃莱 A1 (AFU-WL*) 体脂秤…');
     try {
       const res = await runHealth<{ device: HealthDevice | null }>('scan', { timeoutSec: 4 });
       if (!mountedRef.current) return;
-      setStatus({ text: res.message, tone: res.ok && res.data?.device ? 'ok' : 'warn' });
+      notify(res.ok && res.data?.device ? 'ok' : 'warn', res.message);
       await refreshDashboard({ quiet: true });
     } catch (err) {
-      setStatus({ text: `蓝牙扫描失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `蓝牙扫描失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -480,19 +479,19 @@ export default function HealthScaleSurface() {
     const targetRaw = profTarget.trim();
     const targetWeightKg = targetRaw === '' ? null : Number(targetRaw);
     if (!name) {
-      setStatus({ text: '请填写成员昵称', tone: 'warn' });
+      notify('warn', '请填写成员昵称');
       return;
     }
     if (!Number.isFinite(age) || age < 5 || age > 120) {
-      setStatus({ text: '请填写有效年龄（5 ~ 120 岁）', tone: 'warn' });
+      notify('warn', '请填写有效年龄（5 ~ 120 岁）');
       return;
     }
     if (!Number.isFinite(heightCm) || heightCm < 80 || heightCm > 230) {
-      setStatus({ text: '请填写有效身高（80 ~ 230 cm）', tone: 'warn' });
+      notify('warn', '请填写有效身高（80 ~ 230 cm）');
       return;
     }
     if (targetWeightKg !== null && (!Number.isFinite(targetWeightKg) || targetWeightKg < 20 || targetWeightKg > 250)) {
-      setStatus({ text: '目标体重需在 20 ~ 250 kg 之间', tone: 'warn' });
+      notify('warn', '目标体重需在 20 ~ 250 kg 之间');
       return;
     }
     setBusy(true);
@@ -511,7 +510,7 @@ export default function HealthScaleSurface() {
       const res = await runHealth<HealthDashboardData>('profile-save', args);
       if (!mountedRef.current) return;
       if (!res.ok || !res.data) {
-        setStatus({ text: res.message || '保存档案失败', tone: 'err' });
+        notify('err', res.message || '保存档案失败');
         return;
       }
       setProfileDirty(false);
@@ -519,9 +518,9 @@ export default function HealthScaleSurface() {
         setUnit(res.data.activeProfile.unit === 'jin' ? 'jin' : 'kg');
       }
       applyDashboard(res.data, true);
-      setStatus({ text: res.message, tone: 'ok' });
+      notify('ok', res.message);
     } catch (err) {
-      setStatus({ text: `保存档案失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `保存档案失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -535,16 +534,16 @@ export default function HealthScaleSurface() {
       const res = await runHealth<HealthDashboardData>('profile-delete', { id: deleteProfileTarget.id });
       if (!mountedRef.current) return;
       if (!res.ok || !res.data) {
-        setStatus({ text: res.message || '删除成员档案失败', tone: 'err' });
+        notify('err', res.message || '删除成员档案失败');
         return;
       }
       setDeleteProfileTarget(null);
       setProfileDirty(false);
       setInspectedRecordId(null);
       applyDashboard(res.data, true);
-      setStatus({ text: res.message, tone: 'ok' });
+      notify('ok', res.message);
     } catch (err) {
-      setStatus({ text: `删除成员档案失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `删除成员档案失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -554,12 +553,12 @@ export default function HealthScaleSurface() {
     e.preventDefault();
     if (!dashboard?.activeProfile) {
       setProfileOpen(true);
-      setStatus({ text: '请先创建并保存成员档案后再补录记录。', tone: 'warn' });
+      notify('warn', '请先创建并保存成员档案后再补录记录。');
       return;
     }
     const rawWeight = Number(manWeight);
     if (!Number.isFinite(rawWeight) || rawWeight <= 0) {
-      setStatus({ text: '请输入有效的体重数值', tone: 'warn' });
+      notify('warn', '请输入有效的体重数值');
       return;
     }
     const args: Record<string, unknown> = {
@@ -573,7 +572,7 @@ export default function HealthScaleSurface() {
     if (manTime.trim()) {
       const ts = new Date(manTime.trim()).getTime();
       if (!Number.isFinite(ts)) {
-        setStatus({ text: '请输入有效的测量时间格式', tone: 'warn' });
+        notify('warn', '请输入有效的测量时间格式');
         return;
       }
       args.measuredAt = ts;
@@ -584,7 +583,7 @@ export default function HealthScaleSurface() {
       const res = await runHealth<HealthDashboardData>('record-add', args);
       if (!mountedRef.current) return;
       if (!res.ok || !res.data) {
-        setStatus({ text: res.message || '补录记录失败', tone: 'err' });
+        notify('err', res.message || '补录记录失败');
         return;
       }
       setManWeight('');
@@ -595,9 +594,9 @@ export default function HealthScaleSurface() {
       setManualOpen(false);
       setInspectedRecordId(null);
       applyDashboard(res.data);
-      setStatus({ text: res.message, tone: 'ok' });
+      notify('ok', res.message);
     } catch (err) {
-      setStatus({ text: `补录失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `补录失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -613,15 +612,15 @@ export default function HealthScaleSurface() {
       const res = await runHealth<HealthDashboardData>('record-delete', args);
       if (!mountedRef.current) return;
       if (!res.ok || !res.data) {
-        setStatus({ text: res.message || '删除记录失败', tone: 'err' });
+        notify('err', res.message || '删除记录失败');
         return;
       }
       if (inspectedRecordId === deleteRecordTarget.id) setInspectedRecordId(null);
       setDeleteRecordTarget(null);
       applyDashboard(res.data);
-      setStatus({ text: res.message, tone: 'ok' });
+      notify('ok', res.message);
     } catch (err) {
-      setStatus({ text: `删除记录失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `删除记录失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -758,11 +757,6 @@ export default function HealthScaleSurface() {
         </div>
       </div>
 
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       {/* Hero Row */}
       <div className="grid gap-3 md:grid-cols-3">

@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -23,6 +22,7 @@ import { Slider } from '@/components/ui/slider';
 import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface ModeSlot {
   strength: number;
@@ -100,7 +100,6 @@ export default function LaifenSurface() {
   const { authExpired, api } = useFriday();
   const [data, setData] = useState<LaifenDashboardPayload | null>(null);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   // Brush parameter controls with draftDirty guard
   const [draftDirty, setDraftDirty] = useState(false);
@@ -184,10 +183,10 @@ export default function LaifenSurface() {
         const res = await callLaifen<LaifenDashboardPayload>('dashboard', { limit: 30 });
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
         if (res.ok && res.data) applyDashboard(res.data);
-        else if (!quiet) setStatus({ text: res.message || '读取口腔护理看板失败', tone: 'err' });
+        else if (!quiet) notify('err', res.message || '读取口腔护理看板失败');
       } catch (err) {
         if (!mountedRef.current || seq !== seqRef.current) return;
-        if (!quiet) setStatus({ text: errorText(err), tone: 'err' });
+        if (!quiet) notify('err', errorText(err));
       }
     },
     [applyDashboard, authExpired, callLaifen],
@@ -220,11 +219,11 @@ export default function LaifenSurface() {
   const runAction = async (label: string, fn: () => Promise<void>) => {
     if (busy || authExpired) return;
     setBusy(true);
-    setStatus({ text: label, tone: 'warn' });
+    notify('warn', label);
     try {
       await fn();
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: errorText(err), tone: 'err' });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -258,11 +257,11 @@ export default function LaifenSurface() {
     const lifespan = Number(cfgLifespan);
     const goal = Number(cfgGoal);
     if (!Number.isFinite(lifespan) || lifespan < 15 || lifespan > 365) {
-      setStatus({ text: '刷头更换周期需在 15 ~ 365 天之间。', tone: 'warn' });
+      notify('warn', '刷头更换周期需在 15 ~ 365 天之间。');
       return;
     }
     if (!Number.isFinite(goal) || goal < 1 || goal > 6) {
-      setStatus({ text: '每日目标次数需在 1 ~ 6 次之间。', tone: 'warn' });
+      notify('warn', '每日目标次数需在 1 ~ 6 次之间。');
       return;
     }
     await runAction('正在保存牙刷配置…', async () => {
@@ -272,7 +271,7 @@ export default function LaifenSurface() {
         brushHeadLifespanDays: lifespan,
         dailyGoalCount: goal,
       });
-      setStatus({ text: res.message || (res.ok ? '配置已保存' : '保存失败'), tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || (res.ok ? '配置已保存' : '保存失败'));
       if (res.ok) setDraftDirty(false);
       await refreshDashboard(true);
     });
@@ -292,7 +291,7 @@ export default function LaifenSurface() {
           <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction('正在扫描绑定牙刷…', async () => {
             const res = await callLaifen('scan', { timeoutSec: 5, bind: true }, 25_000);
             if (res.ok) setDraftDirty(false);
-            setStatus({ text: res.message || '扫描完毕', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '扫描完毕');
             await refreshDashboard(true);
           })}>
             <BluetoothIcon className="size-3.5" />
@@ -301,7 +300,7 @@ export default function LaifenSurface() {
           <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction('正在连接牙刷同步电量与参数…', async () => {
             const res = await callLaifen('sync', { timeoutSec: 25 }, 60_000);
             if (res.ok) setDraftDirty(false);
-            setStatus({ text: res.message || '同步完成', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '同步完成');
             await refreshDashboard(true);
           })}>
             <RefreshCwIcon className="size-3.5" />
@@ -309,7 +308,7 @@ export default function LaifenSurface() {
           </Button>
           <Button size="xs" disabled={busy} onClick={() => void runAction('正在记录本次刷牙打卡…', async () => {
             const res = await callLaifen('session-add', { durationSec: Number(durationSec) || 120, mode, note: '面板手动打卡' });
-            setStatus({ text: res.message || '打卡成功', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '打卡成功');
             await refreshDashboard(true);
           })}>
             <CheckCircle2Icon className="size-3.5" />
@@ -318,11 +317,6 @@ export default function LaifenSurface() {
         </div>
       </div>
 
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       {/* KPIs */}
       <div className="grid gap-2 sm:grid-cols-4">
@@ -363,7 +357,7 @@ export default function LaifenSurface() {
               disabled={busy}
               onCheckedChange={checked => void runAction(checked ? '开启后台自动唤醒…' : '关闭后台自动唤醒…', async () => {
                 const res = await callLaifen(checked ? 'watch-start' : 'watch-stop', {});
-                setStatus({ text: res.message || '已更新自动唤醒状态', tone: res.ok ? 'ok' : 'err' });
+                notify(res.ok ? 'ok' : 'err', res.message || '已更新自动唤醒状态');
                 await refreshDashboard(true);
               })}
             />
@@ -383,7 +377,7 @@ export default function LaifenSurface() {
           <div className="flex flex-wrap gap-1.5">
             <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction('启动后台刷牙监听…', async () => {
               const res = await callLaifen('monitor-start', { timeoutSec: 360 });
-              setStatus({ text: res.message || '已启动监听', tone: res.ok ? 'ok' : 'err' });
+              notify(res.ok ? 'ok' : 'err', res.message || '已启动监听');
               await refreshDashboard(true);
             })}>
               <RadioIcon className="size-3.5" />
@@ -395,14 +389,14 @@ export default function LaifenSurface() {
             </Button>
             <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction('启动电机…', async () => {
               const res = await callLaifen('power', { on: true, timeoutSec: 25 }, 60_000);
-              setStatus({ text: res.message || '电机已启动', tone: res.ok ? 'ok' : 'err' });
+              notify(res.ok ? 'ok' : 'err', res.message || '电机已启动');
             })}>
               <PowerIcon className="size-3.5" />
               <span>开刷</span>
             </Button>
             <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction('停止电机…', async () => {
               const res = await callLaifen('power', { on: false, timeoutSec: 25 }, 60_000);
-              setStatus({ text: res.message || '电机已停止', tone: res.ok ? 'ok' : 'err' });
+              notify(res.ok ? 'ok' : 'err', res.message || '电机已停止');
             })}>
               停机
             </Button>
@@ -422,7 +416,7 @@ export default function LaifenSurface() {
               <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction('暂存参数到待唤醒队列…', async () => {
                 const res = await callLaifen('set', buildSetArgs({ queueOnly: true }));
                 if (res.ok) setDraftDirty(false);
-                setStatus({ text: res.message || '已暂存待唤醒写入', tone: res.ok ? 'ok' : 'err' });
+                notify(res.ok ? 'ok' : 'err', res.message || '已暂存待唤醒写入');
                 await refreshDashboard(true);
               })}>
                 暂存待唤醒写入
@@ -430,7 +424,7 @@ export default function LaifenSurface() {
               <Button size="xs" disabled={busy} onClick={() => void runAction('下发刷牙参数到牙刷…', async () => {
                 const res = await callLaifen('set', buildSetArgs({ timeoutSec: 25, queueIfAsleep: true }), 60_000);
                 if (res.ok) setDraftDirty(false);
-                setStatus({ text: res.message || '参数已下发', tone: res.ok ? 'ok' : 'err' });
+                notify(res.ok ? 'ok' : 'err', res.message || '参数已下发');
                 await refreshDashboard(true);
               })}>
                 立即写入牙刷
@@ -620,7 +614,7 @@ export default function LaifenSurface() {
           setResetHeadOpen(false);
           await runAction('重置刷头寿命计时…', async () => {
             const res = await callLaifen('brushhead-reset', {});
-            setStatus({ text: res.message || '已重置刷头寿命', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '已重置刷头寿命');
             await refreshDashboard(true);
           });
         }}
@@ -637,7 +631,7 @@ export default function LaifenSurface() {
           setDelSessionTarget(null);
           await runAction('正在删除刷牙记录…', async () => {
             const res = await callLaifen('session-delete', { id: target.id });
-            setStatus({ text: res.message || '已删除', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '已删除');
             await refreshDashboard(true);
           });
         }}

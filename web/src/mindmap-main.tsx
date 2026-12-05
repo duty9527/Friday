@@ -14,7 +14,7 @@ if (!rootEl) throw new Error('Missing #root mount element');
 createRoot(rootEl).render(
   <StrictMode>
     <CSPProvider disableStyleElements>
-      <ToastProvider>
+      <ToastProvider position="top-center" limit={4}>
         <TooltipProvider>
           <MindmapApp />
         </TooltipProvider>

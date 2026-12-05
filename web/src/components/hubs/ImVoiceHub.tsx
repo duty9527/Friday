@@ -29,7 +29,6 @@ import {
   type FullContentPayload,
 } from '@/components/shared/FullContentViewer';
 import { isSafeHttpUrl, isSafePreviewImageUrl } from '@/components/shared/safeUrl';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -39,6 +38,7 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 const PLATFORM_LABELS: Record<string, string> = {
   wechat: '微信',
@@ -63,7 +63,6 @@ export function ImVoiceHub() {
   // Telegram quick connect
   const [tgToken, setTgToken] = useState('');
   const [tgAllow, setTgAllow] = useState('');
-  const [tgStatus, setTgStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [tgBusy, setTgBusy] = useState(false);
 
   // Channel Editor
@@ -82,14 +81,12 @@ export function ImVoiceHub() {
   const [quietEnabled, setQuietEnabled] = useState(false);
   const [quietStart, setQuietStart] = useState('23:00');
   const [quietEnd, setQuietEnd] = useState('07:00');
-  const [imErr, setImErr] = useState('');
   const [imBusy, setImBusy] = useState(false);
   const [deleteChannel, setDeleteChannel] = useState<ImChannelView | null>(null);
 
   // Voiceprints
   const [voiceStatus, setVoiceStatus] = useState<VoiceprintStatusView | null>(view?.voiceprint ?? null);
   const [voiceBusy, setVoiceBusy] = useState(false);
-  const [voiceMsg, setVoiceMsg] = useState('');
   const [deleteProfile, setDeleteProfile] = useState<VoiceprintProfileView | null>(null);
   const [clearAllVoice, setClearAllVoice] = useState(false);
   const [viewerPayload, setViewerPayload] = useState<FullContentPayload | null>(null);
@@ -135,11 +132,15 @@ export function ImVoiceHub() {
           setQrStatusText('🔐 微信要求输入手机端显示的验证码：');
         } else if (res.status === 'confirmed') {
           stopQrPoll();
-          setQrStatusText(`✅ 微信绑定成功：${res.userId ?? res.accountId ?? res.channelName}`);
+          const msg = `微信绑定成功：${res.userId ?? res.accountId ?? res.channelName}`;
+          setQrStatusText(`✅ ${msg}`);
+          notify('ok', msg);
           await refreshView();
         } else if (res.status === 'expired' || res.status === 'error') {
           stopQrPoll();
-          setQrStatusText(`⚠️ ${res.error ?? '二维码已过期，请重新生成'}`);
+          const msg = res.error ?? '二维码已过期，请重新生成';
+          setQrStatusText(`⚠️ ${msg}`);
+          notify('err', msg);
         }
       } catch (e) {
         if (seq === qrSeqRef.current) setQrStatusText(`轮询异常：${errorText(e)}`);
@@ -183,14 +184,18 @@ export function ImVoiceHub() {
       setVerifyCode('');
       setQrSession(res);
       if (res.status === 'confirmed') {
-        setQrStatusText(`✅ 微信绑定成功：${res.userId ?? res.accountId ?? res.channelName}`);
+        const msg = `微信绑定成功：${res.userId ?? res.accountId ?? res.channelName}`;
+        setQrStatusText(`✅ ${msg}`);
+        notify('ok', msg);
         await refreshView();
       } else {
         setQrStatusText('⏳ 验证码已提交，等待手机端确认…');
         startQrPoll(res.sessionId, seq);
       }
     } catch (e) {
-      setQrStatusText(`验证码提交失败：${errorText(e)}`);
+      const msg = `验证码提交失败：${errorText(e)}`;
+      setQrStatusText(msg);
+      notify('err', msg);
     } finally {
       setQrBusy(false);
     }
@@ -199,11 +204,10 @@ export function ImVoiceHub() {
   const quickConnectTelegram = async () => {
     const token = tgToken.trim();
     if (!token) {
-      setTgStatus({ ok: false, text: '请先输入 @BotFather 获取的 Bot Token' });
+      notify('warn', '请先输入 @BotFather 获取的 Bot Token');
       return;
     }
     setTgBusy(true);
-    setTgStatus(null);
     try {
       const allowed = tgAllow.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
       const res = await api<TelegramQuickConnectView>('/api/im-telegram-quick', {
@@ -213,13 +217,13 @@ export function ImVoiceHub() {
       setTgToken('');
       setTgAllow('');
       const label = res.bot.username ? `@${res.bot.username}` : res.bot.firstName;
-      setTgStatus({
-        ok: true,
-        text: `已接入 ${label}，${res.commandsRegistered ? '命令菜单已同步' : '命令同步异常可稍后重试'}`,
-      });
+      notify(
+        'ok',
+        `已接入 ${label}，${res.commandsRegistered ? '命令菜单已同步' : '命令同步异常可稍后重试'}`,
+      );
       await refreshView();
     } catch (e) {
-      setTgStatus({ ok: false, text: errorText(e) });
+      notify('err', errorText(e));
     } finally {
       setTgBusy(false);
     }
@@ -240,7 +244,6 @@ export function ImVoiceHub() {
     setQuietEnabled(Boolean(ch.quietHours?.enabled));
     setQuietStart(ch.quietHours?.start ?? '23:00');
     setQuietEnd(ch.quietHours?.end ?? '07:00');
-    setImErr('');
     setShowEditor(true);
   };
 
@@ -258,27 +261,26 @@ export function ImVoiceHub() {
     setQuietEnabled(false);
     setQuietStart('23:00');
     setQuietEnd('07:00');
-    setImErr('');
     setShowEditor(false);
   };
 
   const saveChannel = async () => {
     if (webhookUrl.trim() && !isSafeHttpUrl(webhookUrl.trim())) {
-      setImErr('Webhook URL 须以 http:// 或 https:// 开头');
+      notify('warn', 'Webhook URL 须以 http:// 或 https:// 开头');
       return;
     }
     if ((platform === 'wechat' || editingId) && quietEnabled && (!/^\d{2}:\d{2}$/.test(quietStart) || !/^\d{2}:\d{2}$/.test(quietEnd))) {
-      setImErr('免打扰时间格式应为 HH:mm');
+      notify('warn', '免打扰时间格式应为 HH:mm');
       return;
     }
     setImBusy(true);
-    setImErr('');
     try {
       const senders = allowedSenders.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
+      const nextName = chName.trim() || `${PLATFORM_LABELS[platform] ?? platform}助手`;
       await api<ImChannelView>('/api/im-save', {
         ...(editingId ? { id: editingId } : {}),
         platform,
-        name: chName.trim() || `${PLATFORM_LABELS[platform] ?? platform}助手`,
+        name: nextName,
         ...(webhookUrl.trim() ? { webhookUrl: webhookUrl.trim() } : {}),
         ...(botToken.trim() ? { botToken: botToken.trim() } : {}),
         ...(secret.trim() ? { secret: secret.trim() } : {}),
@@ -290,10 +292,12 @@ export function ImVoiceHub() {
           ? { readLinks, quietHours: { enabled: quietEnabled, start: quietStart, end: quietEnd } }
           : {}),
       });
+      const wasEditing = Boolean(editingId);
       resetChannelEditor();
       await refreshView();
+      notify('ok', `${wasEditing ? '已更新' : '已保存'}通道「${nextName}」`);
     } catch (e) {
-      setImErr(errorText(e));
+      notify('err', errorText(e));
     } finally {
       setImBusy(false);
     }
@@ -389,11 +393,6 @@ export function ImVoiceHub() {
               <Button id="im-tg-quick-btn" size="xs" disabled={disabled || tgBusy} onClick={() => void quickConnectTelegram()}>
                 一键校验并接入
               </Button>
-              {tgStatus && (
-                <p id="im-tg-quick-status" className={`text-xs ${tgStatus.ok ? 'text-success-foreground' : 'text-destructive-foreground'}`}>
-                  {tgStatus.text}
-                </p>
-              )}
             </CardContent>
           </Card>
         </div>
@@ -457,7 +456,6 @@ export function ImVoiceHub() {
                 </div>
               )}
 
-              {imErr && <p className="text-destructive-foreground">{imErr}</p>}
               <div className="flex justify-end gap-2">
                 <Button size="xs" variant="ghost" onClick={resetChannelEditor}>取消</Button>
                 <Button size="xs" disabled={disabled || imBusy} onClick={() => void saveChannel()}>
@@ -487,7 +485,12 @@ export function ImVoiceHub() {
                     variant="outline"
                     disabled={disabled}
                     onClick={async () => {
-                      await api('/api/im-test', { id: ch.id }).catch(e => setImErr(errorText(e)));
+                      try {
+                        await api('/api/im-test', { id: ch.id });
+                        notify('ok', `通道「${ch.name}」自检通过`);
+                      } catch (e) {
+                        notify('err', errorText(e));
+                      }
                       await refreshView();
                     }}
                   >
@@ -499,7 +502,12 @@ export function ImVoiceHub() {
                       variant="outline"
                       disabled={disabled}
                       onClick={async () => {
-                        await api<TelegramSyncCommandsView>('/api/im-telegram-sync', { id: ch.id }).catch(e => setImErr(errorText(e)));
+                        try {
+                          await api<TelegramSyncCommandsView>('/api/im-telegram-sync', { id: ch.id });
+                          notify('ok', `通道「${ch.name}」命令菜单已同步`);
+                        } catch (e) {
+                          notify('err', errorText(e));
+                        }
                         await refreshView();
                       }}
                     >
@@ -511,7 +519,12 @@ export function ImVoiceHub() {
                     checked={ch.enabled}
                     disabled={disabled}
                     onCheckedChange={async next => {
-                      await api('/api/im-toggle', { id: ch.id, enabled: next }).catch(e => setImErr(errorText(e)));
+                      try {
+                        await api('/api/im-toggle', { id: ch.id, enabled: next });
+                        notify('ok', `已${next ? '启用' : '停用'}通道「${ch.name}」`);
+                      } catch (e) {
+                        notify('err', errorText(e));
+                      }
                       await refreshView();
                     }}
                   />
@@ -619,10 +632,10 @@ export function ImVoiceHub() {
                     try {
                       const updated = await api<VoiceprintStatusView>('/api/voice-config', { enabled: next });
                       setVoiceStatus(updated);
-                      setVoiceMsg(next ? '已启用声纹防串音门控' : '已暂停声纹防串音门控');
+                      notify('ok', next ? '已启用声纹防串音门控' : '已暂停声纹防串音门控');
                       await refreshView();
                     } catch (e) {
-                      setVoiceMsg(errorText(e));
+                      notify('err', errorText(e));
                     } finally {
                       setVoiceBusy(false);
                     }
@@ -650,12 +663,6 @@ export function ImVoiceHub() {
                 <span>清空全部声纹</span>
               </Button>
             </div>
-            {voiceMsg && (
-              <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <CheckCircle2Icon className="size-3.5 text-success-foreground" />
-                <span>{voiceMsg}</span>
-              </p>
-            )}
             <div className="space-y-1.5">
               {!vp?.profiles.length ? (
                 <p className="text-xs text-muted-foreground">尚未录入声纹档案，可通过小爱音箱说「你好星期五，录入我的声纹」。</p>

@@ -62,6 +62,10 @@ test('Web usage and Telegram UI files strictly adhere to CSP and zero inline sty
   const miotSurfaceTsx = await readFile(join(webRoot, 'src/components/plugins/MiotSurface.tsx'), 'utf8');
   const ninebotSurfaceTsx = await readFile(join(webRoot, 'src/components/plugins/NinebotSurface.tsx'), 'utf8');
   const metricChartsTsx = await readFile(join(webRoot, 'src/components/shared/MetricCharts.tsx'), 'utf8');
+  const toastTsx = await readFile(join(webRoot, 'src/components/ui/toast.tsx'), 'utf8');
+  const notifyTs = await readFile(join(webRoot, 'src/lib/notify.ts'), 'utf8');
+  const mainTsx = await readFile(join(webRoot, 'src/main.tsx'), 'utf8');
+  const mindmapMainTsx = await readFile(join(webRoot, 'src/mindmap-main.tsx'), 'utf8');
 
   assert.match(topbarTsx, /id="open-system-hub-top"/);
   assert.match(topbarTsx, /id="system-top-badge"/);
@@ -91,7 +95,10 @@ test('Web usage and Telegram UI files strictly adhere to CSP and zero inline sty
   assert.match(imVoiceHubTsx, /id="im-tg-token-input"/);
   assert.match(imVoiceHubTsx, /id="im-tg-allow-input"/);
   assert.match(imVoiceHubTsx, /id="im-tg-quick-btn"/);
-  assert.match(imVoiceHubTsx, /id="im-tg-quick-status"/);
+  assert.match(imVoiceHubTsx, /notify\(/);
+  assert.match(mainTsx, /ToastProvider[^>]*position="top-center"/);
+  assert.match(mindmapMainTsx, /ToastProvider[^>]*position="top-center"/);
+  assert.match(toastTsx, /data-slot="toast-close"/);
 
   assert.doesNotMatch(indexHtml, /\sstyle\s*=/i, 'index.html must not contain inline style attributes');
   assert.doesNotMatch(indexHtml, /<script(?![^>]*\bsrc=)[^>]*>/i, 'index.html must not contain inline scripts');
@@ -108,6 +115,8 @@ test('Web usage and Telegram UI files strictly adhere to CSP and zero inline sty
     ['AppleDevicesSurface.tsx', appleSurfaceTsx],
     ['MiotSurface.tsx', miotSurfaceTsx],
     ['NinebotSurface.tsx', ninebotSurfaceTsx],
+    ['toast.tsx', toastTsx],
+    ['notify.ts', notifyTs],
   ] as const) {
     assert.doesNotMatch(src, /\.style\./, `${name} must not mutate element.style`);
     assert.doesNotMatch(src, /setAttribute\(\s*['"]style['"]/, `${name} must not set style attributes`);

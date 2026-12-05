@@ -39,6 +39,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 type OnlineSource = 'youtube' | 'bilibili' | 'soundcloud';
 
@@ -184,7 +185,6 @@ export default function MusicSurface() {
   const [data, setData] = useState<MusicDashboardPayload | null>(null);
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
   const [activeTab, setActiveTab] = useState('library');
 
   const [libQuery, setLibQuery] = useState('');
@@ -282,10 +282,10 @@ export default function MusicSurface() {
       const res = await callMusic<MusicDashboardPayload>('dashboard', { live });
       if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
       if (res.ok && res.data) applyDashboard(res.data);
-      else if (!quiet) setStatus({ text: res.message || '加载音乐看板失败', tone: 'err' });
+      else if (!quiet) notify('err', res.message || '加载音乐看板失败');
     } catch (err) {
       if (!mountedRef.current || seq !== seqRef.current) return;
-      if (!quiet) setStatus({ text: errorText(err), tone: 'err' });
+      if (!quiet) notify('err', errorText(err));
     }
   }, [applyDashboard, authExpired, callMusic]);
 
@@ -315,11 +315,11 @@ export default function MusicSurface() {
   const runAction = async (label: string, fn: () => Promise<void>) => {
     if (busy || authExpired) return;
     setBusy(true);
-    setStatus({ text: label, tone: 'warn' });
+    notify('warn', label);
     try {
       await fn();
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: errorText(err), tone: 'err' });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -365,7 +365,7 @@ export default function MusicSurface() {
     e.target.value = '';
     if (files.length === 0 || authExpired) return;
     setUploading(true);
-    setStatus({ text: `正在上传 ${files.length} 个音乐/歌词文件…`, tone: 'warn' });
+    notify('warn', `正在上传 ${files.length} 个音乐/歌词文件…`);
     let okCount = 0;
     let lastError = '';
     try {
@@ -393,13 +393,13 @@ export default function MusicSurface() {
       await refreshDashboard(false, true);
       if (mountedRef.current) {
         if (okCount === files.length) {
-          setStatus({ text: `已上传并扫描入库 ${okCount} 个文件`, tone: 'ok' });
+          notify('ok', `已上传并扫描入库 ${okCount} 个文件`);
         } else {
-          setStatus({ text: `成功 ${okCount}/${files.length} 首${lastError ? `：${lastError}` : ''}`, tone: 'err' });
+          notify('err', `成功 ${okCount}/${files.length} 首${lastError ? `：${lastError}` : ''}`);
         }
       }
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: errorText(err), tone: 'err' });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setUploading(false);
     }
@@ -408,7 +408,7 @@ export default function MusicSurface() {
   const uploadCookiesText = async (rawText: string) => {
     if (!rawText.trim() || authExpired || cookiesBusy) return;
     setCookiesBusy(true);
-    setStatus({ text: '正在校验并保存 cookies.txt…', tone: 'warn' });
+    notify('warn', '正在校验并保存 cookies.txt…');
     try {
       const headers: Record<string, string> = {
         ...buildUploadAuthHeaders(),
@@ -423,16 +423,16 @@ export default function MusicSurface() {
       });
       const payload = await res.json().catch(() => ({})) as { ok?: boolean; error?: string; cookies?: MusicCookiesSummary };
       if (!res.ok || !payload.ok) {
-        if (mountedRef.current) setStatus({ text: payload.error || `导入 Cookie 失败 (${res.status})`, tone: 'err' });
+        if (mountedRef.current) notify('err', payload.error || `导入 Cookie 失败 (${res.status})`);
         return;
       }
       if (mountedRef.current) setCookiesDraft('');
       await refreshDashboard(false, true);
       if (mountedRef.current) {
-        setStatus({ text: `已导入 ${payload.cookies?.cookieCount ?? 0} 条 Cookie`, tone: 'ok' });
+        notify('ok', `已导入 ${payload.cookies?.cookieCount ?? 0} 条 Cookie`);
       }
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: errorText(err), tone: 'err' });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setCookiesBusy(false);
     }
@@ -449,7 +449,7 @@ export default function MusicSurface() {
   const handleClearCookies = async () => {
     await runAction('正在清除 Cookie 认证…', async () => {
       const res = await callMusic('config', { clearCookies: true });
-      setStatus({ text: res.message || '已清除 Cookie', tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || '已清除 Cookie');
       await refreshDashboard(false, true);
     });
   };
@@ -461,14 +461,14 @@ export default function MusicSurface() {
     if (/^https?:\/\//i.test(trimmed)) {
       await runAction('正在提交链接下载任务…', async () => {
         const res = await callMusic('download', { url: trimmed, async: true });
-        setStatus({ text: res.message || '已开始后台下载', tone: res.ok ? 'ok' : 'err' });
+        notify(res.ok ? 'ok' : 'err', res.message || '已开始后台下载');
         if (res.ok) setOnlineInput('');
         await refreshDashboard(false, true);
       });
       return;
     }
     setSearchingOnline(true);
-    setStatus({ text: `正在搜索「${trimmed}」…`, tone: 'warn' });
+    notify('warn', `正在搜索「${trimmed}」…`);
     try {
       const res = await callMusic<{ source: string; candidates: OnlineCandidate[] }>('search-online', {
         query: trimmed,
@@ -478,17 +478,14 @@ export default function MusicSurface() {
       if (!mountedRef.current) return;
       if (!res.ok) {
         setCandidates([]);
-        setStatus({ text: res.message || '在线搜索失败', tone: 'err' });
+        notify('err', res.message || '在线搜索失败');
         return;
       }
       const list = res.data?.candidates ?? [];
       setCandidates(list);
-      setStatus({
-        text: list.length > 0 ? `找到 ${list.length} 个候选音源` : '未搜到匹配曲目，可切换音源或换个关键词',
-        tone: list.length > 0 ? 'ok' : 'warn',
-      });
+      notify(list.length > 0 ? 'ok' : 'warn', list.length > 0 ? `找到 ${list.length} 个候选音源` : '未搜到匹配曲目，可切换音源或换个关键词');
     } catch (err) {
-      if (mountedRef.current) setStatus({ text: errorText(err), tone: 'err' });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setSearchingOnline(false);
     }
@@ -504,7 +501,7 @@ export default function MusicSurface() {
         playAfter,
         async: true,
       });
-      setStatus({ text: res.message || '已开始后台下载', tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || '已开始后台下载');
       await refreshDashboard(false, true);
     });
   };
@@ -513,7 +510,7 @@ export default function MusicSurface() {
     e.preventDefault();
     const vol = Number(cfgDefaultVolume);
     if (!Number.isFinite(vol) || vol < 0 || vol > 100) {
-      setStatus({ text: '默认音量需在 0 ~ 100 之间', tone: 'warn' });
+      notify('warn', '默认音量需在 0 ~ 100 之间');
       return;
     }
     await runAction('正在保存音乐插件配置…', async () => {
@@ -527,7 +524,7 @@ export default function MusicSurface() {
         autoDownloadOnVoiceMiss: cfgAutoMiss,
       });
       if (res.ok) setCfgDirty(false);
-      setStatus({ text: res.message || '配置已保存', tone: res.ok ? 'ok' : 'err' });
+      notify(res.ok ? 'ok' : 'err', res.message || '配置已保存');
       await refreshDashboard(false, true);
     });
   };
@@ -647,7 +644,7 @@ export default function MusicSurface() {
             disabled={busy}
             onClick={() => void runAction('正在同步小爱播放状态…', async () => {
               await refreshDashboard(true, false);
-              setStatus({ text: '已同步音箱状态', tone: 'ok' });
+              notify('ok', '已同步音箱状态');
             })}
           >
             <RefreshCwIcon className="size-3.5" />
@@ -660,7 +657,7 @@ export default function MusicSurface() {
             onClick={() => void runAction('正在扫描本地曲库…', async () => {
               const res = await callMusic('scan', { quick: true });
               lyricsCacheRef.current.clear();
-              setStatus({ text: res.message || '扫描完成', tone: res.ok ? 'ok' : 'err' });
+              notify(res.ok ? 'ok' : 'err', res.message || '扫描完成');
               await refreshDashboard(false, true);
             })}
           >
@@ -686,11 +683,6 @@ export default function MusicSurface() {
         </div>
       </div>
 
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       <Card>
         <CardHeader className="pb-2">
@@ -713,7 +705,7 @@ export default function MusicSurface() {
                 aria-label="上一首"
                 onClick={() => void runAction('切至上一首…', async () => {
                   const res = await callMusic('prev', {});
-                  setStatus({ text: res.message || '已切歌', tone: res.ok ? 'ok' : 'err' });
+                  notify(res.ok ? 'ok' : 'err', res.message || '已切歌');
                   await refreshDashboard(false, true);
                 })}
               >
@@ -725,7 +717,7 @@ export default function MusicSurface() {
                   disabled={busy}
                   onClick={() => void runAction('暂停播放…', async () => {
                     const res = await callMusic('pause', {});
-                    setStatus({ text: res.message || '已暂停', tone: res.ok ? 'ok' : 'err' });
+                    notify(res.ok ? 'ok' : 'err', res.message || '已暂停');
                     await refreshDashboard(false, true);
                   })}
                 >
@@ -738,7 +730,7 @@ export default function MusicSurface() {
                   disabled={busy}
                   onClick={() => void runAction(isPaused ? '恢复播放…' : '开始播放…', async () => {
                     const res = await callMusic(isPaused ? 'resume' : 'play', isPaused ? {} : { shuffle: false });
-                    setStatus({ text: res.message || '已开始播放', tone: res.ok ? 'ok' : 'err' });
+                    notify(res.ok ? 'ok' : 'err', res.message || '已开始播放');
                     await refreshDashboard(false, true);
                   })}
                 >
@@ -753,7 +745,7 @@ export default function MusicSurface() {
                 aria-label="停止播放"
                 onClick={() => void runAction('停止播放…', async () => {
                   const res = await callMusic('stop', {});
-                  setStatus({ text: res.message || '已停止', tone: res.ok ? 'ok' : 'err' });
+                  notify(res.ok ? 'ok' : 'err', res.message || '已停止');
                   await refreshDashboard(false, true);
                 })}
               >
@@ -766,7 +758,7 @@ export default function MusicSurface() {
                 aria-label="下一首"
                 onClick={() => void runAction('切至下一首…', async () => {
                   const res = await callMusic('next', {});
-                  setStatus({ text: res.message || '已切歌', tone: res.ok ? 'ok' : 'err' });
+                  notify(res.ok ? 'ok' : 'err', res.message || '已切歌');
                   await refreshDashboard(false, true);
                 })}
               >
@@ -778,7 +770,7 @@ export default function MusicSurface() {
                 disabled={busy}
                 onClick={() => void runAction('切换循环模式…', async () => {
                   const res = await callMusic('loop', {});
-                  setStatus({ text: res.message || '已切换循环模式', tone: res.ok ? 'ok' : 'err' });
+                  notify(res.ok ? 'ok' : 'err', res.message || '已切换循环模式');
                   await refreshDashboard(false, true);
                 })}
               >
@@ -828,7 +820,7 @@ export default function MusicSurface() {
                   if (typeof next === 'number') {
                     void runAction(`调整音量至 ${next}%…`, async () => {
                       const res = await callMusic('volume', { volume: next });
-                      setStatus({ text: res.message || '音量已调整', tone: res.ok ? 'ok' : 'err' });
+                      notify(res.ok ? 'ok' : 'err', res.message || '音量已调整');
                       await refreshDashboard(false, true);
                     });
                   }
@@ -847,7 +839,7 @@ export default function MusicSurface() {
                   disabled={busy}
                   onClick={() => void runAction(`设置 ${mins} 分钟后停止播放…`, async () => {
                     const res = await callMusic('timer', { minutes: mins });
-                    setStatus({ text: res.message || '已设置定时', tone: res.ok ? 'ok' : 'err' });
+                    notify(res.ok ? 'ok' : 'err', res.message || '已设置定时');
                     await refreshDashboard(false, true);
                   })}
                 >
@@ -861,7 +853,7 @@ export default function MusicSurface() {
                   disabled={busy}
                   onClick={() => void runAction('取消定时关闭…', async () => {
                     const res = await callMusic('timer', { cancel: true });
-                    setStatus({ text: res.message || '已取消定时', tone: res.ok ? 'ok' : 'err' });
+                    notify(res.ok ? 'ok' : 'err', res.message || '已取消定时');
                     await refreshDashboard(false, true);
                   })}
                 >
@@ -1063,7 +1055,7 @@ export default function MusicSurface() {
                             trackId: track.id,
                             ...(selectedPlaylistId !== 'all' ? { playlistId: selectedPlaylistId } : {}),
                           });
-                          setStatus({ text: res.message || '开始播放', tone: res.ok ? 'ok' : 'err' });
+                          notify(res.ok ? 'ok' : 'err', res.message || '开始播放');
                           await refreshDashboard(false, true);
                         })}
                       >
@@ -1102,7 +1094,7 @@ export default function MusicSurface() {
                         aria-label={isFav ? '取消收藏' : '收藏'}
                         onClick={() => void runAction('更新收藏…', async () => {
                           const res = await callMusic('playlist', { op: 'toggle-favorite', trackId: track.id });
-                          setStatus({ text: res.message || '已更新收藏', tone: res.ok ? 'ok' : 'err' });
+                          notify(res.ok ? 'ok' : 'err', res.message || '已更新收藏');
                           await refreshDashboard(false, true);
                         })}
                       >
@@ -1115,7 +1107,7 @@ export default function MusicSurface() {
                         aria-label="加入队列"
                         onClick={() => void runAction(`加入队列《${track.title}》…`, async () => {
                           const res = await callMusic('queue', { op: 'add', trackId: track.id });
-                          setStatus({ text: res.message || '已加入队列', tone: res.ok ? 'ok' : 'err' });
+                          notify(res.ok ? 'ok' : 'err', res.message || '已加入队列');
                           await refreshDashboard(false, true);
                         })}
                       >
@@ -1139,7 +1131,7 @@ export default function MusicSurface() {
                             disabled={busy}
                             onClick={() => void runAction('加入歌单…', async () => {
                               const res = await callMusic('playlist', { op: 'add-track', playlistId: chosenPl, trackId: track.id });
-                              setStatus({ text: res.message || '已加入歌单', tone: res.ok ? 'ok' : 'err' });
+                              notify(res.ok ? 'ok' : 'err', res.message || '已加入歌单');
                               await refreshDashboard(false, true);
                             })}
                           >
@@ -1292,7 +1284,7 @@ export default function MusicSurface() {
                             disabled={busy}
                             onClick={() => void runAction('正在清理失败下载记录…', async () => {
                               const res = await callMusic('downloads', { op: 'clear', scope: 'failed' });
-                              setStatus({ text: res.message || '已清理失败记录', tone: res.ok ? 'ok' : 'err' });
+                              notify(res.ok ? 'ok' : 'err', res.message || '已清理失败记录');
                               await refreshDashboard(false, true);
                             })}
                           >
@@ -1307,7 +1299,7 @@ export default function MusicSurface() {
                             disabled={busy}
                             onClick={() => void runAction('正在清空下载历史…', async () => {
                               const res = await callMusic('downloads', { op: 'clear', scope: 'all' });
-                              setStatus({ text: res.message || '已清空下载历史', tone: res.ok ? 'ok' : 'err' });
+                              notify(res.ok ? 'ok' : 'err', res.message || '已清空下载历史');
                               await refreshDashboard(false, true);
                             })}
                           >
@@ -1348,7 +1340,7 @@ export default function MusicSurface() {
                                   aria-label={`删除下载记录 ${job.title}`}
                                   onClick={() => void runAction('正在删除下载记录…', async () => {
                                     const res = await callMusic('downloads', { op: 'remove', jobId: job.id });
-                                    setStatus({ text: res.message || '已删除下载记录', tone: res.ok ? 'ok' : 'err' });
+                                    notify(res.ok ? 'ok' : 'err', res.message || '已删除下载记录');
                                     await refreshDashboard(false, true);
                                   })}
                                 >
@@ -1406,7 +1398,7 @@ export default function MusicSurface() {
                       disabled={busy}
                       onClick={() => void runAction('清空播放队列…', async () => {
                         const res = await callMusic('queue', { op: 'clear' });
-                        setStatus({ text: res.message || '队列已清空', tone: res.ok ? 'ok' : 'err' });
+                        notify(res.ok ? 'ok' : 'err', res.message || '队列已清空');
                         await refreshDashboard(false, true);
                       })}
                     >
@@ -1434,7 +1426,7 @@ export default function MusicSurface() {
                           disabled={busy}
                           onClick={() => void runAction(`播放《${item.title}》…`, async () => {
                             const res = await callMusic('play', { index: idx });
-                            setStatus({ text: res.message || '开始播放', tone: res.ok ? 'ok' : 'err' });
+                            notify(res.ok ? 'ok' : 'err', res.message || '开始播放');
                             await refreshDashboard(false, true);
                           })}
                         >
@@ -1470,7 +1462,7 @@ export default function MusicSurface() {
                     if (!newPlaylistName.trim()) return;
                     void runAction('创建歌单…', async () => {
                       const res = await callMusic('playlist', { op: 'create', name: newPlaylistName.trim() });
-                      setStatus({ text: res.message || '歌单创建完成', tone: res.ok ? 'ok' : 'err' });
+                      notify(res.ok ? 'ok' : 'err', res.message || '歌单创建完成');
                       if (res.ok) setNewPlaylistName('');
                       await refreshDashboard(false, true);
                     });
@@ -1499,7 +1491,7 @@ export default function MusicSurface() {
                           disabled={busy || pl.trackIds.length === 0}
                           onClick={() => void runAction(`播放歌单「${pl.name}」…`, async () => {
                             const res = await callMusic('play', { playlistId: pl.id });
-                            setStatus({ text: res.message || '开始播放歌单', tone: res.ok ? 'ok' : 'err' });
+                            notify(res.ok ? 'ok' : 'err', res.message || '开始播放歌单');
                             await refreshDashboard(false, true);
                           })}
                         >
@@ -1513,7 +1505,7 @@ export default function MusicSurface() {
                             disabled={busy}
                             onClick={() => void runAction(`删除歌单「${pl.name}」…`, async () => {
                               const res = await callMusic('playlist', { op: 'delete', playlistId: pl.id });
-                              setStatus({ text: res.message || '已删除歌单', tone: res.ok ? 'ok' : 'err' });
+                              notify(res.ok ? 'ok' : 'err', res.message || '已删除歌单');
                               await refreshDashboard(false, true);
                             })}
                           >
@@ -1736,7 +1728,7 @@ export default function MusicSurface() {
           setDelTrackTarget(null);
           await runAction(`正在删除《${target.title}》…`, async () => {
             const res = await callMusic('delete-track', { trackId: target.id });
-            setStatus({ text: res.message || '已删除', tone: res.ok ? 'ok' : 'err' });
+            notify(res.ok ? 'ok' : 'err', res.message || '已删除');
             await refreshDashboard(false, true);
           });
         }}

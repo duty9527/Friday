@@ -24,11 +24,9 @@ import {
   UploadIcon,
   UserCheckIcon,
   VideoIcon,
-  XIcon,
 } from 'lucide-react';
 import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -37,6 +35,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface CameraItemView {
   id: string;
@@ -228,7 +227,6 @@ export default function CameraSurface() {
   const [selectedCamId, setSelectedCamId] = useState('');
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState('');
-  const [notice, setNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
 
   // Live view state
   const [liveMode, setLiveMode] = useState<'sub' | 'main' | 'snapshot'>('sub');
@@ -361,7 +359,7 @@ export default function CameraSurface() {
         });
         if (!mountedRef.current) return;
         if (!res.ok || !res.data) {
-          setNotice({ tone: 'err', text: res.message || '读取监控看板失败' });
+          notify('err', res.message || '读取监控看板失败');
           return;
         }
         applyDashboard(res.data, syncForm);
@@ -371,7 +369,7 @@ export default function CameraSurface() {
           setRecDate(res.data.recordings.dates[0]!);
         }
       } catch (err) {
-        if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+        if (mountedRef.current) notify('err', errorText(err));
       } finally {
         if (mountedRef.current) {
           setLoading(false);
@@ -409,10 +407,10 @@ export default function CameraSurface() {
             return res.data!.items[0] ?? null;
           });
         } else {
-          setNotice({ tone: 'err', text: res.message || '加载录像列表失败' });
+          notify('err', res.message || '加载录像列表失败');
         }
       } catch (err) {
-        if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+        if (mountedRef.current) notify('err', errorText(err));
       } finally {
         if (mountedRef.current) setBusyAction('');
       }
@@ -437,7 +435,6 @@ export default function CameraSurface() {
     const camId = data?.selectedCamera?.id;
     if (!camId) return;
     setBusyAction('snapshot');
-    setNotice(null);
     try {
       const res = await callCamera<{ stagedFileName?: string }>('snapshot', {
         cameraId: camId,
@@ -445,13 +442,13 @@ export default function CameraSurface() {
         stageFile: true,
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.ok) {
         setLiveMode('snapshot');
         setSnapNonce(n => n + 1);
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -462,7 +459,6 @@ export default function CameraSurface() {
     const camId = data?.selectedCamera?.id;
     if (!camId) return;
     setBusyAction('analyze');
-    setNotice(null);
     try {
       const res = await callCamera<{ analysis?: string; model?: string; analyzedAt?: number }>('analyze', {
         cameraId: camId,
@@ -476,10 +472,10 @@ export default function CameraSurface() {
           at: res.data.analyzedAt,
         });
       } else {
-        setNotice({ tone: 'err', text: res.message || 'AI 看图分析失败' });
+        notify('err', res.message || 'AI 看图分析失败');
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -497,9 +493,9 @@ export default function CameraSurface() {
         durationMs: 450,
       });
       if (!mountedRef.current) return;
-      if (!res.ok) setNotice({ tone: 'err', text: res.message });
+      if (!res.ok) notify('err', res.message);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -511,9 +507,9 @@ export default function CameraSurface() {
     setBusyAction(`preset:${token}`);
     try {
       const res = await callCamera('presets', { cameraId: camId, op: 'goto', presetToken: token });
-      if (mountedRef.current) setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      if (mountedRef.current) notify(res.ok ? 'ok' : 'err', res.message);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -531,13 +527,13 @@ export default function CameraSurface() {
         name: presetName.trim(),
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.ok) {
         setPresetName('');
         void loadDashboard(true, false);
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -550,10 +546,10 @@ export default function CameraSurface() {
     try {
       const res = await callCamera('ntp-sync', { cameraId: camId });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.ok) void loadDashboard(false, false);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -567,10 +563,10 @@ export default function CameraSurface() {
         relPath: item.relPath,
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.ok) void loadDashboard(false, false);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -585,14 +581,14 @@ export default function CameraSurface() {
         filename: deleteTarget.filename,
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       setDeleteTarget(null);
       if (res.ok) {
         await loadRecordings('saved', recDate);
         void loadDashboard(false, false);
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -611,10 +607,10 @@ export default function CameraSurface() {
         visionModel: cfgVisionModel.trim() || 'gemini-3.8-flash',
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.ok) void loadDashboard(false, true);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -639,13 +635,13 @@ export default function CameraSurface() {
         },
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.ok) {
         setCamFormPass('');
         void loadDashboard(true, true, camFormId.trim().toLowerCase());
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -663,7 +659,7 @@ export default function CameraSurface() {
         ...(key === 'autoTrack' ? { autoTrackPeopleOnly: true } : {}),
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.data?.features) {
         const f = res.data.features;
         setData(prev => (prev ? { ...prev, features: f } : prev));
@@ -672,7 +668,7 @@ export default function CameraSurface() {
         setFeatLed(f.led !== false);
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -699,7 +695,7 @@ export default function CameraSurface() {
         ldc: featLdc,
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       if (res.data?.features) {
         const f = res.data.features;
         setData(prev => (prev ? { ...prev, features: f } : prev));
@@ -712,7 +708,7 @@ export default function CameraSurface() {
         setFeatLdc(Boolean(f.ldc));
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -737,10 +733,10 @@ export default function CameraSurface() {
         cs80Enabled: grCs80,
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       applyGreeterPayload(res.data?.greeter);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -761,14 +757,14 @@ export default function CameraSurface() {
         },
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       applyGreeterPayload(res.data?.greeter);
       if (res.ok) {
         setNewPersonId('');
         setNewPersonName('');
       }
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -783,9 +779,9 @@ export default function CameraSurface() {
       });
       if (!mountedRef.current) return;
       applyGreeterPayload(res.data?.greeter);
-      if (!res.ok) setNotice({ tone: 'err', text: res.message });
+      if (!res.ok) notify('err', res.message);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -793,7 +789,6 @@ export default function CameraSurface() {
 
   const handleEnrollCurrent = async (personId: string) => {
     setBusyAction(`greeter:enroll:${personId}`);
-    setNotice(null);
     try {
       const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
         op: 'enroll-current',
@@ -801,10 +796,10 @@ export default function CameraSurface() {
         ...(selectedCam?.id ? { cameraId: selectedCam.id } : {}),
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       applyGreeterPayload(res.data?.greeter);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -821,7 +816,6 @@ export default function CameraSurface() {
     const targetPerson = uploadPersonId;
     if (!file || !targetPerson) return;
     setBusyAction(`greeter:upload:${targetPerson}`);
-    setNotice(null);
     try {
       const headers: Record<string, string> = {
         'x-camera-person-id': targetPerson,
@@ -839,13 +833,13 @@ export default function CameraSurface() {
       });
       const payload = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       if (!res.ok || !payload.ok) {
-        setNotice({ tone: 'err', text: payload.error || `上传失败 (${res.status})` });
+        notify('err', payload.error || `上传失败 (${res.status})`);
         return;
       }
-      setNotice({ tone: 'ok', text: `已上传 ${targetPerson} 的参考照` });
+      notify('ok', `已上传 ${targetPerson} 的参考照`);
       void loadDashboard(false, false);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -860,10 +854,10 @@ export default function CameraSurface() {
         filename,
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       applyGreeterPayload(res.data?.greeter);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -874,10 +868,10 @@ export default function CameraSurface() {
     try {
       const res = await callCamera<{ greeter?: GreeterView }>('greeter', { op: 'rearm' });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       applyGreeterPayload(res.data?.greeter);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -885,17 +879,16 @@ export default function CameraSurface() {
 
   const handleTestGreeter = async () => {
     setBusyAction('greeter:test');
-    setNotice(null);
     try {
       const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
         op: 'test',
         ...(selectedCam?.id ? { cameraId: selectedCam.id } : {}),
       });
       if (!mountedRef.current) return;
-      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      notify(res.ok ? 'ok' : 'err', res.message);
       applyGreeterPayload(res.data?.greeter);
     } catch (err) {
-      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+      if (mountedRef.current) notify('err', errorText(err));
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
@@ -1031,23 +1024,6 @@ export default function CameraSurface() {
           </Button>
         </div>
       </div>
-
-      {notice && (
-        <Alert variant={notice.tone === 'err' ? 'error' : 'default'} className="shrink-0 py-1.5">
-          <AlertDescription className="flex items-center justify-between gap-2 text-xs">
-            <span className="truncate">{notice.text}</span>
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              aria-label="关闭提示"
-              onClick={() => setNotice(null)}
-            >
-              <XIcon className="size-3.5" />
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
 
       {tab === 'live' && (
         !selectedCam ? (

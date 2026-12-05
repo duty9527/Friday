@@ -42,6 +42,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 import { cn } from '@/lib/utils';
 
 const DIARY_MOODS: readonly DiaryMood[] = [
@@ -103,7 +104,6 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
   const [pinned, setPinned] = useState(false);
   const [linkTargetId, setLinkTargetId] = useState('');
   const [busy, setBusy] = useState(false);
-  const [errMsg, setErrMsg] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<BrainMemoryItem | null>(null);
   const [showAllHits, setShowAllHits] = useState(false);
   const [viewerPayload, setViewerPayload] = useState<FullContentPayload | null>(null);
@@ -256,7 +256,6 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
     searchAbortRef.current?.abort();
     const ac = new AbortController();
     searchAbortRef.current = ac;
-    setErrMsg('');
     try {
       const res = await api<{ hits?: ContextSearchHit[] } | ContextSearchHit[]>(
         `/api/memories?${new URLSearchParams({ query: q, scope: searchScope, limit: '36' })}`,
@@ -274,7 +273,7 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
       }
     } catch (e) {
       if (seq === searchSeqRef.current && !(e instanceof Error && e.name === 'AbortError')) {
-        setErrMsg(`检索失败：${errorText(e)}`);
+        notify('err', `检索失败：${errorText(e)}`);
       }
     }
   };
@@ -299,11 +298,10 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
 
   const saveMemory = async () => {
     if (!topic.trim() || !content.trim()) {
-      setErrMsg('请填写记忆主题和内容');
+      notify('warn', '请填写记忆主题和内容');
       return;
     }
     setBusy(true);
-    setErrMsg('');
     try {
       const tags = tagsText.split(/[,，\s]+/).map(t => t.trim()).filter(Boolean);
       const saved = await api<MemoryCard>('/api/memory-save', {
@@ -321,8 +319,9 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
       setPinned(false);
       if (saved?.id) setSelectedMemId(saved.id);
       await Promise.all([refreshView(), loadMemories()]);
+      notify('ok', editingId ? '记忆已更新' : '已沉淀记忆');
     } catch (e) {
-      setErrMsg(errorText(e));
+      notify('err', errorText(e));
     } finally {
       setBusy(false);
     }
@@ -399,12 +398,6 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
           <span>沉淀记忆</span>
         </Button>
       </div>
-
-      {errMsg && (
-        <Alert variant="error" className="shrink-0">
-          <AlertDescription className="text-xs">{errMsg}</AlertDescription>
-        </Alert>
-      )}
 
       {/* Bounded Search Hits */}
       {searchHits && (
@@ -795,7 +788,6 @@ function NotesPanel() {
   const [baseUpdatedAt, setBaseUpdatedAt] = useState<number | undefined>(undefined);
   const [dirty, setDirty] = useState(false);
   const [previewMode, setPreviewMode] = useState(true);
-  const [saveStatus, setSaveStatus] = useState('');
   const [conflictNote, setConflictNote] = useState<NoteItem | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<NoteItem | null>(null);
   const [busy, setBusy] = useState(false);
@@ -844,7 +836,7 @@ function NotesPanel() {
       setTagsList(res.tags ?? []);
       if (selectFirst && items[0] && !dirtyRef.current) populate(items[0]);
     } catch (e) {
-      if (seq === seqRef.current) setSaveStatus(`加载失败：${errorText(e)}`);
+      if (seq === seqRef.current) notify('err', `加载笔记失败：${errorText(e)}`);
     }
   }, [api, authExpired, filterTag, pinnedOnly, populate, query, ready]);
 
@@ -867,7 +859,6 @@ function NotesPanel() {
   const saveNote = async (forceOverwrite = false) => {
     if (!isNew && !selectedId) return;
     setBusy(true);
-    setSaveStatus('保存中…');
     try {
       const res = await api<{ note: NoteItem; summary: NotebookSummaryView }>('/api/note-save', {
         ...(selectedId ? { id: selectedId } : {}),
@@ -879,19 +870,19 @@ function NotesPanel() {
         ...(!forceOverwrite && selectedId && baseUpdatedAt !== undefined ? { expectedUpdatedAt: baseUpdatedAt } : {}),
       });
       populate(res.note);
-      setSaveStatus('已保存');
+      notify('ok', '笔记已保存');
       await Promise.all([loadNotes(false), refreshView()]);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && selectedId) {
         try {
           const latest = await api<NoteItem>(`/api/note?id=${encodeURIComponent(selectedId)}`);
           setConflictNote(latest);
-          setSaveStatus('检测到冲突，请选择保留版本');
+          notify('warn', '检测到笔记版本冲突，请选择保留版本');
         } catch {
-          setSaveStatus('保存冲突，请刷新重试');
+          notify('err', '保存冲突，请刷新重试');
         }
       } else {
-        setSaveStatus(`保存失败：${errorText(err)}`);
+        notify('err', `保存失败：${errorText(err)}`);
       }
     } finally {
       setBusy(false);
@@ -1015,7 +1006,7 @@ function NotesPanel() {
               <div className="shrink-0 space-y-2 border-b px-4 py-3">
                 {conflictNote && (
                   <Alert variant="warning">
-                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <AlertDescription className="flex flex-row flex-wrap items-center justify-between gap-2 text-xs">
                       <span>远端笔记已更新（{timestamp(conflictNote.updatedAt)}）。</span>
                       <div className="flex gap-1.5">
                         <Button size="xs" variant="outline" onClick={() => populate(conflictNote)}>加载远端版本</Button>
@@ -1096,7 +1087,7 @@ function NotesPanel() {
                           onClick={async () => {
                             const res = await api<{ note: NoteItem }>('/api/note-promote-memory', { id: selectedNote.id });
                             populate(res.note);
-                            setSaveStatus('已转存至全息记忆');
+                            notify('ok', '已转存至全息记忆');
                             await Promise.all([loadNotes(false), refreshView()]);
                           }}
                         >
@@ -1156,7 +1147,7 @@ function NotesPanel() {
 
               {/* Fixed Status Footer */}
               <div className="flex shrink-0 items-center justify-between border-t bg-muted/20 px-4 py-2 text-[11px] text-muted-foreground">
-                <span>{saveStatus || (dirty ? '有未保存更改' : '已同步')}</span>
+                <span>{dirty ? '有未保存更改' : '已同步'}</span>
                 {selectedNote && <span>更新于 {timestamp(selectedNote.updatedAt)}</span>}
               </div>
             </>
@@ -1201,7 +1192,6 @@ function DiaryPanel() {
   const [tagFilter, setTagFilter] = useState('');
   const [showAllTags, setShowAllTags] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<DiaryEntry | null>(null);
   const [busy, setBusy] = useState(false);
   const [viewerPayload, setViewerPayload] = useState<FullContentPayload | null>(null);
@@ -1238,17 +1228,13 @@ function DiaryPanel() {
         }
       }
     } catch (e) {
-      if (seq === seqRef.current) setStatusMsg(`加载失败：${errorText(e)}`);
+      if (seq === seqRef.current) notify('err', `加载日记失败：${errorText(e)}`);
     }
   }, [api, authExpired, monthFilter, moodFilter, query, ready, tagFilter]);
 
   useEffect(() => {
     void loadDiary(true);
   }, [loadDiary, diarySyncSig]);
-
-  useEffect(() => {
-    setStatusMsg('');
-  }, [selectedId]);
 
   const selected = entries.find(e => e.id === selectedId) ?? entries[0];
   const disabled = !ready || authExpired || busy;
@@ -1419,7 +1405,6 @@ function DiaryPanel() {
                     ))}
                   </div>
                 )}
-                {statusMsg && <p className="text-[11px] text-muted-foreground">{statusMsg}</p>}
               </div>
 
               {/* Internally Scrollable Diary Markdown Body */}
@@ -1444,8 +1429,9 @@ function DiaryPanel() {
             await api('/api/diary-remove', { id: deleteTarget.id });
             setDeleteTarget(null);
             await Promise.all([loadDiary(true), refreshView()]);
+            notify('ok', '已删除日记');
           } catch (e) {
-            setStatusMsg(`删除失败：${errorText(e)}`);
+            notify('err', `删除失败：${errorText(e)}`);
           } finally {
             setBusy(false);
           }

@@ -24,7 +24,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { BarSeriesChart, type BarDatum } from '@/components/shared/MetricCharts';
 import { isSafeHttpUrl } from '@/components/shared/safeUrl';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -35,6 +34,7 @@ import { Switch } from '@/components/ui/switch';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface SystemGeoStatusView {
   configured: boolean;
@@ -83,7 +83,6 @@ function ModelsTabPanel() {
   const [routerProv, setRouterProv] = useState<string>(hub?.routerProvider || 'deepseek');
   const [routerModel, setRouterModel] = useState<string>(hub?.routerModel || '');
   const [routerProbe, setRouterProbe] = useState<ModelProbeResult | null>(null);
-  const [routerErr, setRouterErr] = useState<string>('');
   const [routerBusy, setRouterBusy] = useState(false);
 
   // Provider credential / pool drafts (preserved across refreshes via dirty flags)
@@ -96,7 +95,6 @@ function ModelsTabPanel() {
   const [poolDirty, setPoolDirty] = useState(false);
 
   const [provBusy, setProvBusy] = useState(false);
-  const [provStatus, setProvStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [provProbe, setProvProbe] = useState<ModelProbeResult | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
@@ -107,7 +105,6 @@ function ModelsTabPanel() {
   const [newProvUrl, setNewProvUrl] = useState('');
   const [newProvKey, setNewProvKey] = useState('');
   const [newProvModels, setNewProvModels] = useState('');
-  const [newProvErr, setNewProvErr] = useState('');
 
   useEffect(() => {
     if (!hub) return;
@@ -129,7 +126,6 @@ function ModelsTabPanel() {
     setCustomModelsDraft('');
     setBaseUrlDirty(false);
     setPoolDirty(false);
-    setProvStatus(null);
     setProvProbe(null);
   };
 
@@ -139,16 +135,15 @@ function ModelsTabPanel() {
   const saveRouter = async () => {
     if (!routerModel) return;
     setRouterBusy(true);
-    setRouterErr('');
     try {
       await api<ModelHubView>('/api/model-configure', {
         routerProvider: routerProv,
         routerModel: `${routerProv}/${routerModel}`,
       });
       await refreshView();
-      setRouterErr('');
+      notify('ok', `主控模型已切换为 ${routerProv}/${routerModel}`);
     } catch (e) {
-      setRouterErr(errorText(e));
+      notify('err', errorText(e));
     } finally {
       setRouterBusy(false);
     }
@@ -157,15 +152,15 @@ function ModelsTabPanel() {
   const probeRouter = async () => {
     if (!routerModel) return;
     setRouterBusy(true);
-    setRouterErr('');
     try {
       const res = await api<ModelProbeResult>('/api/model-probe', {
         provider: routerProv,
         model: routerModel,
       });
       setRouterProbe(res);
+      notify(res.ok ? 'ok' : 'err', `${res.provider}/${res.model} ${res.ok ? '连通正常' : '连通失败'} (${res.latencyMs}ms)`);
     } catch (e) {
-      setRouterErr(errorText(e));
+      notify('err', errorText(e));
     } finally {
       setRouterBusy(false);
     }
@@ -173,13 +168,12 @@ function ModelsTabPanel() {
 
   const toggleProvEnabled = async (prov: ModelProviderView, enabled: boolean) => {
     setProvBusy(true);
-    setProvStatus(null);
     try {
       await api<ModelHubView>('/api/model-configure', { providerId: prov.id, enabled });
       await refreshView();
-      setProvStatus({ ok: true, text: enabled ? `已启用「${prov.name}」` : `已禁用「${prov.name}」` });
+      notify('ok', enabled ? `已启用「${prov.name}」` : `已禁用「${prov.name}」`);
     } catch (e) {
-      setProvStatus({ ok: false, text: errorText(e) });
+      notify('err', errorText(e));
     } finally {
       setProvBusy(false);
     }
@@ -189,11 +183,10 @@ function ModelsTabPanel() {
     if (!activeProv) return;
     const baseUrl = baseUrlDraft.trim();
     if (baseUrl && !isSafeHttpUrl(baseUrl)) {
-      setProvStatus({ ok: false, text: 'Base URL 须以 http:// 或 https:// 开头' });
+      notify('err', 'Base URL 须以 http:// 或 https:// 开头');
       return;
     }
     setProvBusy(true);
-    setProvStatus(null);
     try {
       const updated = await api<ModelHubView>('/api/model-fetch', {
         providerId: activeProv.id,
@@ -202,9 +195,9 @@ function ModelsTabPanel() {
       });
       await refreshView();
       const nextProv = updated.providers.find(p => p.id === activeProv.id);
-      setProvStatus({ ok: true, text: `已拉取 ${nextProv?.models.length ?? 0} 款模型` });
+      notify('ok', `已拉取 ${nextProv?.models.length ?? 0} 款模型`);
     } catch (e) {
-      setProvStatus({ ok: false, text: `拉取失败：${errorText(e)}` });
+      notify('err', `拉取失败：${errorText(e)}`);
     } finally {
       setProvBusy(false);
     }
@@ -214,12 +207,11 @@ function ModelsTabPanel() {
     if (!activeProv) return;
     const baseUrl = baseUrlDraft.trim();
     if (baseUrl && !isSafeHttpUrl(baseUrl)) {
-      setProvStatus({ ok: false, text: 'Base URL 须以 http:// 或 https:// 开头' });
+      notify('err', 'Base URL 须以 http:// 或 https:// 开头');
       return;
     }
     const customModels = customModelsDraft.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
     setProvBusy(true);
-    setProvStatus(null);
     setProvProbe(null);
     try {
       if (saveFirst) {
@@ -242,11 +234,15 @@ function ModelsTabPanel() {
           ...(baseUrl ? { baseUrl } : {}),
         });
         setProvProbe(probe);
+        notify(
+          probe.ok ? 'ok' : 'err',
+          `${saveFirst ? '已保存并实测' : '实测'}${probe.ok ? '连通正常' : '失败'} (${probe.latencyMs}ms)`,
+        );
       } else {
-        setProvStatus({ ok: true, text: '已保存提供方配置' });
+        notify('ok', '已保存提供方配置');
       }
     } catch (e) {
-      setProvStatus({ ok: false, text: errorText(e) });
+      notify('err', errorText(e));
     } finally {
       setProvBusy(false);
     }
@@ -255,7 +251,6 @@ function ModelsTabPanel() {
   const savePoolSelection = async () => {
     if (!activeProv) return;
     setProvBusy(true);
-    setProvStatus(null);
     try {
       const selectedModels = [...selectedPoolIds].map(id => ({ id }));
       await api<ModelHubView>('/api/model-configure', {
@@ -264,9 +259,9 @@ function ModelsTabPanel() {
       });
       setPoolDirty(false);
       await refreshView();
-      setProvStatus({ ok: true, text: `已保存调度池模型勾选（${selectedModels.length} 款）` });
+      notify('ok', `已保存调度池模型勾选（${selectedModels.length} 款）`);
     } catch (e) {
-      setProvStatus({ ok: false, text: errorText(e) });
+      notify('err', errorText(e));
     } finally {
       setProvBusy(false);
     }
@@ -279,10 +274,10 @@ function ModelsTabPanel() {
       await api<ModelHubView>('/api/model-configure', { providerId: activeProv.id, clearApiKey: true });
       setApiKeyDraft('');
       await refreshView();
-      setProvStatus({ ok: true, text: `已清除「${activeProv.name}」的已存凭据` });
+      notify('ok', `已清除「${activeProv.name}」的已存凭据`);
       setConfirmClearOpen(false);
     } catch (e) {
-      setProvStatus({ ok: false, text: errorText(e) });
+      notify('err', errorText(e));
     } finally {
       setProvBusy(false);
     }
@@ -293,14 +288,13 @@ function ModelsTabPanel() {
     const providerName = newProvName.trim() || providerId;
     const baseUrl = newProvUrl.trim();
     if (!providerId) {
-      setNewProvErr('请填写提供方 ID（例如 groq）');
+      notify('warn', '请填写提供方 ID（例如 groq）');
       return;
     }
     if (!isSafeHttpUrl(baseUrl)) {
-      setNewProvErr('Base URL 须以 http:// 或 https:// 开头');
+      notify('warn', 'Base URL 须以 http:// 或 https:// 开头');
       return;
     }
-    setNewProvErr('');
     setProvBusy(true);
     try {
       const customModels = newProvModels.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean);
@@ -319,9 +313,9 @@ function ModelsTabPanel() {
       setShowCustomProv(false);
       switchProvider(providerId);
       await refreshView();
-      setProvStatus({ ok: true, text: `已添加提供方「${providerName}」` });
+      notify('ok', `已添加提供方「${providerName}」`);
     } catch (e) {
-      setNewProvErr(errorText(e));
+      notify('err', errorText(e));
     } finally {
       setProvBusy(false);
     }
@@ -399,7 +393,6 @@ function ModelsTabPanel() {
             </Button>
           </div>
 
-          {routerErr && <p className="text-xs text-destructive-foreground">{routerErr}</p>}
           {routerProbe && (
             <div className="rounded-lg border bg-muted/30 p-2.5 text-xs space-y-1">
               <div className="flex items-center gap-2 font-medium">
@@ -437,7 +430,6 @@ function ModelsTabPanel() {
                 <Input size="sm" type="password" placeholder="API Key (可选)" value={newProvKey} onChange={e => setNewProvKey(e.target.value)} />
               </div>
               <Input size="sm" placeholder="初始模型列表（逗号分隔）" value={newProvModels} onChange={e => setNewProvModels(e.target.value)} />
-              {newProvErr && <p className="text-xs text-destructive-foreground">{newProvErr}</p>}
               <div className="flex justify-end gap-2">
                 <Button size="xs" variant="ghost" onClick={() => setShowCustomProv(false)}>取消</Button>
                 <Button size="xs" disabled={disabled || provBusy} onClick={() => void addCustomProvider()}>添加提供方</Button>
@@ -551,11 +543,6 @@ function ModelsTabPanel() {
                 </Button>
               </div>
 
-              {provStatus && (
-                <p className={`text-xs ${provStatus.ok ? 'text-success-foreground' : 'text-destructive-foreground'}`}>
-                  {provStatus.text}
-                </p>
-              )}
               {provProbe && (
                 <div className="rounded border bg-muted/30 p-2 text-xs">
                   <strong>{provProbe.ok ? '✅ 连通正常' : '❌ 失败'}</strong> · {provProbe.latencyMs}ms · {provProbe.ok ? provProbe.reply : provProbe.error}
@@ -629,14 +616,12 @@ function UsageTabPanel() {
   const [rateDraft, setRateDraft] = useState<string>('7.25');
   const [rateDirty, setRateDirty] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
   const seqRef = useRef(0);
 
   const loadUsage = useCallback(async (g: UsageGranularity, anchor?: string) => {
     if (!ready || authExpired) return;
     const seq = ++seqRef.current;
     setLoading(true);
-    setErrorMsg('');
     try {
       const params = new URLSearchParams({
         granularity: g,
@@ -650,7 +635,7 @@ function UsageTabPanel() {
       if (!rateDirty) setRateDraft(String(data.prefs.usdToCnyRate));
     } catch (e) {
       if (seq !== seqRef.current) return;
-      setErrorMsg(errorText(e));
+      notify('err', errorText(e));
     } finally {
       if (seq === seqRef.current) setLoading(false);
     }
@@ -665,15 +650,15 @@ function UsageTabPanel() {
 
   const savePrefs = async (patch: { currency?: UsageCurrency; usdToCnyRate?: number }) => {
     setLoading(true);
-    setErrorMsg('');
     try {
       const updated = await api<UsagePreferences>('/api/usage-prefs', patch);
       setRateDraft(String(updated.usdToCnyRate));
       setRateDirty(false);
       await loadUsage(granularity, anchorDate || undefined);
       await refreshView();
+      notify('ok', '统计偏好已更新');
     } catch (e) {
-      setErrorMsg(errorText(e));
+      notify('err', errorText(e));
       setLoading(false);
     }
   };
@@ -750,7 +735,7 @@ function UsageTabPanel() {
             onClick={() => {
               const rate = Number(rateDraft);
               if (!Number.isFinite(rate) || rate < 0.1 || rate > 100) {
-                setErrorMsg('汇率须为 0.1 ~ 100 之间的数字');
+                notify('warn', '汇率须为 0.1 ~ 100 之间的数字');
                 return;
               }
               void savePrefs({ usdToCnyRate: rate });
@@ -763,12 +748,6 @@ function UsageTabPanel() {
           </Button>
         </div>
       </div>
-
-      {errorMsg && (
-        <Alert variant="error">
-          <AlertDescription className="text-xs">{errorMsg}</AlertDescription>
-        </Alert>
-      )}
 
       {report && (
         <>
@@ -850,7 +829,6 @@ function ServicesTabPanel() {
   const { ready, authExpired, api } = useFriday();
   const [status, setStatus] = useState<SystemGeoStatusView | null>(null);
   const [keyDraft, setKeyDraft] = useState('');
-  const [probe, setProbe] = useState<AmapProbeResultView | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const seqRef = useRef(0);
@@ -862,7 +840,7 @@ function ServicesTabPanel() {
       const res = await api<SystemGeoStatusView>('/api/geo-config');
       if (seq === seqRef.current) setStatus(res);
     } catch (e) {
-      if (seq === seqRef.current) setProbe({ ok: false, message: errorText(e) });
+      if (seq === seqRef.current) notify('err', errorText(e));
     }
   }, [api, authExpired, ready]);
 
@@ -876,9 +854,13 @@ function ServicesTabPanel() {
     setBusy(true);
     try {
       const res = await api<AmapProbeResultView>('/api/geo-probe', keyDraft.trim() ? { amapKey: keyDraft.trim() } : {});
-      setProbe(res);
+      notify(
+        res.ok ? 'ok' : 'err',
+        res.message,
+        res.sampleAddress ? { description: `示例逆地理：${res.sampleAddress}` } : undefined,
+      );
     } catch (e) {
-      setProbe({ ok: false, message: errorText(e) });
+      notify('err', errorText(e));
     } finally {
       setBusy(false);
     }
@@ -891,7 +873,7 @@ function ServicesTabPanel() {
         await handleProbe();
         return;
       }
-      setProbe({ ok: false, message: '请先输入高德「Web服务」API Key 后再保存。' });
+      notify('warn', '请先输入高德「Web服务」API Key 后再保存。');
       return;
     }
     setBusy(true);
@@ -903,9 +885,13 @@ function ServicesTabPanel() {
       setKeyDraft('');
       setStatus(saved);
       const probeRes = await api<AmapProbeResultView>('/api/geo-probe', {});
-      setProbe(probeRes);
+      notify(
+        probeRes.ok ? 'ok' : 'err',
+        probeRes.message,
+        probeRes.sampleAddress ? { description: `示例逆地理：${probeRes.sampleAddress}` } : undefined,
+      );
     } catch (e) {
-      setProbe({ ok: false, message: `${savedOk ? 'Key 已保存，但连通性测试失败' : '保存失败'}：${errorText(e)}` });
+      notify('err', `${savedOk ? 'Key 已保存，但连通性测试失败' : '保存失败'}：${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -918,10 +904,10 @@ function ServicesTabPanel() {
       seqRef.current += 1;
       setKeyDraft('');
       setStatus(saved);
-      setProbe({ ok: true, message: '已清除系统底座保存的高德 API Key。' });
+      notify('ok', '已清除系统底座保存的高德 API Key。');
       setConfirmClearOpen(false);
     } catch (e) {
-      setProbe({ ok: false, message: `清除失败：${errorText(e)}` });
+      notify('err', `清除失败：${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -985,15 +971,6 @@ function ServicesTabPanel() {
               清除 Key
             </Button>
           </div>
-
-          {probe && (
-            <Alert variant={probe.ok ? 'success' : 'error'}>
-              <AlertDescription className="text-xs space-y-1">
-                <div>{probe.ok ? '✅' : '❌'} {probe.message}</div>
-                {probe.sampleAddress && <div className="text-muted-foreground">示例逆地理：{probe.sampleAddress}</div>}
-              </AlertDescription>
-            </Alert>
-          )}
         </CardContent>
       </Card>
 

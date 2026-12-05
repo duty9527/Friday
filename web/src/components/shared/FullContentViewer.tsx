@@ -239,7 +239,7 @@ export function FullContentDialog({
 
           {loadError && (
             <Alert variant="error" className="mt-1">
-              <AlertDescription className="flex items-center justify-between gap-2 text-xs">
+              <AlertDescription className="flex flex-row items-center justify-between gap-2 text-xs">
                 <span>拉取全文失败：{loadError}</span>
                 {activePayload?.loadFull && (
                   <Button size="xs" variant="outline" onClick={() => void handleLoadFull()}>

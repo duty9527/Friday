@@ -12,7 +12,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { TrendLineChart, type TrendPoint } from '@/components/shared/MetricCharts';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -21,6 +20,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useFriday } from '@/lib/friday-store';
+import { notify } from '@/lib/notify';
 
 interface FundHoldingRow {
   code: string;
@@ -174,7 +174,6 @@ export default function FundTrackerSurface() {
   const [selectedNavCode, setSelectedNavCode] = useState<string>('');
   const [typeFilter, setTypeFilter] = useState<'all' | 'stock' | 'fund'>('all');
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
 
   // Edit / Add form
   const [formOpen, setFormOpen] = useState(false);
@@ -217,24 +216,21 @@ export default function FundTrackerSurface() {
       if (authExpired) return;
       const seq = ++seqRef.current;
       if (!opts.quiet) {
-        setStatus({
-          text: opts.mode === 'settle' ? '正在拉取最新正式净值进行结算…' : opts.refresh ? '正在刷新实时估值与行情…' : '正在加载投资看板…',
-          tone: 'warn',
-        });
+        notify('warn', opts.mode === 'settle' ? '正在拉取最新正式净值进行结算…' : opts.refresh ? '正在刷新实时估值与行情…' : '正在加载投资看板…');
       }
       try {
         const res = await runFund<FundDashboardData>('dashboard', { refresh: opts.refresh, mode: opts.mode });
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
         if (!res.ok || !res.data) {
-          if (!opts.quiet) setStatus({ text: res.message || '加载投资看板失败', tone: 'err' });
+          if (!opts.quiet) notify('err', res.message || '加载投资看板失败');
           return;
         }
         setDashboard(res.data);
         setDataMode(opts.nextDataMode ?? (opts.refresh ? (opts.mode === 'settle' ? 'settle' : 'live') : 'cached'));
-        if (!opts.quiet) setStatus({ text: res.message || '数据已更新', tone: 'ok' });
+        if (!opts.quiet) notify('ok', res.message || '数据已更新');
       } catch (err) {
         if (!mountedRef.current || seq !== seqRef.current) return;
-        if (!opts.quiet) setStatus({ text: `加载投资看板失败：${errorText(err)}`, tone: 'err' });
+        if (!opts.quiet) notify('err', `加载投资看板失败：${errorText(err)}`);
       }
     },
     [authExpired, runFund],
@@ -312,14 +308,14 @@ export default function FundTrackerSurface() {
     const name = formName.trim();
     const cost = Number(formCost.trim());
     if (!code || !name || !Number.isFinite(cost) || cost < 0) {
-      setStatus({ text: '请填写有效的标的代码、名称和总成本。', tone: 'warn' });
+      notify('warn', '请填写有效的标的代码、名称和总成本。');
       return;
     }
     let parsedShares: number | undefined;
     if (formShares.trim()) {
       const v = Number(formShares.trim());
       if (!Number.isFinite(v) || v <= 0) {
-        setStatus({ text: '持有份额必须大于 0', tone: 'warn' });
+        notify('warn', '持有份额必须大于 0');
         return;
       }
       parsedShares = v;
@@ -328,7 +324,7 @@ export default function FundTrackerSurface() {
     if (formRatio.trim()) {
       const v = Number(formRatio.trim());
       if (!Number.isFinite(v) || v <= 0 || v > 1) {
-        setStatus({ text: '仓位映射系数应在 (0, 1] 之间', tone: 'warn' });
+        notify('warn', '仓位映射系数应在 (0, 1] 之间');
         return;
       }
       parsedRatio = v;
@@ -337,7 +333,7 @@ export default function FundTrackerSurface() {
     if (formInitNav.trim()) {
       const v = Number(formInitNav.trim());
       if (!Number.isFinite(v) || v <= 0) {
-        setStatus({ text: '建仓基准净值必须大于 0', tone: 'warn' });
+        notify('warn', '建仓基准净值必须大于 0');
         return;
       }
       parsedInitNav = v;
@@ -368,14 +364,14 @@ export default function FundTrackerSurface() {
       const res = await runFund(isEdit ? 'set-holding' : 'add-holding', baseArgs);
       if (!mountedRef.current) return;
       if (!res.ok) {
-        setStatus({ text: res.message || '保存持仓失败', tone: 'err' });
+        notify('err', res.message || '保存持仓失败');
         return;
       }
       resetForm(false);
-      setStatus({ text: res.message || `已保存 ${name} (${code})`, tone: 'ok' });
+      notify('ok', res.message || `已保存 ${name} (${code})`);
       await loadDashboard({ refresh: true, mode: 'status', quiet: true, nextDataMode: 'live' });
     } catch (err) {
-      setStatus({ text: `保存持仓失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `保存持仓失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -389,15 +385,15 @@ export default function FundTrackerSurface() {
       const res = await runFund('remove-holding', { code: removeTarget.code });
       if (!mountedRef.current) return;
       if (!res.ok) {
-        setStatus({ text: res.message || '移除持仓失败', tone: 'err' });
+        notify('err', res.message || '移除持仓失败');
         return;
       }
       if (editOriginalCode === removeTarget.code) resetForm(false);
-      setStatus({ text: res.message || `已移除 ${removeTarget.code}`, tone: 'ok' });
+      notify('ok', res.message || `已移除 ${removeTarget.code}`);
       setRemoveTarget(null);
       await loadDashboard({ refresh: false, mode: 'status', quiet: true, nextDataMode: dataMode });
     } catch (err) {
-      setStatus({ text: `移除持仓失败：${errorText(err)}`, tone: 'err' });
+      notify('err', `移除持仓失败：${errorText(err)}`);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -450,11 +446,6 @@ export default function FundTrackerSurface() {
         </div>
       </div>
 
-      {status && (
-        <Alert variant={status.tone === 'err' ? 'error' : status.tone === 'warn' ? 'warning' : 'success'}>
-          <AlertDescription className="text-xs">{status.text}</AlertDescription>
-        </Alert>
-      )}
 
       {/* Hero Summary */}
       {summary && (
