@@ -1104,7 +1104,11 @@ export async function speakViaXiaoai(greetingText, options = {}) {
   const execFn = options.execSshFn ?? execSshText;
   const payload = JSON.stringify({ text, save: 0 });
   const cmd = `ubus call mibrain text_to_speech ${shellQuote(payload)} >/dev/null 2>&1 || /usr/sbin/tts_play.sh ${shellQuote(text)}`;
-  const res = await execFn(discovered.target, cmd, { timeoutMs: 12_000 });
+  const res = await execFn(discovered.target, cmd, {
+    timeoutMs: 12_000,
+    homeDir: options.homeDir,
+    allowLegacyRsa: true,
+  });
   if (res.code !== 0) {
     return { ok: false, reason: res.stderr.trim() || `exit=${res.code}` };
   }
