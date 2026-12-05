@@ -12,7 +12,8 @@ import {
   signCameraToken,
   verifyCameraToken,
 } from '../src/camera-media.js';
-import { run as runCamera } from '../plugins/camera/index.mjs';
+import { runPlugin } from '../src/plugin.js';
+import { runAction as runCamera } from '../plugins/camera/index.mjs';
 import {
   buildWsseHeader,
   parseDeviceInfoXml,
@@ -323,6 +324,12 @@ test('camera plugin config redaction, dashboard URLs, snapshot & AI analyze', as
     assert.equal(ai.ok, true);
     assert.equal(geminiCalled, true);
     assert.equal(ai.message, '客厅灯光正常，无人移动。');
+
+    // Verify in-process loader via src/plugin.ts (requires runAction export)
+    const viaHost = await runPlugin(home, 'camera', 'dashboard', { live: false }, 10_000);
+    assert.equal(viaHost.ok, true);
+    assert.equal(viaHost.plugin, 'camera');
+    assert.equal((viaHost.data as any).selectedCamera.id, 'living-room');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

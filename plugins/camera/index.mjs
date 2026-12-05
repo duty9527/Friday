@@ -712,13 +712,13 @@ function compactTimestamp(d = new Date()) {
 }
 
 /**
- * Execute a camera plugin action.
+ * Execute a camera plugin action (Friday in-process entrypoint).
  * @param {string} action
  * @param {Record<string, unknown>} [args]
  * @param {import('../_shared/types.d.ts').PluginExecutionContext & Record<string, any>} [deps]
  * @returns {Promise<import('../_shared/types.d.ts').PluginActionResult>}
  */
-export async function run(action = 'dashboard', args = {}, deps = {}) {
+export async function runAction(action = 'dashboard', args = {}, deps = {}) {
   const paths = resolvePluginPaths('camera', deps, { streamSecretPath: 'stream-secret' });
   const fetchFn = deps.fetch ?? globalThis.fetch;
   const nowMs = typeof deps.nowFn === 'function' ? deps.nowFn() : Date.now();
@@ -1082,4 +1082,6 @@ export async function run(action = 'dashboard', args = {}, deps = {}) {
   }
 }
 
-export default { actions: ACTIONS, run };
+export const run = runAction;
+
+export default { actions: ACTIONS, runAction, run };
