@@ -177,6 +177,7 @@ const ACTION_FALLBACK_LABELS: Record<string, string> = {
   privacy: '隐私遮蔽',
   track: '自动跟人',
   features: '内置功能',
+  greeter: '迎宾认人',
 };
 
 const PARAM_KEY_LABELS: Record<string, string> = {
@@ -258,6 +259,10 @@ const PARAM_KEY_LABELS: Record<string, string> = {
   ldc: '畸变矫正',
   timingReboot: '定时重启',
   led: '指示灯',
+  personId: '人物 ID',
+  quietStart: '静默开始',
+  quietEnd: '静默结束',
+  awayResetMinutes: '离开重置(分)',
 };
 
 const PLATFORM_LABELS: Record<string, string> = {

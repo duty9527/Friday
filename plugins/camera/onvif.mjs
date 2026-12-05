@@ -78,13 +78,13 @@ export function buildOnvifEndpoint(cam) {
  * Send an authenticated ONVIF SOAP 1.2 request.
  * @param {{ host: string; onvifPort?: number; username?: string; password?: string }} cam
  * @param {string} bodyXml
- * @param {{ fetchFn?: typeof fetch; timeoutMs?: number; now?: Date }} [options]
+ * @param {{ fetchFn?: typeof fetch; timeoutMs?: number; now?: Date; endpoint?: string }} [options]
  * @returns {Promise<string>}
  */
 export async function callOnvif(cam, bodyXml, options = {}) {
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Number(options.timeoutMs) : DEFAULT_TIMEOUT_MS;
-  const endpoint = buildOnvifEndpoint(cam);
+  const endpoint = options.endpoint || buildOnvifEndpoint(cam);
   const wsse = buildWsseHeader(cam.username || 'admin', cam.password || '', options.now);
   const soap = `<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
@@ -395,4 +395,70 @@ export async function syncCameraTime(cam, nowDate = new Date(), options = {}) {
   </SetSystemDateAndTime>`;
   await callOnvif(cam, body, options);
   return { syncedAtIso: nowDate.toISOString(), timeZone: 'CST-8' };
+}
+
+/**
+ * Create an ONVIF PullPoint event subscription and return the subscription URL.
+ * @param {{ host: string; onvifPort?: number; username?: string; password?: string }} cam
+ * @param {{ terminationTime?: string; fetchFn?: typeof fetch; timeoutMs?: number }} [options]
+ * @returns {Promise<string>}
+ */
+export async function createPullPointSubscription(cam, options = {}) {
+  const term = options.terminationTime || 'PT120S';
+  const xml = await callOnvif(
+    cam,
+    `<CreatePullPointSubscription xmlns="http://www.onvif.org/ver10/events/wsdl"><InitialTerminationTime>${escapeXml(term)}</InitialTerminationTime></CreatePullPointSubscription>`,
+    options,
+  );
+  const addr = xmlText(xml, 'Address');
+  if (!addr) throw new Error('ONVIF PullPoint did not return Address');
+  return addr;
+}
+
+/**
+ * Pull pending ONVIF events from a PullPoint subscription URL.
+ * @param {{ host: string; onvifPort?: number; username?: string; password?: string }} cam
+ * @param {string} pullUrl
+ * @param {{ timeoutSec?: number; limit?: number; fetchFn?: typeof fetch }} [options]
+ * @returns {Promise<{ hasActivity: boolean; topics: string[]; rawCount: number }>}
+ */
+export async function pullMessages(cam, pullUrl, options = {}) {
+  const timeoutSec = Math.max(1, Math.min(25, Math.round(Number(options.timeoutSec ?? 8))));
+  const limit = Math.max(1, Math.min(50, Math.round(Number(options.limit ?? 10))));
+  const xml = await callOnvif(
+    cam,
+    `<PullMessages xmlns="http://www.onvif.org/ver10/events/wsdl"><Timeout>PT${timeoutSec}S</Timeout><MessageLimit>${limit}</MessageLimit></PullMessages>`,
+    {
+      fetchFn: options.fetchFn,
+      timeoutMs: (timeoutSec + 5) * 1000,
+      endpoint: pullUrl,
+    },
+  );
+  const topics = [];
+  const topicRe = /<(?:[\w-]+:)?Topic\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?Topic>/gi;
+  let m;
+  while ((m = topicRe.exec(xml)) !== null) {
+    topics.push(m[1].trim());
+  }
+  const hasTrue = /Value=["'](?:true|1)["']/i.test(xml) || />(?:true|1)</i.test(xml);
+  const hasMotionOrPeople = topics.some(t => /Motion|People|Human|CellMotion|RuleEngine|VideoSource/i.test(t));
+  return {
+    hasActivity: topics.length > 0 && (hasTrue || hasMotionOrPeople),
+    topics,
+    rawCount: topics.length,
+  };
+}
+
+/**
+ * Unsubscribe an ONVIF PullPoint subscription (best effort).
+ * @param {{ host: string; onvifPort?: number; username?: string; password?: string }} cam
+ * @param {string} pullUrl
+ * @param {{ fetchFn?: typeof fetch; timeoutMs?: number }} [options]
+ */
+export async function unsubscribePullPoint(cam, pullUrl, options = {}) {
+  await callOnvif(cam, '<Unsubscribe xmlns="http://docs.oasis-open.org/wsn/b-2"/>', {
+    fetchFn: options.fetchFn,
+    timeoutMs: options.timeoutMs ?? 2500,
+    endpoint: pullUrl,
+  });
 }

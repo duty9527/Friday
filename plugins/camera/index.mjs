@@ -48,6 +48,22 @@ import {
   setDeviceFeatures,
   setPrivacyMask,
 } from './slp.mjs';
+import {
+  computeEligiblePeople,
+  DEFAULT_GREETER_CONFIG,
+  deletePersonRef,
+  expressViaCs80,
+  identifyAndComposeGreeting,
+  listPersonRefs,
+  loadGreeterState,
+  localDateKey,
+  normalizeGreeterConfig,
+  normalizeGreeterPerson,
+  resizeJpegForRef,
+  saveGreeterState,
+  savePersonRef,
+  speakViaXiaoai,
+} from './greeter.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -61,6 +77,7 @@ export const ACTIONS = [
   'privacy',
   'track',
   'features',
+  'greeter',
   'recordings',
   'archive',
   'delete-saved',
@@ -85,6 +102,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   visionModel: 'gemini-3.8-flash',
   defaultCameraId: '',
   cameras: [],
+  greeter: DEFAULT_GREETER_CONFIG,
 });
 
 /**
@@ -250,6 +268,7 @@ export function loadCameraConfig(paths) {
     visionModel: String(raw.visionModel || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash',
     defaultCameraId,
     cameras,
+    greeter: normalizeGreeterConfig(raw.greeter),
   };
 }
 
@@ -267,6 +286,7 @@ function configToPersistable(cfg) {
     visionModel: cfg.visionModel,
     defaultCameraId: cfg.defaultCameraId,
     cameras: cfg.cameras,
+    greeter: cfg.greeter,
   };
 }
 
@@ -283,6 +303,63 @@ function sanitizeConfigForView(cfg) {
     visionModel: cfg.visionModel,
     defaultCameraId: cfg.defaultCameraId,
     cameras: cfg.cameras.map(sanitizeCameraForView),
+    greeter: cfg.greeter,
+  };
+}
+
+/**
+ * Build greeter status payload with signed reference thumbnails.
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ * @param {import('../_shared/types.d.ts').PluginPaths} paths
+ * @param {string} secret
+ * @param {number} nowSec
+ * @param {number} nowMs
+ */
+function buildGreeterView(cfg, paths, secret, nowSec, nowMs) {
+  const gCfg = cfg.greeter;
+  const state = loadGreeterState(paths.pluginDataDir);
+  const today = localDateKey(new Date(nowMs));
+  /** @type {Record<string, number>} */
+  const refCounts = {};
+
+  const people = gCfg.people.map(person => {
+    const refs = listPersonRefs(paths.pluginDataDir, person.id).map(ref => ({
+      filename: ref.filename,
+      sizeBytes: ref.sizeBytes,
+      mtimeMs: ref.mtimeMs,
+      thumbUrl: signCameraMediaUrl(
+        `/media/camera/ref/${person.id}/${ref.filename}`,
+        secret,
+        `ref:${person.id}:${ref.filename}`,
+        nowSec,
+      ),
+    }));
+    refCounts[person.id] = refs.length;
+    const ps = state.people[person.id] ?? { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+    return {
+      ...person,
+      refs,
+      greetedToday: ps.lastGreetedDate === today,
+      lastSeenAt: ps.lastSeenAt || null,
+      lastGreetedAt: ps.lastGreetedAt || null,
+      lastGreetedDate: ps.lastGreetedDate || '',
+      armed: ps.armed,
+    };
+  });
+
+  const eligible = computeEligiblePeople(gCfg, state, refCounts, new Date(nowMs)).map(p => ({
+    id: p.id,
+    name: p.name,
+    reason: p.reason,
+  }));
+
+  return {
+    config: gCfg,
+    lastMotionAt: state.lastMotionAt || null,
+    lastCheckAt: state.lastCheckAt || null,
+    lastEvent: state.lastEvent,
+    eligibleNow: eligible,
+    people,
   };
 }
 
@@ -873,6 +950,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         features,
         go2rtc,
         recorder: recorderStatus,
+        greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
         storage: {
           storageDir: overview.storageDir,
           rawBytes: overview.rawBytes,
@@ -1149,6 +1227,208 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         };
       }
       return failure('未知 features 操作', `不支持 op=${op}`);
+    }
+
+    if (action === 'greeter') {
+      const secret = ensureStreamSecretSync(paths.pluginDataDir);
+      const op = String(args?.op ?? 'status').trim().toLowerCase();
+
+      if (op === 'status') {
+        const view = buildGreeterView(cfg, paths, secret, nowSec, nowMs);
+        const refTotal = view.people.reduce((sum, p) => sum + p.refs.length, 0);
+        return success(
+          '迎宾认人状态',
+          `迎宾${view.config.enabled ? '已开启' : '已关闭'}｜已配置 ${view.people.length} 人，共 ${refTotal} 张参考照`,
+          { greeter: view },
+        );
+      }
+
+      if (op === 'config') {
+        const updated = await withFileLock(paths.configPath, async () => {
+          const current = loadCameraConfig(paths);
+          const merged = normalizeGreeterConfig({
+            ...current.greeter,
+            ...(args?.enabled !== undefined ? { enabled: Boolean(args.enabled) } : {}),
+            ...(args?.cameraId !== undefined ? { cameraId: String(args.cameraId) } : {}),
+            ...(args?.quietStart !== undefined ? { quietStart: String(args.quietStart) } : {}),
+            ...(args?.quietEnd !== undefined ? { quietEnd: String(args.quietEnd) } : {}),
+            ...(args?.awayResetMinutes !== undefined ? { awayResetMinutes: args.awayResetMinutes } : {}),
+            ...(args?.verifyCooldownSec !== undefined ? { verifyCooldownSec: args.verifyCooldownSec } : {}),
+            ...(args?.minConfidence !== undefined ? { minConfidence: args.minConfidence } : {}),
+            ...(args?.xiaoaiEnabled !== undefined ? { xiaoaiEnabled: Boolean(args.xiaoaiEnabled) } : {}),
+            ...(args?.cs80Enabled !== undefined ? { cs80Enabled: Boolean(args.cs80Enabled) } : {}),
+          });
+          current.greeter = merged;
+          writeConfig(paths.configPath, configToPersistable(current));
+          return current;
+        });
+        return success('迎宾策略已保存', `迎宾${updated.greeter.enabled ? '已开启' : '已关闭'}`, {
+          greeter: buildGreeterView(updated, paths, secret, nowSec, nowMs),
+        });
+      }
+
+      if (op === 'upsert-person') {
+        const personPayload = /** @type {Record<string, any>} */ (
+          args?.person && typeof args.person === 'object' ? args.person : args
+        );
+        const updated = await withFileLock(paths.configPath, async () => {
+          const current = loadCameraConfig(paths);
+          const nextPerson = normalizeGreeterPerson(personPayload);
+          const idx = current.greeter.people.findIndex(p => p.id === nextPerson.id);
+          if (idx >= 0) current.greeter.people[idx] = nextPerson;
+          else current.greeter.people.push(nextPerson);
+          writeConfig(paths.configPath, configToPersistable(current));
+          return current;
+        });
+        return success('人物档案已保存', `已更新人物「${String(personPayload.name || personPayload.id)}」`, {
+          greeter: buildGreeterView(updated, paths, secret, nowSec, nowMs),
+        });
+      }
+
+      if (op === 'remove-person') {
+        const personId = String(args?.personId ?? args?.id ?? '').trim().toLowerCase();
+        const updated = await withFileLock(paths.configPath, async () => {
+          const current = loadCameraConfig(paths);
+          const before = current.greeter.people.length;
+          current.greeter.people = current.greeter.people.filter(p => p.id !== personId);
+          if (current.greeter.people.length === before) {
+            throw new Error(`未找到人物档案: ${personId}`);
+          }
+          writeConfig(paths.configPath, configToPersistable(current));
+          return current;
+        });
+        return success('人物档案已删除', `已移除人物 ${personId}`, {
+          greeter: buildGreeterView(updated, paths, secret, nowSec, nowMs),
+        });
+      }
+
+      if (op === 'enroll-current') {
+        const personId = String(args?.personId ?? args?.id ?? '').trim().toLowerCase();
+        const person = cfg.greeter.people.find(p => p.id === personId);
+        if (!person) return failure('人物不存在', `未找到人物 ID "${personId}"`);
+        const { bytes } = await captureJpegBytes(cam, cfg, 'main', fetchFn);
+        const resized = await resizeJpegForRef(bytes, 1280);
+        const savedRef = savePersonRef(paths.pluginDataDir, person.id, resized, 'cam');
+        return success('参考照录入成功', `已从当前画面为「${person.name}」保存参考照 ${savedRef.filename}`, {
+          savedRef: { personId: savedRef.personId, filename: savedRef.filename, sizeBytes: savedRef.sizeBytes },
+          greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+        });
+      }
+
+      if (op === 'delete-ref') {
+        const personId = String(args?.personId ?? '').trim().toLowerCase();
+        const filename = String(args?.filename ?? '').trim();
+        deletePersonRef(paths.pluginDataDir, personId, filename);
+        return success('已删除参考照', `已删除 ${personId}/${filename}`, {
+          greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+        });
+      }
+
+      if (op === 'rearm') {
+        const personId = String(args?.personId ?? '').trim().toLowerCase();
+        const st = loadGreeterState(paths.pluginDataDir);
+        if (personId) {
+          st.people[personId] = { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+        } else {
+          st.lastMotionAt = 0;
+          for (const p of cfg.greeter.people) {
+            st.people[p.id] = { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+          }
+        }
+        saveGreeterState(paths.pluginDataDir, st);
+        return success('已重置迎宾状态', personId ? `已重置 ${personId} 今日问候状态` : '已重置全部人物今日问候状态', {
+          greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+        });
+      }
+
+      if (op === 'test') {
+        const creds = resolveVisionCredentials(args, paths, deps);
+        if (!creds) return failure('视觉凭据缺失', '未找到 Gemini API 凭据，无法执行认人识别。');
+
+        const peopleWithRefs = cfg.greeter.people
+          .filter(p => p.enabled)
+          .map(p => {
+            const refs = listPersonRefs(paths.pluginDataDir, p.id).map(r => ({
+              mime: r.mime,
+              bytes: readFileSync(r.fullPath),
+            }));
+            return { id: p.id, name: p.name, role: p.role, reason: 'manual_test', refs };
+          })
+          .filter(p => p.refs.length > 0);
+
+        if (peopleWithRefs.length === 0) {
+          return failure('尚无参考照', '请先为「老板」或「郭蛋蛋」录入至少一张参考照后再测试认人。');
+        }
+
+        const { bytes } = await captureJpegBytes(cam, cfg, 'main', fetchFn);
+        const currentJpeg = await resizeJpegForRef(bytes, 1280);
+        const model = String(args?.model || cfg.visionModel || 'gemini-3.8-flash').trim();
+        const vision = await identifyAndComposeGreeting({
+          apiKey: creds.apiKey,
+          baseUrl: creds.baseUrl,
+          model,
+          currentJpeg,
+          peopleWithRefs,
+          nowDate: new Date(nowMs),
+          minConfidence: cfg.greeter.minConfidence,
+          fetchFn,
+        });
+
+        let xiaoaiResult = null;
+        let cs80Result = null;
+        const dryRun = Boolean(args?.dryRun);
+        if (vision.matched.length > 0 && vision.greeting && !dryRun) {
+          [xiaoaiResult, cs80Result] = await Promise.all([
+            cfg.greeter.xiaoaiEnabled
+              ? speakViaXiaoai(vision.greeting, { homeDir: paths.homeDir, env })
+              : Promise.resolve(null),
+            cfg.greeter.cs80Enabled
+              ? expressViaCs80(vision.greeting, { fetchFn })
+              : Promise.resolve(null),
+          ]);
+        }
+
+        const st = loadGreeterState(paths.pluginDataDir);
+        const today = localDateKey(new Date(nowMs));
+        st.lastCheckAt = nowMs;
+        if (vision.matched.length > 0) {
+          st.lastMotionAt = nowMs;
+          for (const m of vision.matched) {
+            st.people[m.id] = {
+              lastSeenAt: nowMs,
+              lastGreetedAt: dryRun ? (st.people[m.id]?.lastGreetedAt ?? 0) : nowMs,
+              lastGreetedDate: dryRun ? (st.people[m.id]?.lastGreetedDate ?? '') : today,
+              armed: dryRun ? (st.people[m.id]?.armed ?? true) : false,
+            };
+          }
+        }
+        st.lastEvent = {
+          at: nowMs,
+          mode: 'test',
+          matched: vision.matched,
+          greeting: vision.greeting,
+          xiaoaiResult,
+          cs80Result,
+        };
+        saveGreeterState(paths.pluginDataDir, st);
+
+        const names = vision.matched
+          .map(m => cfg.greeter.people.find(p => p.id === m.id)?.name || m.id)
+          .join('、');
+        const msg = vision.matched.length > 0
+          ? `认出：${names}｜${dryRun ? '试运行未播报' : '已播报'}：「${vision.greeting}」`
+          : '当前画面未匹配到已录入人员（老板/郭蛋蛋）';
+
+        return success('认人迎宾测试完成', msg, {
+          ...vision,
+          dryRun,
+          xiaoaiResult,
+          cs80Result,
+          greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+        });
+      }
+
+      return failure('未知 greeter 操作', `不支持 op=${op}`);
     }
 
     return failure('未知动作', `camera 插件不支持动作: ${action}`);

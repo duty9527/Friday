@@ -1,12 +1,37 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { resolvePluginPaths, writeJsonAtomic } from '../plugins/_shared/config-store.mjs';
-import { buildRtspUrl, loadCameraConfig, sanitizeCameraError } from '../plugins/camera/index.mjs';
-import { syncCameraTime } from '../plugins/camera/onvif.mjs';
+import {
+  buildRtspUrl,
+  loadCameraConfig,
+  resolveVisionCredentials,
+  sanitizeCameraError,
+} from '../plugins/camera/index.mjs';
+import {
+  computeEligiblePeople,
+  computeGridDiff,
+  computeLumaGridFromJpeg,
+  expressViaCs80,
+  identifyAndComposeGreeting,
+  isWithinQuietHours,
+  listPersonRefs,
+  loadGreeterState,
+  localDateKey,
+  resizeJpegForRef,
+  saveGreeterState,
+  speakViaXiaoai,
+} from '../plugins/camera/greeter.mjs';
+import {
+  createPullPointSubscription,
+  pullMessages,
+  syncCameraTime,
+  unsubscribePullPoint,
+} from '../plugins/camera/onvif.mjs';
 import { enforceDiskQuota, getStorageOverview } from '../plugins/camera/recordings.mjs';
+import { getDeviceFeatures } from '../plugins/camera/slp.mjs';
 
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
 const NTP_INTERVAL_MS = 6 * 3600 * 1000;
@@ -309,6 +334,205 @@ async function main() {
   reconcileWorkers();
   await syncAllCameraClocks();
   writeStatus();
+
+  // Background multi-person greeter watcher (ONVIF PullPoint + lightweight luma diff)
+  let greeterBusy = false;
+  let lastMotionPersistAt = 0;
+  /** @type {Buffer | null} */
+  let prevLumaGrid = null;
+
+  function pickGreeterCamera() {
+    const reqId = cfg.greeter?.cameraId || cfg.defaultCameraId;
+    return (reqId ? cfg.cameras.find(c => c.id === reqId && c.enabled) : undefined)
+      ?? cfg.cameras.find(c => c.enabled);
+  }
+
+  function collectGreeterRefs() {
+    /** @type {Record<string, number>} */
+    const refCounts = {};
+    /** @type {Array<{ id: string; name: string; role: string; refs: Array<{ mime: string; bytes: Buffer }> }>} */
+    const peopleWithRefs = [];
+    for (const p of cfg.greeter?.people ?? []) {
+      if (!p.enabled) continue;
+      let refs = [];
+      try {
+        refs = listPersonRefs(paths.pluginDataDir, p.id).map(r => ({
+          mime: r.mime,
+          bytes: readFileSync(r.fullPath),
+        }));
+      } catch {
+        refs = [];
+      }
+      refCounts[p.id] = refs.length;
+      if (refs.length > 0) {
+        peopleWithRefs.push({ id: p.id, name: p.name, role: p.role, refs });
+      }
+    }
+    return { refCounts, peopleWithRefs };
+  }
+
+  async function handleGreeterTrigger(source) {
+    if (stopping || greeterBusy || !cfg.greeter?.enabled) return;
+    const cam = pickGreeterCamera();
+    if (!cam) return;
+
+    const { refCounts, peopleWithRefs } = collectGreeterRefs();
+    if (peopleWithRefs.length === 0) return;
+
+    greeterBusy = true;
+    try {
+      const nowMs = Date.now();
+      const nowDate = new Date(nowMs);
+      const state = loadGreeterState(paths.pluginDataDir);
+      const eligible = computeEligiblePeople(cfg.greeter, state, refCounts, nowDate);
+      state.lastMotionAt = nowMs;
+
+      const quiet = isWithinQuietHours(nowDate, cfg.greeter.quietStart, cfg.greeter.quietEnd);
+      const cooldownMs = Math.max(15, Number(cfg.greeter.verifyCooldownSec ?? 120)) * 1000;
+      const inCooldown = state.lastCheckAt > 0 && nowMs - state.lastCheckAt < cooldownMs;
+
+      if (quiet || inCooldown || eligible.length === 0) {
+        if (nowMs - lastMotionPersistAt >= 30_000) {
+          lastMotionPersistAt = nowMs;
+          saveGreeterState(paths.pluginDataDir, state);
+        }
+        return;
+      }
+
+      const features = await getDeviceFeatures(cam, { timeoutMs: 2500 }).catch(() => null);
+      if (features?.privacy === true) {
+        return;
+      }
+
+      const creds = resolveVisionCredentials({}, paths, {});
+      if (!creds) return;
+
+      const frameRes = await fetch(
+        `${cfg.go2rtcUrl}/api/frame.jpeg?src=${encodeURIComponent(`${cam.id}_main`)}`,
+        { signal: AbortSignal.timeout(6000) },
+      );
+      if (!frameRes.ok) return;
+      const rawJpeg = Buffer.from(await frameRes.arrayBuffer());
+      if (rawJpeg.length < 512) return;
+      const currentJpeg = await resizeJpegForRef(rawJpeg, 1280);
+
+      const eligibleMap = new Map(eligible.map(e => [e.id, e]));
+      const candidates = peopleWithRefs
+        .filter(p => eligibleMap.has(p.id))
+        .map(p => ({ ...p, reason: eligibleMap.get(p.id)?.reason || 'armed' }));
+      if (candidates.length === 0) return;
+
+      state.lastCheckAt = nowMs;
+      const vision = await identifyAndComposeGreeting({
+        apiKey: creds.apiKey,
+        baseUrl: creds.baseUrl,
+        model: cfg.visionModel || 'gemini-3.8-flash',
+        currentJpeg,
+        peopleWithRefs: candidates,
+        nowDate,
+        minConfidence: cfg.greeter.minConfidence,
+      });
+
+      if (vision.matched.length > 0 && vision.greeting) {
+        const today = localDateKey(nowDate);
+        for (const m of vision.matched) {
+          state.people[m.id] = {
+            lastSeenAt: nowMs,
+            lastGreetedAt: nowMs,
+            lastGreetedDate: today,
+            armed: false,
+          };
+        }
+        const [xiaoaiResult, cs80Result] = await Promise.all([
+          cfg.greeter.xiaoaiEnabled
+            ? speakViaXiaoai(vision.greeting, { homeDir: paths.homeDir })
+            : Promise.resolve(null),
+          cfg.greeter.cs80Enabled
+            ? expressViaCs80(vision.greeting)
+            : Promise.resolve(null),
+        ]);
+        state.lastEvent = {
+          at: nowMs,
+          mode: 'auto',
+          trigger: source,
+          matched: vision.matched,
+          greeting: vision.greeting,
+          xiaoaiResult,
+          cs80Result,
+        };
+        console.log(`[camera-greeter] (${source}) greeted: ${vision.greeting}`);
+      }
+      lastMotionPersistAt = nowMs;
+      saveGreeterState(paths.pluginDataDir, state);
+    } catch (err) {
+      console.warn(`[camera-greeter] trigger error (${source}):`, sanitizeCameraError(err, cfg.cameras));
+    } finally {
+      greeterBusy = false;
+    }
+  }
+
+  // Loop A: ONVIF PullPoint event listener (zero CPU idle wait)
+  void (async () => {
+    let activePullUrl = '';
+    let activeCamHost = '';
+    while (!stopping) {
+      const cam = pickGreeterCamera();
+      const { peopleWithRefs } = collectGreeterRefs();
+      if (!cfg.greeter?.enabled || !cam || peopleWithRefs.length === 0) {
+        if (activePullUrl) {
+          await unsubscribePullPoint(cam ?? { host: activeCamHost }, activePullUrl).catch(() => {});
+          activePullUrl = '';
+        }
+        await new Promise(r => setTimeout(r, 10_000));
+        continue;
+      }
+      try {
+        if (!activePullUrl || activeCamHost !== cam.host) {
+          activePullUrl = await createPullPointSubscription(cam, { terminationTime: 'PT120S', timeoutMs: 5000 });
+          activeCamHost = cam.host;
+        }
+        const events = await pullMessages(cam, activePullUrl, { timeoutSec: 8, limit: 10 });
+        if (events.hasActivity) {
+          await handleGreeterTrigger('onvif');
+        }
+      } catch {
+        activePullUrl = '';
+        await new Promise(r => setTimeout(r, 5000));
+      }
+    }
+  })();
+
+  // Loop B: 8s lightweight luma-diff fallback via local go2rtc sub stream
+  const lumaTimer = setInterval(() => {
+    if (stopping || greeterBusy || !cfg.greeter?.enabled) return;
+    const cam = pickGreeterCamera();
+    if (!cam) return;
+    const { peopleWithRefs } = collectGreeterRefs();
+    if (peopleWithRefs.length === 0) {
+      prevLumaGrid = null;
+      return;
+    }
+    void (async () => {
+      try {
+        const res = await fetch(
+          `${cfg.go2rtcUrl}/api/frame.jpeg?src=${encodeURIComponent(`${cam.id}_sub`)}`,
+          { signal: AbortSignal.timeout(4000) },
+        );
+        if (!res.ok) return;
+        const buf = Buffer.from(await res.arrayBuffer());
+        const grid = await computeLumaGridFromJpeg(buf);
+        if (!grid) return;
+        const diff = prevLumaGrid ? computeGridDiff(prevLumaGrid, grid) : 0;
+        prevLumaGrid = grid;
+        if (diff >= 6.5) {
+          await handleGreeterTrigger('luma');
+        }
+      } catch {
+        /* ignore transient hub grab errors */
+      }
+    })();
+  }, 8_000);
+  lumaTimer.unref?.();
 
   // Periodic maintenance: ensure date directories, check config reload, run disk quota
   const tickTimer = setInterval(() => {

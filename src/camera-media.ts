@@ -1,19 +1,24 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { basename, join, resolve, sep } from 'node:path';
+import { basename, extname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { resolvePluginDataDir } from './paths.js';
 
 const SECRET_HEX_RE = /^[a-f0-9]{64}$/i;
 const CAM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const PERSON_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const RAW_REL_RE = /^\d{4}-\d{2}-\d{2}\/\d{2}-\d{2}-\d{2}\.mp4$/;
 const SAVED_REL_RE = /^[A-Za-z0-9._-]{1,120}\.mp4$/;
+const REF_FILE_RE = /^[A-Za-z0-9._-]{1,120}\.(?:jpg|jpeg|png|webp)$/i;
 const LIVE_PATH_RE = /^\/media\/camera\/live\/([a-z0-9][a-z0-9_-]{0,31})\/(sub|main)\.mp4$/;
 const SNAPSHOT_PATH_RE = /^\/media\/camera\/snapshot\/([a-z0-9][a-z0-9_-]{0,31})\.jpg$/;
 const RECORDING_PATH_RE = /^\/media\/camera\/recording\/([a-z0-9][a-z0-9_-]{0,31})\/(raw|saved)\/(.+)$/;
+const REF_PATH_RE = /^\/media\/camera\/ref\/([a-z0-9][a-z0-9_-]{0,31})\/([A-Za-z0-9._-]{1,120}\.(?:jpg|jpeg|png|webp))$/i;
+const MAX_REF_UPLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_REFS_PER_PERSON = 3;
 
 const DEFAULT_GO2RTC_URL = 'http://127.0.0.1:1984';
 
@@ -461,5 +466,168 @@ export async function serveCameraMedia(
     return;
   }
 
+  const refMatch = REF_PATH_RE.exec(url.pathname);
+  if (refMatch) {
+    const personId = refMatch[1]!;
+    const filename = refMatch[2]!;
+    await servePersonRefImage(home, incoming, response, url, personId, filename);
+    return;
+  }
+
   throw new CameraMediaError(404, 'Not found');
+}
+
+function detectRefImageType(buf: Buffer): { mime: string; ext: '.jpg' | '.png' | '.webp' } | null {
+  if (buf.length < 16) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { mime: 'image/jpeg', ext: '.jpg' };
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return { mime: 'image/png', ext: '.png' };
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { mime: 'image/webp', ext: '.webp' };
+  }
+  return null;
+}
+
+async function servePersonRefImage(
+  home: string,
+  incoming: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+  personId: string,
+  filename: string,
+): Promise<void> {
+  if (!PERSON_ID_RE.test(personId) || !REF_FILE_RE.test(filename)) {
+    throw new CameraMediaError(400, 'Invalid reference image path');
+  }
+  await requireValidToken(home, url, `ref:${personId}:${filename}`);
+
+  const personDir = resolve(resolvePluginDataDir(home, 'camera'), 'person-refs', personId);
+  const candidate = resolve(personDir, filename);
+  let rootReal: string;
+  let fileReal: string;
+  try {
+    [rootReal, fileReal] = await Promise.all([realpath(personDir), realpath(candidate)]);
+  } catch {
+    throw new CameraMediaError(404, 'Reference image not found');
+  }
+  if (!isPathInside(rootReal, fileReal)) {
+    throw new CameraMediaError(403, 'Reference image path outside allowed directory');
+  }
+
+  const info = await lstat(fileReal).catch(() => null);
+  if (!info || !info.isFile() || info.isSymbolicLink()) {
+    throw new CameraMediaError(404, 'Reference image not found');
+  }
+
+  const ext = extname(fileReal).toLowerCase();
+  const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+  const bytes = await readFile(fileReal);
+  response.writeHead(200, {
+    'content-type': mime,
+    'content-length': String(bytes.length),
+    'cache-control': 'private, max-age=300',
+    'cross-origin-resource-policy': 'same-origin',
+    'x-content-type-options': 'nosniff',
+  });
+  if ((incoming.method ?? 'GET') === 'HEAD') {
+    response.end();
+    return;
+  }
+  response.end(bytes);
+}
+
+export async function handleCameraRefUpload(
+  home: string,
+  incoming: IncomingMessage,
+): Promise<{ personId: string; filename: string; mime: string; sizeBytes: number }> {
+  const rawPersonId = incoming.headers['x-camera-person-id'];
+  const personId = ((Array.isArray(rawPersonId) ? rawPersonId[0] : rawPersonId) ?? '').trim().toLowerCase();
+  if (!PERSON_ID_RE.test(personId)) {
+    throw new CameraMediaError(400, 'Invalid x-camera-person-id header');
+  }
+
+  const contentLength = Number(incoming.headers['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > MAX_REF_UPLOAD_BYTES) {
+    throw new CameraMediaError(413, 'Reference image exceeds 8 MiB limit');
+  }
+
+  const bytes = await new Promise<Buffer>((resolveBytes, rejectBytes) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const timer = setTimeout(() => {
+      cleanup();
+      incoming.pause();
+      rejectBytes(new CameraMediaError(408, 'Upload timed out'));
+    }, 30_000);
+    timer.unref?.();
+    const cleanup = () => {
+      clearTimeout(timer);
+      incoming.off('data', onData);
+      incoming.off('end', onEnd);
+      incoming.off('error', onError);
+      incoming.off('aborted', onAborted);
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      rejectBytes(err);
+    };
+    const onAborted = () => onError(new CameraMediaError(400, 'Upload aborted'));
+    const onEnd = () => {
+      cleanup();
+      resolveBytes(Buffer.concat(chunks));
+    };
+    const onData = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_REF_UPLOAD_BYTES) {
+        cleanup();
+        incoming.pause();
+        rejectBytes(new CameraMediaError(413, 'Reference image exceeds 8 MiB limit'));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    incoming.on('data', onData);
+    incoming.once('end', onEnd);
+    incoming.once('error', onError);
+    incoming.once('aborted', onAborted);
+  });
+
+  if (bytes.length < 32) {
+    throw new CameraMediaError(400, 'Uploaded image is empty or invalid');
+  }
+  const detected = detectRefImageType(bytes);
+  if (!detected) {
+    throw new CameraMediaError(415, 'Only JPG, PNG, and WebP images are supported');
+  }
+
+  const dataDir = resolvePluginDataDir(home, 'camera');
+  const refsRoot = resolve(dataDir, 'person-refs');
+  const personDir = resolve(refsRoot, personId);
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  await mkdir(refsRoot, { recursive: true, mode: 0o700 });
+  await mkdir(personDir, { recursive: true, mode: 0o700 });
+
+  const existing = (await readdir(personDir).catch(() => []))
+    .filter(name => REF_FILE_RE.test(name));
+  if (existing.length >= MAX_REFS_PER_PERSON) {
+    throw new CameraMediaError(409, `每人最多保留 ${MAX_REFS_PER_PERSON} 张参考照，请先删除旧照片`);
+  }
+
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  let filename = `ref-${stamp}${detected.ext}`;
+  let suffix = 1;
+  while (existsSync(join(personDir, filename)) && suffix < 50) {
+    filename = `ref-${stamp}-${suffix}${detected.ext}`;
+    suffix += 1;
+  }
+
+  const destPath = join(personDir, filename);
+  await writeFile(destPath, bytes, { mode: 0o600 });
+  return {
+    personId,
+    filename,
+    mime: detected.mime,
+    sizeBytes: bytes.length,
+  };
 }

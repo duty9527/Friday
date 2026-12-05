@@ -34,6 +34,13 @@ import {
   setDeviceFeatures,
   setPrivacyMask,
 } from '../plugins/camera/slp.mjs';
+import {
+  computeEligiblePeople,
+  isWithinQuietHours,
+  localDateKey,
+  normalizeGreeterConfig,
+  parseGreeterVisionJson,
+} from '../plugins/camera/greeter.mjs';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -428,6 +435,131 @@ test('TP-LINK SLP encoding, features get/set, and plugin privacy/track/features 
     assert.equal(fRes.ok, true);
     assert.equal((fRes.data as any).features.privacy, false);
     assert.equal((fRes.data as any).features.led, false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('greeter quiet hours, away reset, multi-person eligibility, and JSON parser', () => {
+  assert.equal(isWithinQuietHours(new Date(2026, 11, 5, 23, 30), '23:30', '07:00'), true);
+  assert.equal(isWithinQuietHours(new Date(2026, 11, 6, 3, 15), '23:30', '07:00'), true);
+  assert.equal(isWithinQuietHours(new Date(2026, 11, 6, 7, 0), '23:30', '07:00'), false);
+  assert.equal(isWithinQuietHours(new Date(2026, 11, 6, 12, 0), '23:30', '07:00'), false);
+
+  const cfg = normalizeGreeterConfig(undefined);
+  assert.deepEqual(cfg.people.map(p => [p.id, p.name]), [['boss', '老板'], ['guodandan', '郭蛋蛋']]);
+
+  const now = new Date(2026, 11, 6, 10, 0);
+  const today = localDateKey(now);
+  const state = {
+    lastMotionAt: now.getTime() - 10 * 60_000,
+    lastCheckAt: 0,
+    lastEvent: null,
+    people: {
+      boss: { lastSeenAt: now.getTime() - 10 * 60_000, lastGreetedAt: now.getTime() - 3600_000, lastGreetedDate: today, armed: false },
+      guodandan: { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true },
+    },
+  };
+
+  // boss already greeted today & seen 10m ago -> only guodandan eligible
+  const e1 = computeEligiblePeople(cfg, state, { boss: 1, guodandan: 1 }, now);
+  assert.deepEqual(e1.map(p => p.id), ['guodandan']);
+
+  // global absence > 120 min -> both boss and guodandan re-armed!
+  const later = new Date(now.getTime() + 125 * 60_000);
+  const e2 = computeEligiblePeople(cfg, state, { boss: 1, guodandan: 1 }, later);
+  assert.deepEqual(e2.map(p => [p.id, p.reason]), [['boss', 'away_return'], ['guodandan', 'first_today']]);
+
+  const parsed = parseGreeterVisionJson('```json\n{"matched":[{"id":"boss","confidence":0.91,"sceneNote":"客厅"},{"id":"guodandan","confidence":0.88,"sceneNote":"门口"}],"greeting":"老板和郭蛋蛋回来啦"}\n```');
+  assert.equal(parsed.matched.length, 2);
+  assert.equal(parsed.greeting, '老板和郭蛋蛋回来啦');
+});
+
+test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)', async () => {
+  const home = makeTempDir('friday-cam-greeter-plug-');
+  try {
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(400, 0x22), 0xff, 0xd9]);
+    let cs80Called = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/streams')) {
+        return new Response(JSON.stringify({ 'living-room_main': {} }), { status: 200 });
+      }
+      if (url.includes('/api/frame.jpeg')) {
+        return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      if (url.includes(':generateContent')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: '{"matched":[{"id":"guodandan","confidence":0.9,"sceneNote":"坐在沙发"}],"greeting":"郭蛋蛋早上好"}' }],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.includes('127.0.0.1:8788/api/control')) {
+        cs80Called = true;
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        assert.equal(body.expr, 'happy');
+        assert.equal(body.text, '郭蛋蛋早上好');
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const nowMs = new Date(2026, 11, 6, 9, 30).getTime();
+    const deps = {
+      homeDir: home,
+      fetch: mockFetch,
+      getDecisionCredentials: () => ({ apiKey: 'test-google-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }),
+      nowFn: () => nowMs,
+    };
+
+    await runCamera('config', { op: 'upsert-camera', camera: { id: 'living-room', host: '192.0.2.56', password: 'dummy' } }, deps);
+
+    const st0 = await runCamera('greeter', { op: 'status' }, deps);
+    assert.equal(st0.ok, true);
+    assert.deepEqual((st0.data as any).greeter.people.map((p: any) => p.id), ['boss', 'guodandan']);
+
+    // Enroll current frame for guodandan
+    const enroll = await runCamera('greeter', { op: 'enroll-current', personId: 'guodandan' }, deps);
+    assert.equal(enroll.ok, true);
+    const refs = (enroll.data as any).greeter.people.find((p: any) => p.id === 'guodandan').refs;
+    assert.equal(refs.length, 1);
+    assert.match(refs[0].thumbUrl, /^\/media\/camera\/ref\/guodandan\/ref-/);
+
+    // Serve signed ref image via src/camera-media.ts
+    const refUrl = new URL(`http://127.0.0.1:3210${refs[0].thumbUrl}`);
+    const refReq = Object.assign(new EventEmitter(), { method: 'GET', headers: {} }) as unknown as IncomingMessage;
+    const refMock = makeMockRes();
+    await serveCameraMedia(home, refReq, refMock.res, refUrl);
+    assert.equal(refMock.getStatus(), 200);
+    assert.equal(refMock.getHeaders()['content-type'], 'image/jpeg');
+    assert.ok(refMock.getBody().length > 100);
+
+    // Run greeter test (triggers CS80 happy face; XiaoAI gracefully skipped when no sqlite channel)
+    const testRes = await runCamera('greeter', { op: 'test' }, deps);
+    assert.equal(testRes.ok, true);
+    assert.equal(cs80Called, true);
+    assert.equal((testRes.data as any).greeting, '郭蛋蛋早上好');
+    const gState = (testRes.data as any).greeter.people.find((p: any) => p.id === 'guodandan');
+    assert.equal(gState.greetedToday, true);
+
+    // Rearm resets greetedToday
+    const rearmRes = await runCamera('greeter', { op: 'rearm' }, deps);
+    assert.equal(rearmRes.ok, true);
+    const gState2 = (rearmRes.data as any).greeter.people.find((p: any) => p.id === 'guodandan');
+    assert.equal(gState2.greetedToday, false);
+
+    // Delete ref
+    const delRes = await runCamera('greeter', { op: 'delete-ref', personId: 'guodandan', filename: refs[0].filename }, deps);
+    assert.equal(delRes.ok, true);
+    assert.equal((delRes.data as any).greeter.people.find((p: any) => p.id === 'guodandan').refs.length, 0);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

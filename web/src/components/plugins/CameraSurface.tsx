@@ -1,3 +1,4 @@
+import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/auth-http.js';
 import { errorText } from '@friday/web/shared/format.js';
 import {
   ArrowDownIcon,
@@ -15,14 +16,17 @@ import {
   PlayIcon,
   PlusIcon,
   RefreshCwIcon,
+  RotateCcwIcon,
+  SmileIcon,
   SparklesIcon,
   SquareIcon,
   Trash2Icon,
+  UploadIcon,
   UserCheckIcon,
   VideoIcon,
   XIcon,
 } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -86,6 +90,51 @@ interface CameraFeaturesView {
   nightVisionMode?: string | null;
 }
 
+interface GreeterRefView {
+  filename: string;
+  sizeBytes: number;
+  mtimeMs: number;
+  thumbUrl: string;
+}
+
+interface GreeterPersonView {
+  id: string;
+  name: string;
+  role: 'owner' | 'member';
+  enabled: boolean;
+  refs: GreeterRefView[];
+  greetedToday: boolean;
+  lastSeenAt: number | null;
+  lastGreetedAt: number | null;
+  lastGreetedDate: string;
+  armed: boolean;
+}
+
+interface GreeterView {
+  config: {
+    enabled: boolean;
+    cameraId: string;
+    quietStart: string;
+    quietEnd: string;
+    awayResetMinutes: number;
+    verifyCooldownSec: number;
+    minConfidence: number;
+    xiaoaiEnabled: boolean;
+    cs80Enabled: boolean;
+  };
+  lastMotionAt: number | null;
+  lastCheckAt: number | null;
+  lastEvent: {
+    at?: number;
+    mode?: string;
+    trigger?: string;
+    matched?: Array<{ id: string; confidence: number; sceneNote?: string }>;
+    greeting?: string;
+  } | null;
+  eligibleNow: Array<{ id: string; name: string; reason: string }>;
+  people: GreeterPersonView[];
+}
+
 interface CameraDashboardPayload {
   updatedAt?: number;
   config: {
@@ -114,6 +163,7 @@ interface CameraDashboardPayload {
   } | null;
   presets?: PresetItemView[];
   features?: CameraFeaturesView | null;
+  greeter?: GreeterView | null;
   go2rtc: {
     running: boolean;
     streamCount: number;
@@ -171,9 +221,9 @@ function formatTime(ms: number | null | undefined): string {
 }
 
 export default function CameraSurface() {
-  const { api } = useFriday();
+  const { api, token } = useFriday();
 
-  const [tab, setTab] = useState<'live' | 'recordings' | 'config'>('live');
+  const [tab, setTab] = useState<'live' | 'recordings' | 'greeter' | 'config'>('live');
   const [data, setData] = useState<CameraDashboardPayload | null>(null);
   const [selectedCamId, setSelectedCamId] = useState('');
   const [loading, setLoading] = useState(true);
@@ -223,6 +273,18 @@ export default function CameraSurface() {
   const [featWdr, setFeatWdr] = useState(false);
   const [feat3dNr, setFeat3dNr] = useState(false);
   const [featLdc, setFeatLdc] = useState(false);
+
+  // Greeter state
+  const [grEnabled, setGrEnabled] = useState(true);
+  const [grQuietStart, setGrQuietStart] = useState('23:30');
+  const [grQuietEnd, setGrQuietEnd] = useState('07:00');
+  const [grAwayMin, setGrAwayMin] = useState('120');
+  const [grXiaoai, setGrXiaoai] = useState(true);
+  const [grCs80, setGrCs80] = useState(true);
+  const [newPersonId, setNewPersonId] = useState('');
+  const [newPersonName, setNewPersonName] = useState('');
+  const [uploadPersonId, setUploadPersonId] = useState('');
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -274,6 +336,14 @@ export default function CameraSurface() {
           setFeatWdr(Boolean(d.features.wideDynamic));
           setFeat3dNr(Boolean(d.features.noiseReduce3d));
           setFeatLdc(Boolean(d.features.ldc));
+        }
+        if (d.greeter?.config) {
+          setGrEnabled(Boolean(d.greeter.config.enabled));
+          setGrQuietStart(d.greeter.config.quietStart || '23:30');
+          setGrQuietEnd(d.greeter.config.quietEnd || '07:00');
+          setGrAwayMin(String(d.greeter.config.awayResetMinutes ?? 120));
+          setGrXiaoai(Boolean(d.greeter.config.xiaoaiEnabled));
+          setGrCs80(Boolean(d.greeter.config.cs80Enabled));
         }
       }
     },
@@ -356,7 +426,7 @@ export default function CameraSurface() {
     void loadDashboard(false, true, id);
   };
 
-  const handleTabChange = (next: 'live' | 'recordings' | 'config') => {
+  const handleTabChange = (next: 'live' | 'recordings' | 'greeter' | 'config') => {
     setTab(next);
     if (next === 'recordings') {
       void loadRecordings(recBucket, recDate);
@@ -648,6 +718,189 @@ export default function CameraSurface() {
     }
   };
 
+  const applyGreeterPayload = (g: GreeterView | undefined) => {
+    if (!g) return;
+    setData(prev => (prev ? { ...prev, greeter: g } : prev));
+  };
+
+  const handleSaveGreeterConfig = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyAction('greeter:config');
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
+        op: 'config',
+        enabled: grEnabled,
+        quietStart: grQuietStart.trim() || '23:30',
+        quietEnd: grQuietEnd.trim() || '07:00',
+        awayResetMinutes: Number(grAwayMin) || 120,
+        xiaoaiEnabled: grXiaoai,
+        cs80Enabled: grCs80,
+      });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleAddPerson = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newPersonId.trim() || !newPersonName.trim()) return;
+    setBusyAction('greeter:add-person');
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
+        op: 'upsert-person',
+        person: {
+          id: newPersonId.trim().toLowerCase(),
+          name: newPersonName.trim(),
+          role: 'member',
+          enabled: true,
+        },
+      });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      applyGreeterPayload(res.data?.greeter);
+      if (res.ok) {
+        setNewPersonId('');
+        setNewPersonName('');
+      }
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleTogglePersonEnabled = async (p: GreeterPersonView) => {
+    setBusyAction(`greeter:toggle:${p.id}`);
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
+        op: 'upsert-person',
+        person: { id: p.id, name: p.name, role: p.role, enabled: !p.enabled },
+      });
+      if (!mountedRef.current) return;
+      applyGreeterPayload(res.data?.greeter);
+      if (!res.ok) setNotice({ tone: 'err', text: res.message });
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleEnrollCurrent = async (personId: string) => {
+    setBusyAction(`greeter:enroll:${personId}`);
+    setNotice(null);
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
+        op: 'enroll-current',
+        personId,
+        ...(selectedCam?.id ? { cameraId: selectedCam.id } : {}),
+      });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleTriggerUploadRef = (personId: string) => {
+    setUploadPersonId(personId);
+    uploadInputRef.current?.click();
+  };
+
+  const handleUploadRefFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const targetPerson = uploadPersonId;
+    if (!file || !targetPerson) return;
+    setBusyAction(`greeter:upload:${targetPerson}`);
+    setNotice(null);
+    try {
+      const headers: Record<string, string> = {
+        'x-camera-person-id': targetPerson,
+        'content-type': 'application/octet-stream',
+      };
+      if (token && !(token === OPEN_AUTH_SENTINEL_TOKEN && hasOpenAuthCookie())) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const res = await fetch('/api/camera/ref-upload', {
+        method: 'POST',
+        headers,
+        body: file,
+        credentials: 'omit',
+        cache: 'no-store',
+      });
+      const payload = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !payload.ok) {
+        setNotice({ tone: 'err', text: payload.error || `上传失败 (${res.status})` });
+        return;
+      }
+      setNotice({ tone: 'ok', text: `已上传 ${targetPerson} 的参考照` });
+      void loadDashboard(false, false);
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleDeleteRef = async (personId: string, filename: string) => {
+    setBusyAction(`greeter:delref:${filename}`);
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
+        op: 'delete-ref',
+        personId,
+        filename,
+      });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleRearmGreeter = async () => {
+    setBusyAction('greeter:rearm');
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', { op: 'rearm' });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleTestGreeter = async () => {
+    setBusyAction('greeter:test');
+    setNotice(null);
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
+        op: 'test',
+        ...(selectedCam?.id ? { cameraId: selectedCam.id } : {}),
+      });
+      if (!mountedRef.current) return;
+      setNotice({ tone: res.ok ? 'ok' : 'err', text: res.message });
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) setNotice({ tone: 'err', text: errorText(err) });
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
   const selectedCam = data?.selectedCamera ?? null;
   const recorderCamState = selectedCam ? data?.recorder?.cameras?.[selectedCam.id] : undefined;
   const currentLiveSrc = useMemo(() => {
@@ -691,6 +944,14 @@ export default function CameraSurface() {
               onClick={() => handleTabChange('recordings')}
             >
               原片回放
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={tab === 'greeter' ? 'default' : 'ghost'}
+              onClick={() => handleTabChange('greeter')}
+            >
+              迎宾认人
             </Button>
             <Button
               type="button"
@@ -1211,6 +1472,229 @@ export default function CameraSurface() {
                   })}
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'greeter' && (
+        <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_320px] lg:overflow-hidden">
+          <input
+            ref={uploadInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            className="hidden"
+            onChange={e => void handleUploadRefFile(e)}
+          />
+
+          {/* Left: enrolled people & reference thumbnails */}
+          <div className="flex min-h-64 flex-col gap-2.5 overflow-y-auto pr-0.5 lg:min-h-0">
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {(data?.greeter?.people ?? []).map(person => (
+                <div key={person.id} className="flex flex-col gap-2.5 rounded-xl border bg-card p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate text-sm font-medium">{person.name}</span>
+                      <Badge variant="outline" className="text-[10px]">
+                        {person.role === 'owner' ? '老板' : '家人'}
+                      </Badge>
+                      <Badge variant={person.greetedToday ? 'secondary' : 'default'} className="text-[10px]">
+                        {person.greetedToday ? '今日已问候' : '待问候'}
+                      </Badge>
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={person.enabled ? 'secondary' : 'ghost'}
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void handleTogglePersonEnabled(person)}
+                    >
+                      {person.enabled ? '已启用' : '已停用'}
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {person.refs.length === 0 ? (
+                      <div className="flex h-16 w-full items-center justify-center rounded-lg border border-dashed text-xs text-muted-foreground">
+                        尚未录入参考照（至少 1 张，最多 3 张）
+                      </div>
+                    ) : (
+                      person.refs.map(ref => (
+                        <div key={ref.filename} className="group relative h-16 w-20 overflow-hidden rounded-lg border bg-muted">
+                          <img
+                            src={ref.thumbUrl}
+                            alt={`${person.name} 参考照`}
+                            className="h-full w-full object-cover"
+                          />
+                          <Button
+                            type="button"
+                            size="icon-xs"
+                            variant="destructive"
+                            aria-label={`删除 ${person.name} 参考照`}
+                            className="absolute top-0.5 right-0.5 size-5 opacity-90"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleDeleteRef(person.id, ref.filename)}
+                          >
+                            <Trash2Icon className="size-3" />
+                          </Button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 border-t pt-2 text-[11px] text-muted-foreground">
+                    <span>
+                      上次问候：{person.lastGreetedAt ? formatTime(person.lastGreetedAt) : '暂无'}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={!selectedCam || person.refs.length >= 3 || Boolean(busyAction)}
+                        onClick={() => void handleEnrollCurrent(person.id)}
+                      >
+                        <CameraIcon className="size-3" />
+                        <span>抓拍录入</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={person.refs.length >= 3 || Boolean(busyAction)}
+                        onClick={() => handleTriggerUploadRef(person.id)}
+                      >
+                        <UploadIcon className="size-3" />
+                        <span>上传</span>
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <form
+              onSubmit={e => void handleAddPerson(e)}
+              className="flex flex-wrap items-center gap-2 rounded-xl border bg-card px-3 py-2"
+            >
+              <span className="text-xs font-medium text-muted-foreground">新增人物</span>
+              <Input
+                value={newPersonId}
+                onChange={e => setNewPersonId(e.target.value)}
+                placeholder="英文 ID（如 friend）"
+                className="h-7 w-36 text-xs"
+              />
+              <Input
+                value={newPersonName}
+                onChange={e => setNewPersonName(e.target.value)}
+                placeholder="称呼（如 小明）"
+                className="h-7 w-36 text-xs"
+              />
+              <Button
+                type="submit"
+                size="xs"
+                variant="outline"
+                disabled={!newPersonId.trim() || !newPersonName.trim() || Boolean(busyAction)}
+              >
+                <PlusIcon className="size-3" />
+                <span>添加</span>
+              </Button>
+            </form>
+          </div>
+
+          {/* Right: Greeter policy & live test */}
+          <div className="flex min-h-0 flex-col gap-2.5 lg:overflow-hidden">
+            <form onSubmit={e => void handleSaveGreeterConfig(e)} className="flex shrink-0 flex-col gap-2 rounded-xl border bg-card p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <SmileIcon className="size-3.5 text-amber-500" />
+                  <span>迎宾策略</span>
+                </span>
+                <label className="flex items-center gap-1.5">
+                  <Checkbox checked={grEnabled} onCheckedChange={v => setGrEnabled(Boolean(v))} />
+                  <span>开启自动迎宾</span>
+                </label>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid gap-1">
+                  <Label htmlFor="gr-qs" className="text-[11px]">静默开始</Label>
+                  <Input id="gr-qs" value={grQuietStart} onChange={e => setGrQuietStart(e.target.value)} className="h-7 text-xs" />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="gr-qe" className="text-[11px]">静默结束</Label>
+                  <Input id="gr-qe" value={grQuietEnd} onChange={e => setGrQuietEnd(e.target.value)} className="h-7 text-xs" />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="gr-away" className="text-[11px]">离开重置(分)</Label>
+                  <Input id="gr-away" value={grAwayMin} onChange={e => setGrAwayMin(e.target.value)} className="h-7 text-xs" />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <label className="flex items-center gap-1.5">
+                  <Checkbox checked={grXiaoai} onCheckedChange={v => setGrXiaoai(Boolean(v))} />
+                  <span>小爱音箱语音</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <Checkbox checked={grCs80} onCheckedChange={v => setGrCs80(Boolean(v))} />
+                  <span>CS80 副屏表情</span>
+                </label>
+              </div>
+              <Button type="submit" size="xs" variant="outline" loading={busyAction === 'greeter:config'}>
+                保存迎宾策略
+              </Button>
+            </form>
+
+            <div className="flex min-h-36 flex-1 flex-col gap-2 overflow-hidden rounded-xl border bg-card p-3 lg:min-h-0">
+              <div className="flex shrink-0 items-center justify-between">
+                <span className="text-xs font-medium">测试与最近迎宾记录</span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void handleRearmGreeter()}
+                >
+                  <RotateCcwIcon className="size-3" />
+                  <span>重置今日</span>
+                </Button>
+              </div>
+
+              <Button
+                type="button"
+                size="sm"
+                className="shrink-0"
+                disabled={!selectedCam}
+                loading={busyAction === 'greeter:test'}
+                onClick={() => void handleTestGreeter()}
+              >
+                <SparklesIcon className="size-3.5" />
+                <span>立即测试认人并打招呼</span>
+              </Button>
+
+              <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border bg-muted/30 p-2.5 text-xs leading-relaxed">
+                {data?.greeter?.lastEvent ? (
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>{data.greeter.lastEvent.mode === 'test' ? '手动测试' : '自动触发'}</span>
+                      <span>{formatTime(data.greeter.lastEvent.at)}</span>
+                    </div>
+                    {data.greeter.lastEvent.greeting ? (
+                      <p className="font-medium">“{data.greeter.lastEvent.greeting}”</p>
+                    ) : (
+                      <p className="text-muted-foreground">未命中已录入人员</p>
+                    )}
+                    {data.greeter.lastEvent.matched && data.greeter.lastEvent.matched.length > 0 && (
+                      <p className="text-[11px] text-muted-foreground">
+                        命中：{data.greeter.lastEvent.matched.map(m => `${m.id}(${Math.round(m.confidence * 100)}%)`).join('、')}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-muted-foreground">
+                    录入自己与郭蛋蛋的正面/半侧面照片后，每天首次出现或离开 ≥2 小时回来时将自动通过小爱音箱与 CS80 副屏打招呼。
+                  </p>
+                )}
+              </div>
             </div>
           </div>
         </div>
