@@ -136,7 +136,7 @@ async function main() {
       'warning',
       '-rtsp_transport',
       'tcp',
-      '-rw_timeout',
+      '-timeout',
       '15000000',
       '-i',
       inputUrl,
