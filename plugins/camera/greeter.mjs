@@ -26,6 +26,7 @@ export const PERSON_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const REF_FILE_RE = /^[A-Za-z0-9._-]{1,120}\.(?:jpg|jpeg|png|webp)$/i;
 export const MAX_REFS_PER_PERSON = 3;
 export const MAX_REF_BYTES = 8 * 1024 * 1024;
+export const GREETER_DECISION_MODEL = 'gemini-decision-1';
 const DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const FALLBACK_VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-4-hydrogen'];
 
@@ -569,12 +570,331 @@ export function computeGridDiff(a, b) {
   return sum / a.length;
 }
 
+const SCENE_CRITERIA = Object.freeze({
+  entering: 'The person appears to have just entered or arrived near the doorway or living room entrance.',
+  sitting: 'The person is seated or resting in the living room (e.g. sofa, chair, or table).',
+  walking: 'The person is walking or standing/moving across the living room.',
+  working: 'The person is focused on a laptop, phone, desk work, or chores in the room.',
+  empty_or_unclear: 'Nobody recognized is clearly facing or the scene activity is unclear.',
+});
+
+const SCENE_HINT_TEXT = /** @type {Record<string, string>} */ ({
+  entering: '刚进门/刚到客厅',
+  sitting: '坐在客厅里',
+  walking: '在客厅走动',
+  working: '在客厅忙着',
+  empty_or_unclear: '在客厅里',
+});
+
 /**
- * Identify enrolled people in the live frame and compose a natural F.R.I.D.A.Y. greeting.
+ * Resolve Gemini Decisions API endpoint (`.../decisions`).
+ * @param {string} [baseUrl]
+ * @returns {string}
+ */
+export function resolveDecisionEndpoint(baseUrl) {
+  const clean = String(baseUrl || DEFAULT_GOOGLE_BASE_URL).trim().replace(/\/+$/, '');
+  if (clean.endsWith('/decisions')) return clean;
+  if (/\/v\d+(?:alpha|beta)?$/i.test(clean)) return `${clean}/decisions`;
+  return `${clean}/v1beta/decisions`;
+}
+
+/**
+ * Resolve Gemini generateContent endpoint URL (`.../models/<model>:generateContent`).
+ * @param {string} [baseUrl]
+ * @param {string} [model]
+ * @returns {string}
+ */
+export function buildGenerateContentUrl(baseUrl, model = 'gemini-3.8-flash') {
+  const clean = String(baseUrl || DEFAULT_GOOGLE_BASE_URL)
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/decisions$/i, '');
+  const prefix = /\/v\d+(?:alpha|beta)?$/i.test(clean) ? clean : `${clean}/v1beta`;
+  return `${prefix}/models/${encodeURIComponent(model)}:generateContent`;
+}
+
+/**
+ * Clean single-line spoken Chinese greeting for TTS.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function sanitizeSpokenGreeting(raw) {
+  return String(raw ?? '')
+    .replace(/[*_`#[\]()「」"']/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 40);
+}
+
+/**
+ * Deterministic fallback greeting used only if Flash greeting generation fails after a JEV match.
+ * @param {Array<{ id: string; name: string; reason?: string }>} matchedPeople
+ * @param {Date} [nowDate]
+ * @param {string} [sceneTag]
+ * @returns {string}
+ */
+export function buildFallbackGreeting(matchedPeople, nowDate = new Date(), sceneTag = '') {
+  if (!Array.isArray(matchedPeople) || matchedPeople.length === 0) return '';
+  const names = matchedPeople.map(p => p.name || p.id).filter(Boolean);
+  if (names.length === 0) return '';
+  const addressee = names.length === 1
+    ? names[0]
+    : names.length === 2
+      ? `${names[0]}和${names[1]}`
+      : `${names[0]}、${names[1]}你们`;
+  const hasAwayReturn = matchedPeople.some(p => p.reason === 'away_return');
+  if (hasAwayReturn || sceneTag === 'entering') {
+    return `${addressee}，回来啦`;
+  }
+  const h = nowDate.getHours();
+  if (h >= 5 && h < 11) return `${addressee}，早上好`;
+  if (h >= 11 && h < 14) return `${addressee}，中午好`;
+  if (h >= 14 && h < 18) return `${addressee}，下午好`;
+  if (h >= 18 && h < 23) return `${addressee}，晚上好`;
+  return `${addressee}，辛苦啦`;
+}
+
+/**
+ * Identify enrolled people cleanly & fast via Gemini Decisions API (`gemini-decision-1`).
  * @param {{
  *   apiKey: string;
- *   baseUrl: string;
+ *   baseUrl?: string;
+ *   currentJpeg: Buffer;
+ *   peopleWithRefs: Array<{ id: string; name: string; role: string; reason?: string; refs: Array<{ mime: string; bytes: Buffer }> }>;
+ *   nowDate?: Date;
+ *   minConfidence?: number;
+ *   fetchFn?: typeof fetch;
+ * }} params
+ * @returns {Promise<{
  *   model: string;
+ *   matched: Array<{ id: string; confidence: number; sceneNote: string }>;
+ *   scores: Record<string, number>;
+ *   sceneTag: string;
+ * }>}
+ */
+export async function identifyPeopleViaJev(params) {
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+  const nowDate = params.nowDate ?? new Date();
+  const minConfidence = Number.isFinite(params.minConfidence) ? Number(params.minConfidence) : 0.75;
+  const timeStr = `${String(nowDate.getHours()).padStart(2, '0')}:${String(nowDate.getMinutes()).padStart(2, '0')}`;
+
+  /** @type {Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mime_type: string }>} */
+  const input = [];
+  const activePeople = [];
+  for (const person of params.peopleWithRefs) {
+    if (!person.refs.length) continue;
+    activePeople.push(person);
+    input.push({
+      type: 'text',
+      text: `Reference photos for person id="${person.id}" (name="${person.name}"):`,
+    });
+    for (const ref of person.refs.slice(0, MAX_REFS_PER_PERSON)) {
+      input.push({
+        type: 'image',
+        data: ref.bytes.toString('base64'),
+        mime_type: ref.mime || 'image/jpeg',
+      });
+    }
+  }
+
+  if (activePeople.length === 0) {
+    return { model: GREETER_DECISION_MODEL, matched: [], scores: {}, sceneTag: 'empty_or_unclear' };
+  }
+
+  input.push({
+    type: 'text',
+    text: `Live living-room camera snapshot captured at local time ${timeStr}:`,
+  });
+  input.push({
+    type: 'image',
+    data: params.currentJpeg.toString('base64'),
+    mime_type: 'image/jpeg',
+  });
+
+  /** @type {Record<string, Record<string, unknown>>} */
+  const questions = {
+    scene: {
+      type: 'choice',
+      instructions: 'Classify the overall visible activity in the live living-room camera snapshot.',
+      criteria: SCENE_CRITERIA,
+    },
+  };
+  for (const p of activePeople) {
+    questions[`person_${p.id}`] = {
+      type: 'noul',
+      instructions: `Is person id="${p.id}" ("${p.name}") from the reference photos clearly present and recognizable in the live living-room camera snapshot? Answer false for empty room, strangers, pets, or unrecognizable back-views/silhouettes.`,
+    };
+  }
+
+  const res = await fetchFn(resolveDecisionEndpoint(params.baseUrl), {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      Accept: 'application/json',
+      'x-goog-api-key': params.apiKey,
+    },
+    body: JSON.stringify({
+      model: GREETER_DECISION_MODEL,
+      input,
+      questions,
+    }),
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`Gemini Decision API HTTP ${res.status}: ${detail.slice(0, 200)}`);
+  }
+
+  const payload = /** @type {Record<string, any>} */ (await res.json());
+  const answers = payload?.answers;
+  if (!answers || typeof answers !== 'object') {
+    throw new Error(payload?.error?.message || 'Gemini Decision API response missing answers');
+  }
+
+  let sceneTag = 'empty_or_unclear';
+  const sceneAns = answers.scene;
+  if (sceneAns && typeof sceneAns === 'object') {
+    if (typeof sceneAns.choice === 'string' && sceneAns.choice in SCENE_CRITERIA) {
+      sceneTag = sceneAns.choice;
+    } else if (sceneAns.probabilities && typeof sceneAns.probabilities === 'object') {
+      let bestKey = sceneTag;
+      let bestProb = -Infinity;
+      for (const [k, prob] of Object.entries(sceneAns.probabilities)) {
+        if (k in SCENE_CRITERIA && typeof prob === 'number' && prob > bestProb) {
+          bestProb = prob;
+          bestKey = k;
+        }
+      }
+      sceneTag = bestKey;
+    }
+  }
+
+  /** @type {Record<string, number>} */
+  const scores = {};
+  /** @type {Array<{ id: string; confidence: number; sceneNote: string }>} */
+  const matched = [];
+  for (const p of activePeople) {
+    const ans = answers[`person_${p.id}`];
+    // IMPORTANT: For noul questions, `ans.noul` is the true probability in [0, 1].
+    // Never read `ans.confidence`, which equals max(noul, 1 - noul) and is high even when noul=0.05!
+    const rawNoul = Number(ans?.noul);
+    const prob = Number.isFinite(rawNoul) ? Math.max(0, Math.min(1, Math.round(rawNoul * 1000) / 1000)) : 0;
+    scores[p.id] = prob;
+    if (prob >= minConfidence) {
+      matched.push({
+        id: p.id,
+        confidence: prob,
+        sceneNote: SCENE_HINT_TEXT[sceneTag] || sceneTag,
+      });
+    }
+  }
+  matched.sort((a, b) => b.confidence - a.confidence);
+
+  return {
+    model: GREETER_DECISION_MODEL,
+    matched,
+    scores,
+    sceneTag,
+  };
+}
+
+/**
+ * Compose a natural short spoken greeting using Flash vision (live frame only, no ref photos).
+ * @param {{
+ *   apiKey: string;
+ *   baseUrl?: string;
+ *   model?: string;
+ *   currentJpeg: Buffer;
+ *   matchedPeople: Array<{ id: string; name: string; reason?: string; confidence: number }>;
+ *   nowDate?: Date;
+ *   sceneTag?: string;
+ *   fetchFn?: typeof fetch;
+ * }} params
+ * @returns {Promise<{ greeting: string; greetingModel: string; fallbackError?: string }>}
+ */
+export async function composeGreetingViaFlash(params) {
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+  const nowDate = params.nowDate ?? new Date();
+  const timeStr = `${String(nowDate.getHours()).padStart(2, '0')}:${String(nowDate.getMinutes()).padStart(2, '0')}`;
+  const sceneHint = SCENE_HINT_TEXT[params.sceneTag || ''] || '在客厅里';
+  const roster = params.matchedPeople
+    .map(p => `- 称呼：${p.name}（触发原因：${p.reason || 'armed'}，置信度 ${Math.round(p.confidence * 100)}%）`)
+    .join('\n');
+
+  const prompt = `你是家庭 AI 管家 F.R.I.D.A.Y.。系统已确认画面中出现了以下家人：
+${roster}
+当前本地时间：${timeStr}；动作状态参考：${sceneHint}。
+
+请结合这张客厅实时画面，生成 1 句自然、简短、有人情味的中文口语问候给智能音箱直接朗读：
+1. 称呼必须严格使用上面给出的“称呼”（例如“老板”或“郭蛋蛋”；如果多人在场就自然合并成一句）。
+2. 最多 24 个汉字，直接输出这一句纯文本，不要任何引号、括号、表情符号、Markdown 或解释。`;
+
+  const candidates = [params.model || 'gemini-3.8-flash', ...FALLBACK_VISION_MODELS].filter(
+    (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx,
+  );
+
+  let lastErr = 'Flash greeting failed';
+  for (const model of candidates) {
+    try {
+      const endpoint = buildGenerateContentUrl(params.baseUrl, model);
+      const res = await fetchFn(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': params.apiKey,
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inline_data: { mime_type: 'image/jpeg', data: params.currentJpeg.toString('base64') } },
+                { text: prompt },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.45, maxOutputTokens: 120 },
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.status === 404) {
+        lastErr = `Model ${model} returned 404`;
+        continue;
+      }
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        lastErr = `Flash HTTP ${res.status}: ${txt.slice(0, 160)}`;
+        break;
+      }
+      const payload = /** @type {Record<string, any>} */ (await res.json());
+      const respParts = payload?.candidates?.[0]?.content?.parts;
+      const rawText = Array.isArray(respParts)
+        ? respParts.map(p => (typeof p?.text === 'string' ? p.text : '')).join('')
+        : '';
+      const clean = sanitizeSpokenGreeting(rawText);
+      if (clean) {
+        return { greeting: clean, greetingModel: model };
+      }
+      lastErr = `Model ${model} returned empty text`;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+      break;
+    }
+  }
+
+  return {
+    greeting: buildFallbackGreeting(params.matchedPeople, nowDate, params.sceneTag),
+    greetingModel: 'fallback-template',
+    fallbackError: lastErr,
+  };
+}
+
+/**
+ * Legacy single-shot Flash recognition + greeting fallback (used if Decisions API is unavailable).
+ * @param {{
+ *   apiKey: string;
+ *   baseUrl?: string;
+ *   model?: string;
  *   currentJpeg: Buffer;
  *   peopleWithRefs: Array<{ id: string; name: string; role: string; reason?: string; refs: Array<{ mime: string; bytes: Buffer }> }>;
  *   nowDate?: Date;
@@ -582,7 +902,7 @@ export function computeGridDiff(a, b) {
  *   fetchFn?: typeof fetch;
  * }} params
  */
-export async function identifyAndComposeGreeting(params) {
+async function identifyAndComposeViaFlash(params) {
   const fetchFn = params.fetchFn ?? globalThis.fetch;
   const nowDate = params.nowDate ?? new Date();
   const minConfidence = Number.isFinite(params.minConfidence) ? Number(params.minConfidence) : 0.75;
@@ -629,15 +949,13 @@ ${personRoster}
 {"matched":[{"id":"boss","confidence":0.92,"sceneNote":"坐在沙发前"}],"greeting":"老板，回来啦"}`,
   });
 
-  const cleanBase = String(params.baseUrl || DEFAULT_GOOGLE_BASE_URL).trim().replace(/\/+$/, '');
-  const prefix = /\/v\d+(?:alpha|beta)?$/i.test(cleanBase) ? cleanBase : `${cleanBase}/v1beta`;
-  const candidates = [params.model, ...FALLBACK_VISION_MODELS].filter(
+  const candidates = [params.model || 'gemini-3.8-flash', ...FALLBACK_VISION_MODELS].filter(
     (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx,
   );
 
   let lastErr = 'Vision request failed';
   for (const model of candidates) {
-    const endpoint = `${prefix}/models/${encodeURIComponent(model)}:generateContent`;
+    const endpoint = buildGenerateContentUrl(params.baseUrl, model);
     const res = await fetchFn(endpoint, {
       method: 'POST',
       headers: {
@@ -674,6 +992,98 @@ ${personRoster}
     };
   }
   throw new Error(lastErr);
+}
+
+/**
+ * Identify enrolled people via JEV (`gemini-decision-1`) and, only when matched,
+ * compose a personalized spoken greeting via Flash (`gemini-3.8-flash`).
+ * @param {{
+ *   apiKey: string;
+ *   baseUrl: string;
+ *   model: string;
+ *   currentJpeg: Buffer;
+ *   peopleWithRefs: Array<{ id: string; name: string; role: string; reason?: string; refs: Array<{ mime: string; bytes: Buffer }> }>;
+ *   nowDate?: Date;
+ *   minConfidence?: number;
+ *   fetchFn?: typeof fetch;
+ * }} params
+ * @returns {Promise<{
+ *   model: string;
+ *   recognitionModel: string;
+ *   greetingModel: string | null;
+ *   sceneTag: string;
+ *   scores: Record<string, number>;
+ *   matched: Array<{ id: string; confidence: number; sceneNote: string }>;
+ *   greeting: string;
+ *   jevFallbackReason?: string;
+ *   flashFallbackError?: string;
+ * }>}
+ */
+export async function identifyAndComposeGreeting(params) {
+  const nowDate = params.nowDate ?? new Date();
+  try {
+    const jev = await identifyPeopleViaJev(params);
+    if (jev.matched.length === 0) {
+      return {
+        model: jev.model,
+        recognitionModel: jev.model,
+        greetingModel: null,
+        sceneTag: jev.sceneTag,
+        scores: jev.scores,
+        matched: [],
+        greeting: '',
+      };
+    }
+
+    const byId = new Map(params.peopleWithRefs.map(p => [p.id, p]));
+    const matchedPeople = jev.matched.map(m => {
+      const p = byId.get(m.id);
+      return {
+        id: m.id,
+        name: p?.name || m.id,
+        reason: p?.reason,
+        confidence: m.confidence,
+      };
+    });
+
+    const flash = await composeGreetingViaFlash({
+      apiKey: params.apiKey,
+      baseUrl: params.baseUrl,
+      model: params.model,
+      currentJpeg: params.currentJpeg,
+      matchedPeople,
+      nowDate,
+      sceneTag: jev.sceneTag,
+      fetchFn: params.fetchFn,
+    });
+
+    return {
+      model: `${jev.model}+${flash.greetingModel}`,
+      recognitionModel: jev.model,
+      greetingModel: flash.greetingModel,
+      sceneTag: jev.sceneTag,
+      scores: jev.scores,
+      matched: jev.matched,
+      greeting: flash.greeting,
+      ...(flash.fallbackError ? { flashFallbackError: flash.fallbackError } : {}),
+    };
+  } catch (jevErr) {
+    const jevFallbackReason = jevErr instanceof Error ? jevErr.message : String(jevErr);
+    const legacy = await identifyAndComposeViaFlash(params);
+    /** @type {Record<string, number>} */
+    const scores = {};
+    for (const m of legacy.matched) scores[m.id] = m.confidence;
+    return {
+      model: legacy.model,
+      recognitionModel: legacy.model,
+      greetingModel: legacy.matched.length > 0 ? legacy.model : null,
+      sceneTag: legacy.matched[0]?.sceneNote || '',
+      scores,
+      matched: legacy.matched,
+      greeting: legacy.greeting,
+      jevFallbackReason,
+    };
+  }
 }
 
 /**

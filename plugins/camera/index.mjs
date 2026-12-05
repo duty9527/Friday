@@ -1405,6 +1405,10 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         st.lastEvent = {
           at: nowMs,
           mode: 'test',
+          recognitionModel: vision.recognitionModel,
+          greetingModel: vision.greetingModel,
+          sceneTag: vision.sceneTag,
+          scores: vision.scores,
           matched: vision.matched,
           greeting: vision.greeting,
           xiaoaiResult,
@@ -1415,9 +1419,17 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         const names = vision.matched
           .map(m => cfg.greeter.people.find(p => p.id === m.id)?.name || m.id)
           .join('、');
+        const scoreSummary = Object.entries(vision.scores ?? {})
+          .map(([id, score]) => {
+            const pName = cfg.greeter.people.find(p => p.id === id)?.name || id;
+            return `${pName} ${Math.round(Number(score) * 100)}%`;
+          })
+          .join('，');
         const msg = vision.matched.length > 0
           ? `认出：${names}｜${dryRun ? '试运行未播报' : '已播报'}：「${vision.greeting}」`
-          : '当前画面未匹配到已录入人员（老板/郭蛋蛋）';
+          : scoreSummary
+            ? `当前画面未匹配到已录入人员（JEV: ${scoreSummary}）`
+            : '当前画面未匹配到已录入人员（老板/郭蛋蛋）';
 
         return success('认人迎宾测试完成', msg, {
           ...vision,

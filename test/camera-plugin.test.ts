@@ -36,6 +36,8 @@ import {
 } from '../plugins/camera/slp.mjs';
 import {
   computeEligiblePeople,
+  GREETER_DECISION_MODEL,
+  identifyAndComposeGreeting,
   isWithinQuietHours,
   localDateKey,
   normalizeGreeterConfig,
@@ -480,6 +482,8 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
   try {
     const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(400, 0x22), 0xff, 0xd9]);
     let cs80Called = false;
+    let jevCalls = 0;
+    let flashCalls = 0;
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes('/api/streams')) {
@@ -488,13 +492,34 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
       if (url.includes('/api/frame.jpeg')) {
         return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
       }
+      if (url.endsWith('/decisions')) {
+        jevCalls += 1;
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        assert.equal(body.model, GREETER_DECISION_MODEL);
+        assert.ok(Array.isArray(body.input) && body.input.some((b: any) => b.type === 'image'));
+        assert.equal(body.questions?.person_guodandan?.type, 'noul');
+        return new Response(
+          JSON.stringify({
+            answers: {
+              person_guodandan: { type: 'noul', noul: 0.91, confidence: 0.91 },
+              scene: { type: 'choice', choice: 'sitting' },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
       if (url.includes(':generateContent')) {
+        flashCalls += 1;
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const reqParts = body?.contents?.[0]?.parts ?? [];
+        const imageCount = reqParts.filter((p: any) => Boolean(p?.inline_data)).length;
+        assert.equal(imageCount, 1);
         return new Response(
           JSON.stringify({
             candidates: [
               {
                 content: {
-                  parts: [{ text: '{"matched":[{"id":"guodandan","confidence":0.9,"sceneNote":"坐在沙发"}],"greeting":"郭蛋蛋早上好"}' }],
+                  parts: [{ text: '郭蛋蛋早上好' }],
                 },
               },
             ],
@@ -542,10 +567,14 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
     assert.equal(refMock.getHeaders()['content-type'], 'image/jpeg');
     assert.ok(refMock.getBody().length > 100);
 
-    // Run greeter test (triggers CS80 happy face; XiaoAI gracefully skipped when no sqlite channel)
+    // Run greeter test (JEV match + Flash greeting -> triggers CS80 happy face)
     const testRes = await runCamera('greeter', { op: 'test' }, deps);
     assert.equal(testRes.ok, true);
+    assert.equal(jevCalls, 1);
+    assert.equal(flashCalls, 1);
     assert.equal(cs80Called, true);
+    assert.equal((testRes.data as any).recognitionModel, GREETER_DECISION_MODEL);
+    assert.equal((testRes.data as any).greetingModel, 'gemini-3.8-flash');
     assert.equal((testRes.data as any).greeting, '郭蛋蛋早上好');
     const gState = (testRes.data as any).greeter.people.find((p: any) => p.id === 'guodandan');
     assert.equal(gState.greetedToday, true);
@@ -563,4 +592,81 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('greeter hybrid JEV skips Flash on no-match and uses template fallback if Flash fails', async () => {
+  const refBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(120, 0x33), 0xff, 0xd9]);
+  const liveBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(120, 0x44), 0xff, 0xd9]);
+  const peopleWithRefs = [
+    { id: 'boss', name: '老板', role: 'owner', reason: 'first_today', refs: [{ mime: 'image/jpeg', bytes: refBytes }] },
+  ];
+
+  // Case 1: JEV returns low noul probability (even though confidence = 1 - noul = 0.88) -> no match & 0 Flash calls
+  let flashCount1 = 0;
+  const noMatchFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/decisions')) {
+      return new Response(
+        JSON.stringify({
+          answers: {
+            person_boss: { type: 'noul', noul: 0.12, confidence: 0.88 },
+            scene: { type: 'choice', choice: 'empty_or_unclear' },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (url.includes(':generateContent')) {
+      flashCount1 += 1;
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const r1 = await identifyAndComposeGreeting({
+    apiKey: 'k',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'gemini-3.8-flash',
+    currentJpeg: liveBytes,
+    peopleWithRefs,
+    nowDate: new Date(2026, 11, 6, 9, 0),
+    minConfidence: 0.75,
+    fetchFn: noMatchFetch,
+  });
+  assert.equal(flashCount1, 0);
+  assert.deepEqual(r1.matched, []);
+  assert.equal(r1.greeting, '');
+  assert.equal(r1.scores.boss, 0.12);
+  assert.equal(r1.recognitionModel, GREETER_DECISION_MODEL);
+  assert.equal(r1.greetingModel, null);
+
+  // Case 2: JEV matches boss (noul = 0.92), Flash fails HTTP 500 -> graceful fallback template greeting
+  const flashFailFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith('/decisions')) {
+      return new Response(
+        JSON.stringify({
+          answers: {
+            person_boss: { type: 'noul', noul: 0.92, confidence: 0.92 },
+            scene: { type: 'choice', choice: 'entering' },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response('flash error', { status: 500 });
+  };
+  const r2 = await identifyAndComposeGreeting({
+    apiKey: 'k',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'gemini-3.8-flash',
+    currentJpeg: liveBytes,
+    peopleWithRefs,
+    nowDate: new Date(2026, 11, 6, 19, 30),
+    minConfidence: 0.75,
+    fetchFn: flashFailFetch,
+  });
+  assert.equal(r2.recognitionModel, GREETER_DECISION_MODEL);
+  assert.equal(r2.greetingModel, 'fallback-template');
+  assert.equal(r2.matched.length, 1);
+  assert.equal(r2.matched[0]?.id, 'boss');
+  assert.match(r2.greeting, /老板/);
 });

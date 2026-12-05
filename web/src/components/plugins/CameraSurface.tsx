@@ -127,6 +127,10 @@ interface GreeterView {
     at?: number;
     mode?: string;
     trigger?: string;
+    recognitionModel?: string;
+    greetingModel?: string | null;
+    sceneTag?: string;
+    scores?: Record<string, number>;
     matched?: Array<{ id: string; confidence: number; sceneNote?: string }>;
     greeting?: string;
   } | null;
@@ -1650,8 +1654,17 @@ export default function CameraSurface() {
               <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border bg-muted/30 p-2.5 text-xs leading-relaxed">
                 {data?.greeter?.lastEvent ? (
                   <div className="flex flex-col gap-1">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span>{data.greeter.lastEvent.mode === 'test' ? '手动测试' : '自动触发'}</span>
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                      <span>
+                        {data.greeter.lastEvent.mode === 'test' ? '手动测试' : '自动触发'}
+                        {data.greeter.lastEvent.recognitionModel === 'gemini-decision-1'
+                          ? data.greeter.lastEvent.greetingModel
+                            ? ' · JEV 认人 + Flash 造句'
+                            : ' · JEV 认人'
+                          : data.greeter.lastEvent.recognitionModel
+                            ? ` · ${data.greeter.lastEvent.recognitionModel}`
+                            : ''}
+                      </span>
                       <span>{formatTime(data.greeter.lastEvent.at)}</span>
                     </div>
                     {data.greeter.lastEvent.greeting ? (
@@ -1659,10 +1672,23 @@ export default function CameraSurface() {
                     ) : (
                       <p className="text-muted-foreground">未命中已录入人员</p>
                     )}
-                    {data.greeter.lastEvent.matched && data.greeter.lastEvent.matched.length > 0 && (
+                    {data.greeter.lastEvent.matched && data.greeter.lastEvent.matched.length > 0 ? (
                       <p className="text-[11px] text-muted-foreground">
                         命中：{data.greeter.lastEvent.matched.map(m => `${m.id}(${Math.round(m.confidence * 100)}%)`).join('、')}
                       </p>
+                    ) : (
+                      data.greeter.lastEvent.scores &&
+                      Object.keys(data.greeter.lastEvent.scores).length > 0 && (
+                        <p className="text-[11px] text-muted-foreground">
+                          JEV 置信度：
+                          {Object.entries(data.greeter.lastEvent.scores)
+                            .map(([id, score]) => {
+                              const label = data.greeter?.people?.find(p => p.id === id)?.name || id;
+                              return `${label} ${Math.round(Number(score) * 100)}%`;
+                            })
+                            .join(' · ')}
+                        </p>
+                      )
                     )}
                   </div>
                 ) : (
