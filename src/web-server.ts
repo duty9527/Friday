@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib';
 import type { Socket } from 'node:net';
 import { integer, request, REQUEST_LIMIT } from './protocol.js';
+import { CameraMediaError, serveCameraMedia } from './camera-media.js';
 import { handleMusicCookiesUpload, handleMusicUpload, MusicMediaError, serveMusicStream } from './music-media.js';
 import type { TraceEvent } from './view.js';
 
@@ -506,6 +507,10 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
         await serveMusicStream(home, incoming, response, url);
         return;
       }
+      if (url.pathname.startsWith('/media/camera/')) {
+        await serveCameraMedia(home, incoming, response, url);
+        return;
+      }
       if (!url.pathname.startsWith('/api/')) {
         if (!['GET', 'HEAD'].includes(incoming.method ?? '')) throw new HttpFailure(404, 'Not found');
         const rawPath = (incoming.url ?? '/').split('?')[0] ?? '/';
@@ -736,7 +741,7 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
         send(response, 200, command === 'voice-config' ? sanitizeVoiceprint(res) : res);
       } else throw new HttpFailure(405, 'Method not allowed');
     })().catch(error => {
-      const status = (error instanceof HttpFailure || error instanceof MusicMediaError) ? error.status : 500;
+      const status = (error instanceof HttpFailure || error instanceof MusicMediaError || error instanceof CameraMediaError) ? error.status : 500;
       const shouldClose = [401, 403, 408, 413, 415].includes(status) || !incoming.complete;
       if (response.headersSent) {
         response.end(() => {
@@ -748,7 +753,7 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
       send(
         response,
         status,
-        { error: (error instanceof HttpFailure || error instanceof MusicMediaError) ? error.message : 'Web request failed' },
+        { error: (error instanceof HttpFailure || error instanceof MusicMediaError || error instanceof CameraMediaError) ? error.message : 'Web request failed' },
         shouldClose ? { close: true, incoming } : undefined,
       );
     });

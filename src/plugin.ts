@@ -422,26 +422,28 @@ function readHostDecisionCredentials(homeDir: string): { apiKey: string; baseUrl
     if (!existsSync(hubPath)) return undefined;
     const hub = JSON.parse(readFileSync(hubPath, 'utf8')) as {
       decision?: { apiKey?: unknown; baseUrl?: unknown };
-      providers?: { google?: { apiKey?: unknown } };
+      providers?: { google?: { apiKey?: unknown; baseUrl?: unknown } };
     };
     const decisionKey = typeof hub?.decision?.apiKey === 'string' ? hub.decision.apiKey.trim() : '';
     const googleKey = typeof hub?.providers?.google?.apiKey === 'string' ? hub.providers.google.apiKey.trim() : '';
     const apiKey = decisionKey || googleKey;
     if (!apiKey) return undefined;
-    const baseUrl = typeof hub?.decision?.baseUrl === 'string' && hub.decision.baseUrl.trim()
-      ? hub.decision.baseUrl.trim()
-      : undefined;
+    const decisionBase = typeof hub?.decision?.baseUrl === 'string' ? hub.decision.baseUrl.trim() : '';
+    const googleBase = typeof hub?.providers?.google?.baseUrl === 'string' ? hub.providers.google.baseUrl.trim() : '';
+    const baseUrl = decisionBase || googleBase || undefined;
     return { apiKey, ...(baseUrl ? { baseUrl } : {}) };
   } catch {
     return undefined;
   }
 }
 
-function isTrustedBuiltinTvAgent(manifest: PluginManifest): boolean {
-  if (!manifest.isBuiltin || manifest.name !== 'tv-agent') return false;
+const TRUSTED_BUILTIN_VISION_PLUGINS: ReadonlySet<string> = new Set(['tv-agent', 'camera']);
+
+function isTrustedBuiltinVisionPlugin(manifest: PluginManifest): boolean {
+  if (!manifest.isBuiltin || !TRUSTED_BUILTIN_VISION_PLUGINS.has(manifest.name)) return false;
   try {
-    const builtinTvAgentDir = realpathSync(join(BUILTIN_PLUGINS_DIR, 'tv-agent'));
-    return realpathSync(manifest.dir) === builtinTvAgentDir;
+    const builtinPluginDir = realpathSync(join(BUILTIN_PLUGINS_DIR, manifest.name));
+    return realpathSync(manifest.dir) === builtinPluginDir;
   } catch {
     return false;
   }
@@ -466,7 +468,7 @@ function buildInProcessContext(
     dataDir: pluginDataDir,
     env: buildPluginEnv(homeDir, pluginDataDir),
     signal,
-    ...(manifest && isTrustedBuiltinTvAgent(manifest)
+    ...(manifest && isTrustedBuiltinVisionPlugin(manifest)
       ? { getDecisionCredentials: () => readHostDecisionCredentials(homeDir) }
       : {}),
     callPlugin: (targetPlugin, targetAction = 'status', targetArgs = {}, targetTimeoutMs) => {

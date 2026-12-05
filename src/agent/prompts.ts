@@ -29,7 +29,9 @@ export function buildPluginCapabilitiesPrompt(home: string): string {
     return 'Currently no plugins are enabled. Do not invent plugin names.';
   }
   const lines = plugins.map(p => {
-    const actions = p.actions.length ? p.actions.join('/') : 'run';
+    const actions = p.actions.length > 6
+      ? `${p.actions.slice(0, 6).join('/')}/+${p.actions.length - 6}`
+      : (p.actions.length ? p.actions.join('/') : 'run');
     const hint = p.title?.trim() || p.promptHint?.trim() || p.description || p.name;
     return `${p.name} (${actions}): ${hint}`;
   });

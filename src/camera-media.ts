@@ -1,0 +1,465 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createReadStream, existsSync } from 'node:fs';
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { basename, join, resolve, sep } from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
+import { resolvePluginDataDir } from './paths.js';
+
+const SECRET_HEX_RE = /^[a-f0-9]{64}$/i;
+const CAM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const RAW_REL_RE = /^\d{4}-\d{2}-\d{2}\/\d{2}-\d{2}-\d{2}\.mp4$/;
+const SAVED_REL_RE = /^[A-Za-z0-9._-]{1,120}\.mp4$/;
+const LIVE_PATH_RE = /^\/media\/camera\/live\/([a-z0-9][a-z0-9_-]{0,31})\/(sub|main)\.mp4$/;
+const SNAPSHOT_PATH_RE = /^\/media\/camera\/snapshot\/([a-z0-9][a-z0-9_-]{0,31})\.jpg$/;
+const RECORDING_PATH_RE = /^\/media\/camera\/recording\/([a-z0-9][a-z0-9_-]{0,31})\/(raw|saved)\/(.+)$/;
+
+const DEFAULT_GO2RTC_URL = 'http://127.0.0.1:1984';
+
+export class CameraMediaError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'CameraMediaError';
+  }
+}
+
+function isPathInside(rootReal: string, targetReal: string): boolean {
+  if (targetReal === rootReal) return true;
+  const prefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+  return targetReal.startsWith(prefix);
+}
+
+async function readJsonSafe<T>(filePath: string): Promise<T | undefined> {
+  try {
+    const raw = await readFile(filePath, 'utf8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+export function normalizeLoopbackGo2rtcUrl(rawUrl: unknown): string {
+  const candidate = typeof rawUrl === 'string' && rawUrl.trim() ? rawUrl.trim() : DEFAULT_GO2RTC_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new CameraMediaError(500, 'Invalid go2rtcUrl configuration');
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new CameraMediaError(500, 'go2rtcUrl must use http://');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost') {
+    throw new CameraMediaError(500, 'go2rtcUrl must bind to loopback (127.0.0.1 or localhost)');
+  }
+  return parsed.origin;
+}
+
+export async function resolveCameraConfig(home: string): Promise<{ storageDir: string; go2rtcUrl: string }> {
+  const dataDir = resolvePluginDataDir(home, 'camera');
+  const cfg = await readJsonSafe<{ storageDir?: unknown; go2rtcUrl?: unknown }>(join(dataDir, 'config.json'));
+  const configuredStorage = typeof cfg?.storageDir === 'string' ? cfg.storageDir.trim() : '';
+  const storageDir = configuredStorage
+    ? resolve(configuredStorage)
+    : (existsSync('/mnt/data/camera') ? '/mnt/data/camera' : join(resolve(home), 'camera'));
+  const go2rtcUrl = normalizeLoopbackGo2rtcUrl(cfg?.go2rtcUrl);
+  return { storageDir, go2rtcUrl };
+}
+
+export async function ensureCameraStreamSecret(home: string): Promise<string> {
+  const dataDir = resolvePluginDataDir(home, 'camera');
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  const existing = await readCameraStreamSecret(home);
+  if (existing) return existing;
+  const secretPath = join(dataDir, 'stream-secret');
+  const secret = randomBytes(32).toString('hex');
+  await writeFile(secretPath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
+  return secret;
+}
+
+export async function readCameraStreamSecret(home: string): Promise<string | undefined> {
+  try {
+    const secretPath = join(resolvePluginDataDir(home, 'camera'), 'stream-secret');
+    const raw = (await readFile(secretPath, 'utf8')).trim();
+    return SECRET_HEX_RE.test(raw) ? raw.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function signCameraToken(secret: string, scope: string, expSec: number): string {
+  return createHmac('sha256', secret).update(`${scope}:${expSec}`).digest('hex');
+}
+
+export function verifyCameraToken(
+  secret: string,
+  scope: string,
+  expSec: number,
+  sig: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  if (!SECRET_HEX_RE.test(secret)) return false;
+  if (!scope || !Number.isSafeInteger(expSec) || expSec < nowSec) return false;
+  if (!SECRET_HEX_RE.test(sig)) return false;
+  const expected = signCameraToken(secret.toLowerCase(), scope, expSec);
+  const sigBuf = Buffer.from(sig.toLowerCase(), 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  return sigBuf.length === expBuf.length && timingSafeEqual(sigBuf, expBuf);
+}
+
+function parseByteRange(
+  rangeHeader: string,
+  size: number,
+): { ok: true; start: number; end: number } | { ok: false } {
+  const trimmed = rangeHeader.trim();
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match) return { ok: false };
+  const rawStart = match[1] ?? '';
+  const rawEnd = match[2] ?? '';
+  if (!rawStart && !rawEnd) return { ok: false };
+  if (size <= 0) return { ok: false };
+
+  let start: number;
+  let end: number;
+  if (!rawStart) {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { ok: false };
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd ? Number(rawEnd) : size - 1;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return { ok: false };
+    if (start < 0 || start >= size) return { ok: false };
+    end = Math.min(end, size - 1);
+    if (end < start) return { ok: false };
+  }
+  return { ok: true, start, end };
+}
+
+async function requireValidToken(home: string, url: URL, scope: string): Promise<void> {
+  const rawExp = url.searchParams.get('exp') ?? '';
+  const rawSig = url.searchParams.get('sig') ?? '';
+  const expSec = /^\d+$/.test(rawExp) ? Number(rawExp) : NaN;
+  const secret = await readCameraStreamSecret(home);
+  if (!secret || !verifyCameraToken(secret, scope, expSec, rawSig)) {
+    throw new CameraMediaError(403, 'Invalid or expired camera media token');
+  }
+}
+
+async function serveLiveProxy(
+  home: string,
+  incoming: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+  camId: string,
+  quality: 'sub' | 'main',
+): Promise<void> {
+  await requireValidToken(home, url, `live:${camId}:${quality}`);
+  const { go2rtcUrl } = await resolveCameraConfig(home);
+  const method = incoming.method ?? 'GET';
+  if (method === 'HEAD') {
+    response.writeHead(200, {
+      'content-type': 'video/mp4',
+      'cache-control': 'no-store',
+      'cross-origin-resource-policy': 'same-origin',
+      'x-content-type-options': 'nosniff',
+    });
+    response.end();
+    return;
+  }
+
+  const controller = new AbortController();
+  const onClose = () => controller.abort();
+  incoming.once('close', onClose);
+  response.once('close', onClose);
+  response.socket?.setTimeout(0);
+
+  const upstreamUrl = `${go2rtcUrl}/api/stream.mp4?src=${encodeURIComponent(`${camId}_${quality}`)}`;
+  let upstream: Response;
+  try {
+    upstream = await fetch(upstreamUrl, { signal: controller.signal });
+  } catch (err) {
+    incoming.off('close', onClose);
+    response.off('close', onClose);
+    if (controller.signal.aborted) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CameraMediaError(502, `Camera stream hub unavailable: ${msg}`);
+  }
+
+  if (!upstream.ok || !upstream.body) {
+    incoming.off('close', onClose);
+    response.off('close', onClose);
+    throw new CameraMediaError(upstream.status === 404 ? 404 : 502, `Upstream stream failed (${upstream.status})`);
+  }
+
+  const contentType = upstream.headers.get('content-type') || 'video/mp4';
+  response.writeHead(200, {
+    'content-type': contentType,
+    'cache-control': 'no-store',
+    'cross-origin-resource-policy': 'same-origin',
+    'x-content-type-options': 'nosniff',
+  });
+
+  const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
+  await new Promise<void>(resolveStream => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      incoming.off('close', onClose);
+      response.off('close', onClose);
+      nodeStream.off('error', onErr);
+      response.off('finish', done);
+      resolveStream();
+    };
+    const onErr = () => {
+      nodeStream.destroy();
+      if (!response.destroyed) response.destroy();
+      done();
+    };
+    response.once('finish', done);
+    response.once('close', () => {
+      nodeStream.destroy();
+      done();
+    });
+    nodeStream.once('error', onErr);
+    nodeStream.pipe(response);
+  });
+}
+
+async function serveSnapshotProxy(
+  home: string,
+  incoming: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+  camId: string,
+): Promise<void> {
+  await requireValidToken(home, url, `snapshot:${camId}`);
+  const { go2rtcUrl } = await resolveCameraConfig(home);
+  const method = incoming.method ?? 'GET';
+  if (method === 'HEAD') {
+    response.writeHead(200, {
+      'content-type': 'image/jpeg',
+      'cache-control': 'no-store',
+      'cross-origin-resource-policy': 'same-origin',
+      'x-content-type-options': 'nosniff',
+    });
+    response.end();
+    return;
+  }
+
+  let bytes: Buffer | undefined;
+  let lastStatus = 502;
+  for (const suffix of ['main', 'sub']) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    timer.unref?.();
+    try {
+      const upstream = await fetch(
+        `${go2rtcUrl}/api/frame.jpeg?src=${encodeURIComponent(`${camId}_${suffix}`)}`,
+        { signal: controller.signal },
+      );
+      lastStatus = upstream.status;
+      if (upstream.ok) {
+        const arr = await upstream.arrayBuffer();
+        if (arr.byteLength > 0) {
+          bytes = Buffer.from(arr);
+          break;
+        }
+      }
+    } catch {
+      lastStatus = 502;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (!bytes) {
+    throw new CameraMediaError(lastStatus === 404 ? 404 : 502, 'Failed to capture camera snapshot');
+  }
+
+  response.writeHead(200, {
+    'content-type': 'image/jpeg',
+    'content-length': String(bytes.length),
+    'cache-control': 'no-store',
+    'cross-origin-resource-policy': 'same-origin',
+    'x-content-type-options': 'nosniff',
+  });
+  response.end(bytes);
+}
+
+async function serveRecordingFile(
+  home: string,
+  incoming: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+  camId: string,
+  bucket: 'raw' | 'saved',
+  rawRelPath: string,
+): Promise<void> {
+  let relPath: string;
+  try {
+    relPath = decodeURIComponent(rawRelPath);
+  } catch {
+    throw new CameraMediaError(400, 'Invalid recording path');
+  }
+  if (bucket === 'raw' && !RAW_REL_RE.test(relPath)) {
+    throw new CameraMediaError(400, 'Invalid raw recording path');
+  }
+  if (bucket === 'saved' && !SAVED_REL_RE.test(relPath)) {
+    throw new CameraMediaError(400, 'Invalid saved recording path');
+  }
+
+  await requireValidToken(home, url, `rec:${camId}:${bucket}:${relPath}`);
+
+  const { storageDir } = await resolveCameraConfig(home);
+  const bucketRoot = resolve(storageDir, camId, bucket);
+  const candidatePath = resolve(bucketRoot, relPath);
+
+  let rootReal: string;
+  let fileReal: string;
+  try {
+    [rootReal, fileReal] = await Promise.all([realpath(bucketRoot), realpath(candidatePath)]);
+  } catch {
+    throw new CameraMediaError(404, 'Recording not found');
+  }
+  if (!isPathInside(rootReal, fileReal)) {
+    throw new CameraMediaError(403, 'Recording path outside storage root');
+  }
+
+  let size: number;
+  try {
+    const info = await stat(fileReal);
+    if (!info.isFile()) throw new CameraMediaError(404, 'Recording not found');
+    size = info.size;
+  } catch (err) {
+    if (err instanceof CameraMediaError) throw err;
+    throw new CameraMediaError(404, 'Recording not found');
+  }
+
+  response.socket?.setTimeout(0);
+  const method = incoming.method ?? 'GET';
+  const download = url.searchParams.get('download') === '1';
+  const safeName = basename(fileReal).replace(/[^A-Za-z0-9._-]/g, '_');
+
+  const rangeHeader = typeof incoming.headers.range === 'string' ? incoming.headers.range : undefined;
+  let status = 200;
+  let start = 0;
+  let end = size > 0 ? size - 1 : 0;
+
+  if (rangeHeader !== undefined) {
+    const parsedRange = parseByteRange(rangeHeader, size);
+    if (!parsedRange.ok) {
+      response.writeHead(416, {
+        'content-range': `bytes */${size}`,
+        'accept-ranges': 'bytes',
+        'content-length': '0',
+        'cache-control': 'private, max-age=60',
+      });
+      response.end();
+      return;
+    }
+    status = 206;
+    start = parsedRange.start;
+    end = parsedRange.end;
+  }
+
+  const contentLength = size === 0 ? 0 : end - start + 1;
+  const headers: Record<string, string> = {
+    'content-type': 'video/mp4',
+    'content-length': String(contentLength),
+    'accept-ranges': 'bytes',
+    'content-disposition': download ? `attachment; filename="${safeName}"` : 'inline',
+    'cache-control': 'private, max-age=60',
+    'cross-origin-resource-policy': 'same-origin',
+    'x-content-type-options': 'nosniff',
+  };
+  if (status === 206) {
+    headers['content-range'] = `bytes ${start}-${end}/${size}`;
+  }
+
+  response.writeHead(status, headers);
+  if (method === 'HEAD' || contentLength === 0) {
+    response.end();
+    return;
+  }
+
+  await new Promise<void>((resolveStream, rejectStream) => {
+    const stream = createReadStream(fileReal, { start, end });
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      response.off('close', onClose);
+      response.off('finish', onFinish);
+      stream.off('error', onError);
+      if (err) {
+        stream.destroy();
+        rejectStream(err);
+      } else {
+        resolveStream();
+      }
+    };
+    const onClose = () => {
+      stream.destroy();
+      finish();
+    };
+    const onFinish = () => finish();
+    const onError = (err: Error) => {
+      if (!response.headersSent) {
+        finish(new CameraMediaError(404, 'Unable to read recording file'));
+        return;
+      }
+      response.destroy(err);
+      finish();
+    };
+    response.once('close', onClose);
+    response.once('finish', onFinish);
+    stream.once('error', onError);
+    stream.pipe(response);
+  });
+}
+
+export async function serveCameraMedia(
+  home: string,
+  incoming: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+): Promise<void> {
+  const method = incoming.method ?? 'GET';
+  if (method !== 'GET' && method !== 'HEAD') {
+    throw new CameraMediaError(405, 'Method not allowed');
+  }
+
+  const liveMatch = LIVE_PATH_RE.exec(url.pathname);
+  if (liveMatch) {
+    const camId = liveMatch[1]!;
+    const quality = liveMatch[2]! as 'sub' | 'main';
+    if (!CAM_ID_RE.test(camId)) throw new CameraMediaError(400, 'Invalid camera ID');
+    await serveLiveProxy(home, incoming, response, url, camId, quality);
+    return;
+  }
+
+  const snapMatch = SNAPSHOT_PATH_RE.exec(url.pathname);
+  if (snapMatch) {
+    const camId = snapMatch[1]!;
+    if (!CAM_ID_RE.test(camId)) throw new CameraMediaError(400, 'Invalid camera ID');
+    await serveSnapshotProxy(home, incoming, response, url, camId);
+    return;
+  }
+
+  const recMatch = RECORDING_PATH_RE.exec(url.pathname);
+  if (recMatch) {
+    const camId = recMatch[1]!;
+    const bucket = recMatch[2]! as 'raw' | 'saved';
+    const relPath = recMatch[3]!;
+    if (!CAM_ID_RE.test(camId)) throw new CameraMediaError(400, 'Invalid camera ID');
+    await serveRecordingFile(home, incoming, response, url, camId, bucket, relPath);
+    return;
+  }
+
+  throw new CameraMediaError(404, 'Not found');
+}

@@ -1,0 +1,1085 @@
+#!/usr/bin/env node
+import { execFile, spawn } from 'node:child_process';
+import { createHmac, randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import {
+  clampInt,
+  ensurePrivateDir,
+  errMsg,
+  readConfig,
+  readJsonSafe,
+  resolvePluginPaths,
+  withFileLock,
+  writeConfig,
+  writeJsonAtomic,
+} from '../_shared/config-store.mjs';
+import {
+  getDeviceInfo,
+  getPresets,
+  getPtzStatus,
+  getSystemTime,
+  gotoPreset,
+  ptzContinuousMove,
+  setPreset,
+  syncCameraTime,
+} from './onvif.mjs';
+import {
+  archiveRecording,
+  CAM_ID_RE,
+  DATE_DIR_RE,
+  deleteSavedRecording,
+  extractClipFromRecording,
+  getStorageOverview,
+  scanCameraRecordings,
+} from './recordings.mjs';
+
+const execFileAsync = promisify(execFile);
+
+export const ACTIONS = [
+  'dashboard',
+  'status',
+  'snapshot',
+  'analyze',
+  'ptz',
+  'presets',
+  'recordings',
+  'archive',
+  'delete-saved',
+  'clip',
+  'ntp-sync',
+  'config',
+];
+
+const DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+const FALLBACK_VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-4-hydrogen'];
+const SECRET_HEX_RE = /^[a-f0-9]{64}$/i;
+const URL_TTL_SEC = 6 * 3600;
+const HOST_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export const DEFAULT_CONFIG = Object.freeze({
+  storageDir: '',
+  maxStorageGb: 75,
+  minFreeGb: 10,
+  segmentSeconds: 600,
+  go2rtcUrl: 'http://127.0.0.1:1984',
+  go2rtcConfigPath: '',
+  visionModel: 'gemini-3.8-flash',
+  defaultCameraId: '',
+  cameras: [],
+});
+
+/**
+ * @typedef {{
+ *   id: string;
+ *   name: string;
+ *   host: string;
+ *   rtspPort: number;
+ *   onvifPort: number;
+ *   username: string;
+ *   password: string;
+ *   mainPath: string;
+ *   subPath: string;
+ *   enabled: boolean;
+ *   record: boolean;
+ * }} CameraEntry
+ */
+
+/**
+ * @param {string} title
+ * @param {string} message
+ * @param {unknown} [data]
+ * @returns {import('../_shared/types.d.ts').PluginActionResult}
+ */
+function success(title, message, data = undefined) {
+  return { ok: true, notify: false, title, message, ...(data !== undefined ? { data } : {}) };
+}
+
+/**
+ * @param {string} title
+ * @param {string} message
+ * @param {unknown} [data]
+ * @returns {import('../_shared/types.d.ts').PluginActionResult}
+ */
+function failure(title, message, data = undefined) {
+  return { ok: false, notify: false, title, message, ...(data !== undefined ? { data } : {}) };
+}
+
+/**
+ * Strip any camera password or RTSP credentials from error strings.
+ * @param {unknown} err
+ * @param {CameraEntry[]} [cameras]
+ * @returns {string}
+ */
+export function sanitizeCameraError(err, cameras = []) {
+  let msg = errMsg(err).replace(/rtsp:\/\/[^@\s/]+@/gi, 'rtsp://***@');
+  for (const cam of cameras) {
+    if (cam.password) {
+      msg = msg.split(cam.password).join('***');
+    }
+  }
+  return msg;
+}
+
+/**
+ * @param {Partial<CameraEntry>} raw
+ * @param {CameraEntry | undefined} [existing]
+ * @returns {CameraEntry}
+ */
+export function normalizeCameraEntry(raw, existing = undefined) {
+  const id = String(raw?.id ?? existing?.id ?? '').trim().toLowerCase();
+  if (!CAM_ID_RE.test(id)) {
+    throw new Error(`Invalid camera id "${id}" (use lowercase letters, digits, - or _)`);
+  }
+  const host = String(raw?.host ?? existing?.host ?? '').trim();
+  if (!host || !HOST_RE.test(host)) {
+    throw new Error(`Invalid camera host for "${id}"`);
+  }
+  const cleanPath = (val, fallback) => String(val ?? fallback).trim().replace(/^\/+/, '') || fallback;
+  const rawPassword = raw?.password;
+  const password = typeof rawPassword === 'string' && rawPassword.length > 0
+    ? rawPassword
+    : (existing?.password ?? '');
+  return {
+    id,
+    name: String(raw?.name ?? existing?.name ?? id).trim() || id,
+    host,
+    rtspPort: clampInt(raw?.rtspPort ?? existing?.rtspPort, 1, 65535) ?? 554,
+    onvifPort: clampInt(raw?.onvifPort ?? existing?.onvifPort, 1, 65535) ?? 2020,
+    username: String(raw?.username ?? existing?.username ?? 'admin').trim() || 'admin',
+    password,
+    mainPath: cleanPath(raw?.mainPath ?? existing?.mainPath, 'stream1'),
+    subPath: cleanPath(raw?.subPath ?? existing?.subPath, 'stream2'),
+    enabled: raw?.enabled !== undefined ? Boolean(raw.enabled) : (existing?.enabled ?? true),
+    record: raw?.record !== undefined ? Boolean(raw.record) : (existing?.record ?? true),
+  };
+}
+
+/**
+ * @param {CameraEntry} cam
+ */
+export function sanitizeCameraForView(cam) {
+  return {
+    id: cam.id,
+    name: cam.name,
+    host: cam.host,
+    rtspPort: cam.rtspPort,
+    onvifPort: cam.onvifPort,
+    username: cam.username,
+    hasPassword: Boolean(cam.password),
+    mainPath: cam.mainPath,
+    subPath: cam.subPath,
+    enabled: cam.enabled,
+    record: cam.record,
+  };
+}
+
+/**
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+function normalizeLoopbackGo2rtcUrl(rawUrl) {
+  const candidate = String(rawUrl || 'http://127.0.0.1:1984').trim();
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== 'http:') throw new Error('go2rtcUrl must use http://');
+  const h = parsed.hostname.toLowerCase();
+  if (h !== '127.0.0.1' && h !== 'localhost') {
+    throw new Error('go2rtcUrl must bind to 127.0.0.1 or localhost');
+  }
+  return parsed.origin;
+}
+
+/**
+ * @param {import('../_shared/types.d.ts').PluginPaths} paths
+ */
+export function loadCameraConfig(paths) {
+  const raw = readConfig(paths.configPath, DEFAULT_CONFIG);
+  const storageRaw = typeof raw.storageDir === 'string' ? raw.storageDir.trim() : '';
+  const storageDir = storageRaw
+    ? resolve(storageRaw)
+    : (existsSync('/mnt/data/camera') ? '/mnt/data/camera' : join(paths.homeDir, 'camera'));
+
+  /** @type {CameraEntry[]} */
+  const cameras = [];
+  if (Array.isArray(raw.cameras)) {
+    for (const item of raw.cameras) {
+      if (!item || typeof item !== 'object') continue;
+      try {
+        cameras.push(normalizeCameraEntry(item));
+      } catch {
+        /* skip malformed camera entry */
+      }
+    }
+  }
+  let go2rtcUrl = 'http://127.0.0.1:1984';
+  try {
+    go2rtcUrl = normalizeLoopbackGo2rtcUrl(raw.go2rtcUrl);
+  } catch {
+    go2rtcUrl = 'http://127.0.0.1:1984';
+  }
+  const defaultCameraId = String(raw.defaultCameraId || cameras[0]?.id || '').trim();
+  const go2rtcConfigPath = typeof raw.go2rtcConfigPath === 'string' && raw.go2rtcConfigPath.trim()
+    ? resolve(raw.go2rtcConfigPath.trim())
+    : '';
+
+  return {
+    storageDir,
+    maxStorageGb: clampInt(raw.maxStorageGb, 1, 20_000) ?? 75,
+    minFreeGb: clampInt(raw.minFreeGb, 1, 2_000) ?? 10,
+    segmentSeconds: clampInt(raw.segmentSeconds, 60, 3600) ?? 600,
+    go2rtcUrl,
+    go2rtcConfigPath,
+    visionModel: String(raw.visionModel || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash',
+    defaultCameraId,
+    cameras,
+  };
+}
+
+/**
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ */
+function configToPersistable(cfg) {
+  return {
+    storageDir: cfg.storageDir,
+    maxStorageGb: cfg.maxStorageGb,
+    minFreeGb: cfg.minFreeGb,
+    segmentSeconds: cfg.segmentSeconds,
+    go2rtcUrl: cfg.go2rtcUrl,
+    ...(cfg.go2rtcConfigPath ? { go2rtcConfigPath: cfg.go2rtcConfigPath } : {}),
+    visionModel: cfg.visionModel,
+    defaultCameraId: cfg.defaultCameraId,
+    cameras: cfg.cameras,
+  };
+}
+
+/**
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ */
+function sanitizeConfigForView(cfg) {
+  return {
+    storageDir: cfg.storageDir,
+    maxStorageGb: cfg.maxStorageGb,
+    minFreeGb: cfg.minFreeGb,
+    segmentSeconds: cfg.segmentSeconds,
+    go2rtcUrl: cfg.go2rtcUrl,
+    visionModel: cfg.visionModel,
+    defaultCameraId: cfg.defaultCameraId,
+    cameras: cfg.cameras.map(sanitizeCameraForView),
+  };
+}
+
+/**
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ * @param {Record<string, unknown>} [args]
+ * @returns {CameraEntry}
+ */
+function pickCamera(cfg, args = {}) {
+  const requestedId = String(args?.cameraId ?? cfg.defaultCameraId ?? '').trim().toLowerCase();
+  const cam = (requestedId ? cfg.cameras.find(c => c.id === requestedId) : undefined)
+    ?? cfg.cameras.find(c => c.enabled)
+    ?? cfg.cameras[0];
+  if (!cam) {
+    throw new Error('尚未配置摄像头；请先在配置中添加摄像头 IP 与本地访问凭据');
+  }
+  return cam;
+}
+
+/**
+ * @param {CameraEntry} cam
+ * @param {'main' | 'sub'} [quality]
+ * @returns {string}
+ */
+export function buildRtspUrl(cam, quality = 'main') {
+  const path = quality === 'sub' ? cam.subPath : cam.mainPath;
+  const user = encodeURIComponent(cam.username || 'admin');
+  const pass = encodeURIComponent(cam.password || '');
+  const auth = cam.password ? `${user}:${pass}@` : `${user}@`;
+  return `rtsp://${auth}${cam.host}:${cam.rtspPort}/${path}`;
+}
+
+/**
+ * @param {string} pluginDataDir
+ * @returns {string}
+ */
+export function ensureStreamSecretSync(pluginDataDir) {
+  ensurePrivateDir(pluginDataDir);
+  const secretPath = join(pluginDataDir, 'stream-secret');
+  if (existsSync(secretPath)) {
+    const raw = readFileSync(secretPath, 'utf8').trim();
+    if (SECRET_HEX_RE.test(raw)) return raw.toLowerCase();
+  }
+  const secret = randomBytes(32).toString('hex');
+  writeFileSync(secretPath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(secretPath, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return secret;
+}
+
+/**
+ * @param {string} path
+ * @param {string} secret
+ * @param {string} scope
+ * @param {number} [nowSec]
+ * @param {Record<string, string>} [extraQuery]
+ * @returns {string}
+ */
+export function signCameraMediaUrl(path, secret, scope, nowSec = Math.floor(Date.now() / 1000), extraQuery = {}) {
+  const exp = nowSec + URL_TTL_SEC;
+  const sig = createHmac('sha256', secret).update(`${scope}:${exp}`).digest('hex');
+  const params = new URLSearchParams({ exp: String(exp), sig, ...extraQuery });
+  return `${path}?${params.toString()}`;
+}
+
+/**
+ * @param {string} str
+ * @returns {string}
+ */
+function yamlQuote(str) {
+  return JSON.stringify(String(str ?? ''));
+}
+
+/**
+ * Sync go2rtc config YAML if configured or present at ~/.config/friday/camera-go2rtc.yaml.
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ * @param {typeof fetch} fetchFn
+ */
+async function syncGo2rtcConfig(cfg, fetchFn) {
+  const defaultYamlPath = join(homedir(), '.config', 'friday', 'camera-go2rtc.yaml');
+  const yamlPath = cfg.go2rtcConfigPath || (existsSync(defaultYamlPath) ? defaultYamlPath : '');
+  if (!yamlPath) return;
+
+  const lines = [
+    'api:',
+    '  listen: "127.0.0.1:1984"',
+    'rtsp:',
+    '  listen: "127.0.0.1:8554"',
+    'streams:',
+  ];
+  for (const cam of cfg.cameras) {
+    if (!cam.enabled) continue;
+    lines.push(`  ${cam.id}_main: ${yamlQuote(buildRtspUrl(cam, 'main'))}`);
+    lines.push(`  ${cam.id}_sub: ${yamlQuote(buildRtspUrl(cam, 'sub'))}`);
+  }
+  const yamlDir = resolve(yamlPath, '..');
+  mkdirSync(yamlDir, { recursive: true, mode: 0o700 });
+  writeFileSync(yamlPath, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(yamlPath, 0o600);
+  } catch {
+    /* ignore */
+  }
+
+  // Hot-update go2rtc streams if running
+  for (const cam of cfg.cameras) {
+    if (!cam.enabled) continue;
+    for (const quality of /** @type {const} */ (['main', 'sub'])) {
+      try {
+        const u = new URL(`${cfg.go2rtcUrl}/api/streams`);
+        u.searchParams.set('name', `${cam.id}_${quality}`);
+        u.searchParams.set('src', buildRtspUrl(cam, quality));
+        await fetchFn(u.toString(), { method: 'PUT', signal: AbortSignal.timeout(2500) });
+      } catch {
+        /* go2rtc may not be running in tests or offline */
+      }
+    }
+  }
+}
+
+/**
+ * Probe go2rtc loopback API for registered stream status.
+ * @param {string} go2rtcUrl
+ * @param {typeof fetch} fetchFn
+ */
+async function probeGo2rtc(go2rtcUrl, fetchFn) {
+  try {
+    const res = await fetchFn(`${go2rtcUrl}/api/streams`, { signal: AbortSignal.timeout(1500) });
+    if (!res.ok) return { running: false, status: res.status, streamCount: 0, streams: [] };
+    const data = /** @type {Record<string, unknown>} */ (await res.json());
+    const names = data && typeof data === 'object' ? Object.keys(data) : [];
+    return { running: true, status: res.status, streamCount: names.length, streams: names };
+  } catch {
+    return { running: false, status: null, streamCount: 0, streams: [] };
+  }
+}
+
+/**
+ * Capture a real-time JPEG frame from go2rtc or fallback to ffmpeg RTSP grab.
+ * @param {CameraEntry} cam
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ * @param {'main' | 'sub'} quality
+ * @param {typeof fetch} fetchFn
+ * @returns {Promise<{ bytes: Buffer; source: 'go2rtc' | 'rtsp' }>}
+ */
+async function captureJpegBytes(cam, cfg, quality, fetchFn) {
+  const srcName = `${cam.id}_${quality === 'sub' ? 'sub' : 'main'}`;
+  try {
+    const res = await fetchFn(`${cfg.go2rtcUrl}/api/frame.jpeg?src=${encodeURIComponent(srcName)}`, {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 256) {
+        return { bytes: buf, source: 'go2rtc' };
+      }
+    }
+  } catch {
+    /* fallback to direct ffmpeg */
+  }
+
+  const rtspUrl = buildRtspUrl(cam, quality === 'sub' ? 'sub' : 'main');
+  const { stdout } = await execFileAsync(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-rtsp_transport',
+      'tcp',
+      '-rw_timeout',
+      '10000000',
+      '-i',
+      rtspUrl,
+      '-frames:v',
+      '1',
+      '-f',
+      'image2',
+      '-c:v',
+      'mjpeg',
+      '-q:v',
+      '2',
+      'pipe:1',
+    ],
+    { encoding: 'buffer', maxBuffer: 12 * 1024 * 1024, timeout: 15_000 },
+  );
+  if (!stdout || stdout.length < 256) {
+    throw new Error('Captured empty JPEG frame');
+  }
+  return { bytes: stdout, source: 'rtsp' };
+}
+
+/**
+ * Downscale JPEG if larger than maxBytes or too wide for fast multimodal inference.
+ * @param {Buffer} jpegBytes
+ * @returns {Promise<Buffer>}
+ */
+async function shrinkJpegForVisionIfNeeded(jpegBytes) {
+  if (jpegBytes.length <= 1_400_000) return jpegBytes;
+  try {
+    const out = await new Promise((resolveOut, rejectOut) => {
+      const child = spawn(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-f',
+          'image2pipe',
+          '-i',
+          'pipe:0',
+          '-vf',
+          'scale=1920:-2',
+          '-f',
+          'image2',
+          '-c:v',
+          'mjpeg',
+          '-q:v',
+          '4',
+          'pipe:1',
+        ],
+        { stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+      /** @type {Buffer[]} */
+      const chunks = [];
+      let total = 0;
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        rejectOut(new Error('ffmpeg resize timeout'));
+      }, 10_000);
+      timer.unref?.();
+      child.stdout.on('data', chunk => {
+        total += chunk.length;
+        if (total <= 8 * 1024 * 1024) chunks.push(chunk);
+      });
+      child.once('error', err => {
+        clearTimeout(timer);
+        rejectOut(err);
+      });
+      child.once('exit', code => {
+        clearTimeout(timer);
+        if (code === 0) resolveOut(Buffer.concat(chunks));
+        else rejectOut(new Error(`ffmpeg exited ${code}`));
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(jpegBytes);
+    });
+    if (Buffer.isBuffer(out) && out.length > 256) return out;
+  } catch {
+    /* fallback to original bytes */
+  }
+  return jpegBytes;
+}
+
+/**
+ * Resolve staging directory for IM attachments (`FRIDAY_WECHAT_ATTACHMENT_DIR` or `<homeDir>/wechat-files`).
+ * @param {string} homeDir
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {string}
+ */
+export function resolveAttachmentOutboxDir(homeDir, env = process.env) {
+  const override = String(env.FRIDAY_WECHAT_ATTACHMENT_DIR || env.SUPER_AGENT_WECHAT_ATTACHMENT_DIR || '').trim();
+  return override ? resolve(override) : join(resolve(homeDir), 'wechat-files');
+}
+
+/**
+ * Stage a binary file in the attachment outbox so Router `send_file` can deliver it.
+ * @param {string} homeDir
+ * @param {Record<string, string | undefined>} env
+ * @param {string} fileName
+ * @param {Buffer} bytes
+ */
+function stageBinaryBuffer(homeDir, env, fileName, bytes) {
+  const outboxDir = resolveAttachmentOutboxDir(homeDir, env);
+  ensurePrivateDir(outboxDir);
+  const targetPath = join(outboxDir, fileName);
+  writeFileSync(targetPath, bytes, { mode: 0o600 });
+  try {
+    chmodSync(targetPath, 0o600);
+  } catch {
+    /* ignore */
+  }
+  return { fileName, filePath: targetPath, sizeBytes: bytes.length };
+}
+
+/**
+ * Resolve Google Vision / Gemini API credentials from deps or host model-hub.json.
+ * @param {Record<string, unknown>} args
+ * @param {import('../_shared/types.d.ts').PluginPaths} paths
+ * @param {import('../_shared/types.d.ts').PluginExecutionContext} deps
+ */
+export function resolveVisionCredentials(args = {}, paths, deps = {}) {
+  const explicitKey = typeof args?.apiKey === 'string' ? args.apiKey.trim() : '';
+  const explicitBase = typeof args?.baseUrl === 'string' ? args.baseUrl.trim() : '';
+  if (explicitKey) {
+    return { apiKey: explicitKey, baseUrl: explicitBase || DEFAULT_GOOGLE_BASE_URL };
+  }
+  if (typeof deps?.getDecisionCredentials === 'function') {
+    try {
+      const creds = deps.getDecisionCredentials();
+      const key = typeof creds?.apiKey === 'string' ? creds.apiKey.trim() : '';
+      if (key) {
+        return {
+          apiKey: key,
+          baseUrl: explicitBase || (typeof creds?.baseUrl === 'string' ? creds.baseUrl.trim() : '') || DEFAULT_GOOGLE_BASE_URL,
+        };
+      }
+    } catch {
+      /* fall through */
+    }
+  }
+  const hubPath = join(paths.homeDir, 'sdk', 'model-hub.json');
+  const hub = readJsonSafe(hubPath, /** @type {Record<string, any>} */ ({}));
+  const key = String(hub?.decision?.apiKey || hub?.providers?.google?.apiKey || '').trim();
+  if (key) {
+    const base = String(hub?.decision?.baseUrl || hub?.providers?.google?.baseUrl || '').trim();
+    return { apiKey: key, baseUrl: explicitBase || base || DEFAULT_GOOGLE_BASE_URL };
+  }
+  return undefined;
+}
+
+/**
+ * Build Gemini generateContent endpoint URL.
+ * @param {string} baseUrl
+ * @param {string} model
+ * @returns {string}
+ */
+export function buildGeminiGenerateUrl(baseUrl, model) {
+  const clean = String(baseUrl || DEFAULT_GOOGLE_BASE_URL).trim().replace(/\/+$/, '');
+  const prefix = /\/v\d+(?:alpha|beta)?$/i.test(clean) ? clean : `${clean}/v1beta`;
+  return `${prefix}/models/${encodeURIComponent(model)}:generateContent`;
+}
+
+/**
+ * Analyze JPEG image via Gemini multimodal generateContent API.
+ * @param {{
+ *   apiKey: string;
+ *   baseUrl: string;
+ *   model: string;
+ *   prompt: string;
+ *   jpegBytes: Buffer;
+ *   fetchFn: typeof fetch;
+ * }} params
+ * @returns {Promise<{ text: string; model: string }>}
+ */
+export async function analyzeImageWithGemini(params) {
+  const candidates = [params.model, ...FALLBACK_VISION_MODELS].filter(
+    (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx,
+  );
+  const b64 = params.jpegBytes.toString('base64');
+  let lastErr = 'Vision request failed';
+
+  for (const model of candidates) {
+    const endpoint = buildGeminiGenerateUrl(params.baseUrl, model);
+    const res = await params.fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-goog-api-key': params.apiKey,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: params.prompt },
+              { inline_data: { mime_type: 'image/jpeg', data: b64 } },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 1024,
+        },
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+
+    if (res.status === 404) {
+      lastErr = `Model ${model} returned 404`;
+      continue;
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Vision API HTTP ${res.status}: ${errText.slice(0, 240)}`);
+    }
+    const payload = /** @type {Record<string, any>} */ (await res.json());
+    const parts = payload?.candidates?.[0]?.content?.parts;
+    const text = Array.isArray(parts)
+      ? parts.map(p => (typeof p?.text === 'string' ? p.text : '')).join('').trim()
+      : '';
+    if (!text) {
+      throw new Error('Vision API returned empty text');
+    }
+    return { text, model };
+  }
+
+  throw new Error(lastErr);
+}
+
+/**
+ * Build signed recording segment items for UI and API responses.
+ * @param {import('./recordings.mjs').RecordingSegment[]} items
+ * @param {string} secret
+ * @param {number} nowSec
+ */
+function signRecordingItems(items, secret, nowSec) {
+  return items.map(seg => {
+    const scope = `rec:${seg.cameraId}:${seg.bucket}:${seg.relPath}`;
+    const basePath = `/media/camera/recording/${seg.cameraId}/${seg.bucket}/${seg.relPath}`;
+    return {
+      cameraId: seg.cameraId,
+      bucket: seg.bucket,
+      relPath: seg.relPath,
+      date: seg.date,
+      filename: seg.filename,
+      sizeBytes: seg.sizeBytes,
+      mtimeMs: seg.mtimeMs,
+      recordingActive: seg.recordingActive,
+      playUrl: signCameraMediaUrl(basePath, secret, scope, nowSec),
+      downloadUrl: signCameraMediaUrl(basePath, secret, scope, nowSec, { download: '1' }),
+    };
+  });
+}
+
+/**
+ * Format timestamp compactly for staged filenames.
+ * @param {Date} [d]
+ */
+function compactTimestamp(d = new Date()) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+/**
+ * Execute a camera plugin action.
+ * @param {string} action
+ * @param {Record<string, unknown>} [args]
+ * @param {import('../_shared/types.d.ts').PluginExecutionContext & Record<string, any>} [deps]
+ * @returns {Promise<import('../_shared/types.d.ts').PluginActionResult>}
+ */
+export async function run(action = 'dashboard', args = {}, deps = {}) {
+  const paths = resolvePluginPaths('camera', deps, { streamSecretPath: 'stream-secret' });
+  const fetchFn = deps.fetch ?? globalThis.fetch;
+  const nowMs = typeof deps.nowFn === 'function' ? deps.nowFn() : Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const env = deps.env ?? process.env;
+
+  const cfg = loadCameraConfig(paths);
+  const onvifOpts = { fetchFn, timeoutMs: 5000 };
+
+  try {
+    if (action === 'config') {
+      const op = String(args?.op ?? 'get').trim().toLowerCase();
+      if (op === 'get') {
+        return success('摄像头配置', `已配置 ${cfg.cameras.length} 台摄像头，存储目录 ${cfg.storageDir}`, {
+          config: sanitizeConfigForView(cfg),
+        });
+      }
+
+      const updated = await withFileLock(paths.configPath, async () => {
+        const current = loadCameraConfig(paths);
+        if (op === 'set') {
+          if (args?.storageDir !== undefined) {
+            const sd = String(args.storageDir).trim();
+            if (!sd) throw new Error('storageDir cannot be empty');
+            current.storageDir = resolve(sd);
+          }
+          if (args?.maxStorageGb !== undefined) {
+            current.maxStorageGb = clampInt(args.maxStorageGb, 1, 20_000) ?? current.maxStorageGb;
+          }
+          if (args?.minFreeGb !== undefined) {
+            current.minFreeGb = clampInt(args.minFreeGb, 1, 2_000) ?? current.minFreeGb;
+          }
+          if (args?.segmentSeconds !== undefined) {
+            current.segmentSeconds = clampInt(args.segmentSeconds, 60, 3600) ?? current.segmentSeconds;
+          }
+          if (args?.go2rtcUrl !== undefined) {
+            current.go2rtcUrl = normalizeLoopbackGo2rtcUrl(String(args.go2rtcUrl ?? ''));
+          }
+          if (args?.visionModel !== undefined) {
+            const vm = String(args.visionModel).trim();
+            if (vm) current.visionModel = vm;
+          }
+          if (args?.defaultCameraId !== undefined) {
+            current.defaultCameraId = String(args.defaultCameraId).trim().toLowerCase();
+          }
+        } else if (op === 'upsert-camera') {
+          const camPayload = /** @type {Record<string, any>} */ (
+            args?.camera && typeof args.camera === 'object' ? args.camera : args
+          );
+          const targetId = String(camPayload?.id ?? '').trim().toLowerCase();
+          const idx = current.cameras.findIndex(c => c.id === targetId);
+          const nextCam = normalizeCameraEntry(camPayload, idx >= 0 ? current.cameras[idx] : undefined);
+          if (idx >= 0) current.cameras[idx] = nextCam;
+          else current.cameras.push(nextCam);
+          if (!current.defaultCameraId) current.defaultCameraId = nextCam.id;
+        } else if (op === 'remove-camera') {
+          const targetId = String(args?.cameraId ?? args?.id ?? '').trim().toLowerCase();
+          const before = current.cameras.length;
+          current.cameras = current.cameras.filter(c => c.id !== targetId);
+          if (current.cameras.length === before) {
+            throw new Error(`Camera not found: ${targetId}`);
+          }
+          if (current.defaultCameraId === targetId) {
+            current.defaultCameraId = current.cameras[0]?.id ?? '';
+          }
+        } else {
+          throw new Error(`Unknown config op: ${op}`);
+        }
+
+        writeConfig(paths.configPath, configToPersistable(current));
+        await syncGo2rtcConfig(current, fetchFn);
+        return current;
+      });
+
+      return success('配置已更新', `摄像头数量：${updated.cameras.length}，配额 ${updated.maxStorageGb} GB`, {
+        config: sanitizeConfigForView(updated),
+      });
+    }
+
+    if (action === 'dashboard' || action === 'status') {
+      const secret = ensureStreamSecretSync(paths.pluginDataDir);
+      const overview = getStorageOverview(cfg.storageDir, { nowMs });
+      const go2rtc = await probeGo2rtc(cfg.go2rtcUrl, fetchFn);
+      const recorderStatus = readJsonSafe(join(cfg.storageDir, '.recorder-status.json'), null);
+
+      const selectedCam = cfg.cameras.length > 0 ? pickCamera(cfg, args) : null;
+      const scan = selectedCam
+        ? scanCameraRecordings(cfg.storageDir, selectedCam.id, {
+            nowMs,
+            dateFilter: typeof args?.date === 'string' ? args.date : undefined,
+          })
+        : { dates: [], raw: [], saved: [], rawBytes: 0, savedBytes: 0, totalBytes: 0, segmentCount: 0 };
+
+      let onvifInfo = null;
+      let onvifTime = null;
+      let ptzStatus = null;
+      let presets = [];
+      let online = null;
+
+      if (selectedCam && (action === 'status' || args?.live === true)) {
+        try {
+          onvifInfo = await getDeviceInfo(selectedCam, onvifOpts);
+          online = true;
+        } catch {
+          online = false;
+        }
+        if (online) {
+          onvifTime = await getSystemTime(selectedCam, onvifOpts).catch(() => null);
+          ptzStatus = await getPtzStatus(selectedCam, 'profile_1', onvifOpts).catch(() => null);
+          presets = await getPresets(selectedCam, 'profile_1', onvifOpts).catch(() => []);
+        }
+      }
+
+      const streamUrls = selectedCam
+        ? {
+            liveSubUrl: signCameraMediaUrl(`/media/camera/live/${selectedCam.id}/sub.mp4`, secret, `live:${selectedCam.id}:sub`, nowSec),
+            liveMainUrl: signCameraMediaUrl(`/media/camera/live/${selectedCam.id}/main.mp4`, secret, `live:${selectedCam.id}:main`, nowSec),
+            snapshotUrl: signCameraMediaUrl(`/media/camera/snapshot/${selectedCam.id}.jpg`, secret, `snapshot:${selectedCam.id}`, nowSec),
+          }
+        : null;
+
+      const maxBytes = cfg.maxStorageGb * 1024 * 1024 * 1024;
+      const usedGb = (overview.totalBytes / (1024 ** 3)).toFixed(2);
+      const freeGb = overview.fsFreeBytes !== null ? (overview.fsFreeBytes / (1024 ** 3)).toFixed(1) : '?';
+
+      const msg = selectedCam
+        ? `${selectedCam.name} (${selectedCam.host})｜已录 ${usedGb}/${cfg.maxStorageGb} GB（磁盘余 ${freeGb} GB）｜go2rtc ${go2rtc.running ? '在线' : '未连接'}`
+        : '尚未配置摄像头';
+
+      return success('本地监控概览', msg, {
+        updatedAt: nowMs,
+        config: sanitizeConfigForView(cfg),
+        selectedCamera: selectedCam ? sanitizeCameraForView(selectedCam) : null,
+        online,
+        onvifInfo,
+        onvifTime,
+        ptzStatus,
+        presets,
+        go2rtc,
+        recorder: recorderStatus,
+        storage: {
+          storageDir: overview.storageDir,
+          rawBytes: overview.rawBytes,
+          savedBytes: overview.savedBytes,
+          totalBytes: overview.totalBytes,
+          maxBytes,
+          maxStorageGb: cfg.maxStorageGb,
+          minFreeGb: cfg.minFreeGb,
+          fsFreeBytes: overview.fsFreeBytes,
+          fsTotalBytes: overview.fsTotalBytes,
+          rawCount: overview.rawCount,
+          savedCount: overview.savedCount,
+        },
+        streamUrls,
+        recordings: {
+          dates: scan.dates,
+          raw: signRecordingItems(scan.raw.slice(0, 60), secret, nowSec),
+          saved: signRecordingItems(scan.saved.slice(0, 60), secret, nowSec),
+        },
+      });
+    }
+
+    const cam = pickCamera(cfg, args);
+
+    if (action === 'snapshot') {
+      const quality = args?.quality === 'sub' ? 'sub' : 'main';
+      const stageFile = args?.stageFile !== false;
+      const { bytes, source } = await captureJpegBytes(cam, cfg, quality, fetchFn);
+      let staged = null;
+      if (stageFile) {
+        const fileName = `camera-${cam.id}-${compactTimestamp(new Date(nowMs))}.jpg`;
+        staged = stageBinaryBuffer(paths.homeDir, env, fileName, bytes);
+      }
+      const secret = ensureStreamSecretSync(paths.pluginDataDir);
+      return success(
+        '抓拍完成',
+        `已从 ${cam.name} 抓拍 ${quality === 'sub' ? '流畅' : '4K 高清'}画面（${Math.round(bytes.length / 1024)} KB）${staged ? `，已暂存 ${staged.fileName}` : ''}`,
+        {
+          cameraId: cam.id,
+          quality,
+          source,
+          sizeBytes: bytes.length,
+          snapshotUrl: signCameraMediaUrl(`/media/camera/snapshot/${cam.id}.jpg`, secret, `snapshot:${cam.id}`, nowSec),
+          ...(staged ? { stagedFileName: staged.fileName, stagedFilePath: staged.filePath } : {}),
+        },
+      );
+    }
+
+    if (action === 'analyze') {
+      const creds = resolveVisionCredentials(args, paths, deps);
+      if (!creds) {
+        return failure('视觉分析未配置', '未找到 Google / Gemini API 凭据，请在模型中心配置后重试。');
+      }
+      const prompt = String(
+        args?.prompt || '请用中文简明描述当前监控画面中的主要场景、人物/宠物/物品状态及有无异常。',
+      ).trim();
+      const quality = args?.quality === 'sub' ? 'sub' : 'main';
+      const stageFile = Boolean(args?.stageFile);
+
+      const { bytes, source } = await captureJpegBytes(cam, cfg, quality, fetchFn);
+      let staged = null;
+      if (stageFile) {
+        const fileName = `camera-${cam.id}-${compactTimestamp(new Date(nowMs))}.jpg`;
+        staged = stageBinaryBuffer(paths.homeDir, env, fileName, bytes);
+      }
+      const visionBytes = await shrinkJpegForVisionIfNeeded(bytes);
+      const model = String(args?.model || cfg.visionModel || 'gemini-3.8-flash').trim();
+      const result = await analyzeImageWithGemini({
+        apiKey: creds.apiKey,
+        baseUrl: creds.baseUrl,
+        model,
+        prompt,
+        jpegBytes: visionBytes,
+        fetchFn,
+      });
+
+      return success('AI 画面分析', result.text, {
+        cameraId: cam.id,
+        cameraName: cam.name,
+        model: result.model,
+        captureSource: source,
+        analyzedAt: nowMs,
+        analysis: result.text,
+        ...(staged ? { stagedFileName: staged.fileName, stagedFilePath: staged.filePath } : {}),
+      });
+    }
+
+    if (action === 'ptz') {
+      const direction = String(args?.direction ?? 'stop').trim().toLowerCase();
+      if (!['left', 'right', 'up', 'down', 'stop'].includes(direction)) {
+        return failure('云台参数无效', 'direction 必须是 left / right / up / down / stop 之一');
+      }
+      const res = await ptzContinuousMove(
+        cam,
+        {
+          direction: /** @type {'left' | 'right' | 'up' | 'down' | 'stop'} */ (direction),
+          speed: args?.speed !== undefined ? Number(args.speed) : undefined,
+          durationMs: args?.durationMs !== undefined ? Number(args.durationMs) : undefined,
+        },
+        { fetchFn, timeoutMs: 5000 },
+      );
+      const status = await getPtzStatus(cam, 'profile_1', onvifOpts).catch(() => null);
+      return success('云台控制完成', `${cam.name} 云台操作：${direction}`, { ...res, ptzStatus: status });
+    }
+
+    if (action === 'presets') {
+      const op = String(args?.op ?? 'list').trim().toLowerCase();
+      if (op === 'list') {
+        const presets = await getPresets(cam, 'profile_1', onvifOpts);
+        return success('云台预置位', `共读取到 ${presets.length} 个预置位`, { presets });
+      }
+      if (op === 'goto') {
+        const token = String(args?.presetToken ?? args?.token ?? '').trim();
+        if (!token) return failure('缺少预置位编号', '请传入 presetToken');
+        await gotoPreset(cam, token, 'profile_1', onvifOpts);
+        return success('已转至预置位', `${cam.name} 正在转至预置位 ${token}`, { presetToken: token });
+      }
+      if (op === 'save') {
+        const name = String(args?.name ?? '').trim() || `preset_${Date.now()}`;
+        const token = args?.presetToken ? String(args.presetToken).trim() : undefined;
+        const saved = await setPreset(cam, name, token, 'profile_1', onvifOpts);
+        const presets = await getPresets(cam, 'profile_1', onvifOpts).catch(() => []);
+        return success('预置位已保存', `已保存预置位 "${saved.presetName}" (token=${saved.presetToken})`, {
+          saved,
+          presets,
+        });
+      }
+      return failure('未知预置位操作', `不支持 op=${op}`);
+    }
+
+    if (action === 'recordings') {
+      const secret = ensureStreamSecretSync(paths.pluginDataDir);
+      const bucket = args?.bucket === 'saved' ? 'saved' : 'raw';
+      const dateFilter = typeof args?.date === 'string' && DATE_DIR_RE.test(args.date) ? args.date : undefined;
+      const limit = clampInt(args?.limit, 1, 500) ?? 100;
+      const scan = scanCameraRecordings(cfg.storageDir, cam.id, { nowMs, dateFilter });
+      const list = bucket === 'saved' ? scan.saved : scan.raw;
+      return success(
+        '录像原片列表',
+        `${cam.name} ${bucket === 'saved' ? '锁定归档' : '循环原片'} 共 ${list.length} 个分片`,
+        {
+          cameraId: cam.id,
+          bucket,
+          dates: scan.dates,
+          rawBytes: scan.rawBytes,
+          savedBytes: scan.savedBytes,
+          items: signRecordingItems(list.slice(0, limit), secret, nowSec),
+        },
+      );
+    }
+
+    if (action === 'archive') {
+      const relPath = String(args?.relPath ?? '').trim();
+      const label = String(args?.label ?? '').trim();
+      const archived = archiveRecording(cfg.storageDir, cam.id, relPath, label);
+      return success('已锁定归档', `原片已永久保存到 saved/${archived.filename}`, archived);
+    }
+
+    if (action === 'delete-saved') {
+      const filename = String(args?.filename ?? args?.relPath ?? '').trim();
+      const res = deleteSavedRecording(cfg.storageDir, cam.id, filename);
+      return success('已删除归档', `已删除 saved/${res.filename}`, res);
+    }
+
+    if (action === 'clip') {
+      const bucket = args?.bucket === 'saved' ? 'saved' : 'raw';
+      const scan = scanCameraRecordings(cfg.storageDir, cam.id, { nowMs });
+      let relPath = String(args?.relPath ?? '').trim();
+      if (!relPath) {
+        const list = bucket === 'saved' ? scan.saved : scan.raw;
+        const finished = list.find(item => !item.recordingActive) ?? list[0];
+        if (!finished) {
+          return failure('暂无可用录像', `${cam.name} 当前在 ${bucket}/ 中没有可截取的原片文件`);
+        }
+        relPath = finished.relPath;
+      }
+
+      const startSec = args?.startSec !== undefined ? Number(args.startSec) : 0;
+      const durationSec = args?.durationSec !== undefined ? Number(args.durationSec) : 30;
+      const outboxDir = resolveAttachmentOutboxDir(paths.homeDir, env);
+      ensurePrivateDir(outboxDir);
+      const fileName = `camera-clip-${cam.id}-${compactTimestamp(new Date(nowMs))}.mp4`;
+      const outputPath = join(outboxDir, fileName);
+
+      const res = await extractClipFromRecording(cfg.storageDir, cam.id, {
+        bucket,
+        relPath,
+        startSec,
+        durationSec,
+        outputPath,
+        maxBytes: 15 * 1024 * 1024,
+      });
+
+      return success(
+        '短片截取完成',
+        `已从 ${relPath} 截取 ${durationSec}s 短片（${(res.sizeBytes / (1024 * 1024)).toFixed(2)} MB${res.transcoded ? '，已压缩适配发送' : '，无损原片截取'}），暂存为 ${fileName}`,
+        {
+          cameraId: cam.id,
+          sourceRelPath: relPath,
+          sizeBytes: res.sizeBytes,
+          transcoded: res.transcoded,
+          stagedFileName: fileName,
+          stagedFilePath: outputPath,
+        },
+      );
+    }
+
+    if (action === 'ntp-sync') {
+      const res = await syncCameraTime(cam, new Date(nowMs), onvifOpts);
+      const statusFile = join(cfg.storageDir, '.recorder-status.json');
+      if (existsSync(cfg.storageDir)) {
+        const prev = readJsonSafe(statusFile, /** @type {Record<string, any>} */ ({}));
+        writeJsonAtomic(statusFile, { ...prev, lastNtpSyncAt: nowMs });
+      }
+      return success('本地校时成功', `已使用主机本地时间同步 ${cam.name} (${cam.host}) 时钟（${res.timeZone}）`, res);
+    }
+
+    return failure('未知动作', `camera 插件不支持动作: ${action}`);
+  } catch (err) {
+    return failure('操作失败', sanitizeCameraError(err, cfg.cameras));
+  }
+}
+
+export default { actions: ACTIONS, run };

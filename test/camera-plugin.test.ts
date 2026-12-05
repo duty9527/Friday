@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { Writable } from 'node:stream';
+import {
+  ensureCameraStreamSecret,
+  serveCameraMedia,
+  signCameraToken,
+  verifyCameraToken,
+} from '../src/camera-media.js';
+import { run as runCamera } from '../plugins/camera/index.mjs';
+import {
+  buildWsseHeader,
+  parseDeviceInfoXml,
+  parsePresetsXml,
+  parsePtzStatusXml,
+  parseSystemTimeXml,
+} from '../plugins/camera/onvif.mjs';
+import {
+  archiveRecording,
+  deleteSavedRecording,
+  enforceDiskQuota,
+  scanCameraRecordings,
+} from '../plugins/camera/recordings.mjs';
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeMockRes() {
+  const chunks: Buffer[] = [];
+  let statusCode = 200;
+  let headers: Record<string, string> = {};
+  const emitter = new EventEmitter();
+
+  const stream = new Writable({
+    write(chunk, _enc, cb) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      cb();
+    },
+  });
+
+  const res = Object.assign(stream, {
+    headersSent: false,
+    destroyed: false,
+    socket: { setTimeout: () => {} },
+    writeHead(code: number, hdrs?: Record<string, string>) {
+      statusCode = code;
+      headers = Object.fromEntries(
+        Object.entries(hdrs ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
+      );
+      this.headersSent = true;
+      return this;
+    },
+    setHeader(k: string, v: string) {
+      headers[k.toLowerCase()] = String(v);
+    },
+    on: emitter.on.bind(emitter),
+    once: emitter.once.bind(emitter),
+    off: emitter.off.bind(emitter),
+    emit: emitter.emit.bind(emitter),
+  });
+
+  return {
+    res: res as unknown as ServerResponse,
+    getStatus: () => statusCode,
+    getHeaders: () => headers,
+    getBody: () => Buffer.concat(chunks),
+  };
+}
+
+test('onvif XML parsers & WS-Security header', () => {
+  const wsse = buildWsseHeader('admin', 'dummy-pass', new Date('2026-12-05T06:00:00Z'));
+  assert.match(wsse, /<wsse:Username>admin<\/wsse:Username>/);
+  assert.match(wsse, /<wsu:Created>2026-12-05T06:00:00\.000Z<\/wsu:Created>/);
+  assert.doesNotMatch(wsse, /dummy-pass/);
+
+  const devXml = `<tds:GetDeviceInformationResponse>
+    <tds:Manufacturer>TP-Link</tds:Manufacturer>
+    <tds:Model>TL-IPC48AW-PLUS</tds:Model>
+    <tds:FirmwareVersion>1.0.3</tds:FirmwareVersion>
+    <tds:SerialNumber>8621c04b</tds:SerialNumber>
+    <tds:HardwareId>5.0</tds:HardwareId>
+  </tds:GetDeviceInformationResponse>`;
+  assert.deepEqual(parseDeviceInfoXml(devXml), {
+    manufacturer: 'TP-Link',
+    model: 'TL-IPC48AW-PLUS',
+    firmwareVersion: '1.0.3',
+    serialNumber: '8621c04b',
+    hardwareId: '5.0',
+  });
+
+  const ptzXml = `<tptz:GetStatusResponse><tptz:PTZStatus>
+    <tt:Position><tt:PanTilt x="0.25" y="-0.5" /><tt:Zoom x="0.0" /></tt:Position>
+    <tt:MoveStatus><tt:PanTilt>idle</tt:PanTilt></tt:MoveStatus>
+    <tt:UtcTime>2026-12-05T06:00:00Z</tt:UtcTime>
+  </tptz:PTZStatus></tptz:GetStatusResponse>`;
+  assert.deepEqual(parsePtzStatusXml(ptzXml), {
+    x: 0.25,
+    y: -0.5,
+    zoom: 0,
+    moveStatus: 'idle',
+    utcTime: '2026-12-05T06:00:00Z',
+  });
+
+  const presetsXml = `<tptz:GetPresetsResponse>
+    <tptz:Preset token="1"><tt:Name>客厅全景</tt:Name><tt:PTZPosition><tt:PanTilt x="0.1" y="-0.2" /></tt:PTZPosition></tptz:Preset>
+    <tptz:Preset token="2"><tt:Name>门口</tt:Name></tptz:Preset>
+  </tptz:GetPresetsResponse>`;
+  assert.deepEqual(parsePresetsXml(presetsXml), [
+    { token: '1', name: '客厅全景', x: 0.1, y: -0.2 },
+    { token: '2', name: '门口', x: null, y: null },
+  ]);
+
+  const timeXml = `<tds:SystemDateAndTime><tt:DateTimeType>Manual</tt:DateTimeType>
+    <tt:TimeZone><tt:TZ>CST-8</tt:TZ></tt:TimeZone>
+    <tt:UTCDateTime>
+      <tt:Time><tt:Hour>6</tt:Hour><tt:Minute>15</tt:Minute><tt:Second>30</tt:Second></tt:Time>
+      <tt:Date><tt:Year>2026</tt:Year><tt:Month>12</tt:Month><tt:Day>5</tt:Day></tt:Date>
+    </tt:UTCDateTime></tds:SystemDateAndTime>`;
+  assert.deepEqual(parseSystemTimeXml(timeXml), {
+    dateTimeType: 'Manual',
+    timeZone: 'CST-8',
+    utcIso: '2026-12-05T06:15:30.000Z',
+  });
+});
+
+test('recordings scan, quota cleanup (protects active & saved), archive & delete', () => {
+  const dir = makeTempDir('friday-cam-rec-');
+  try {
+    const camId = 'living-room';
+    const d1 = join(dir, camId, 'raw', '2026-12-04');
+    const d2 = join(dir, camId, 'raw', '2026-12-05');
+    const savedDir = join(dir, camId, 'saved');
+    mkdirSync(d1, { recursive: true });
+    mkdirSync(d2, { recursive: true });
+    mkdirSync(savedDir, { recursive: true });
+
+    const nowMs = Date.UTC(2026, 11, 5, 12, 0, 0);
+    const oldFile = join(d1, '08-00-00.mp4');
+    const midFile = join(d2, '10-00-00.mp4');
+    const activeFile = join(d2, '11-59-00.mp4');
+    const savedFile = join(savedDir, '20261204-important.mp4');
+
+    writeFileSync(oldFile, Buffer.alloc(600_000, 1));
+    writeFileSync(midFile, Buffer.alloc(600_000, 2));
+    writeFileSync(activeFile, Buffer.alloc(600_000, 3));
+    writeFileSync(savedFile, Buffer.alloc(400_000, 4));
+
+    utimesSync(oldFile, new Date(nowMs - 86_400_000), new Date(nowMs - 86_400_000));
+    utimesSync(midFile, new Date(nowMs - 3_600_000), new Date(nowMs - 3_600_000));
+    utimesSync(activeFile, new Date(nowMs - 20_000), new Date(nowMs - 20_000)); // active within 90s/120s grace
+    utimesSync(savedFile, new Date(nowMs - 172_800_000), new Date(nowMs - 172_800_000));
+
+    const scan = scanCameraRecordings(dir, camId, { nowMs });
+    assert.deepEqual(scan.dates, ['2026-12-05', '2026-12-04']);
+    assert.equal(scan.raw.length, 3);
+    assert.equal(scan.saved.length, 1);
+    assert.equal(scan.raw[0]?.recordingActive, true);
+    assert.equal(scan.raw[1]?.recordingActive, false);
+
+    // Trigger quota via minFreeGb vs mocked statfs (free < 10GB) -> deletes oldFile & midFile, skips activeFile & savedFile
+    const cleanup = enforceDiskQuota(dir, {
+      maxStorageGb: 75,
+      minFreeGb: 10,
+      nowMs,
+      statfsFn: () => ({ bavail: 1000, bsize: 4096, blocks: 100_000 }),
+    });
+    assert.equal(cleanup.deletedCount, 2);
+    assert.equal(existsSync(oldFile), false);
+    assert.equal(existsSync(d1), false); // empty past date dir removed
+    assert.equal(existsSync(midFile), false);
+    assert.equal(existsSync(activeFile), true);
+    assert.equal(existsSync(savedFile), true);
+
+    // Archive activeFile safely
+    const archived = archiveRecording(dir, camId, '2026-12-05/11-59-00.mp4', 'fish');
+    assert.equal(archived.filename, '20261205-115900-fish.mp4');
+    assert.equal(existsSync(archived.fullPath), true);
+
+    // Path traversal blocked
+    assert.throws(() => archiveRecording(dir, camId, '../../etc/passwd'));
+    assert.throws(() => deleteSavedRecording(dir, camId, '../raw/2026-12-05/11-59-00.mp4'));
+
+    const del = deleteSavedRecording(dir, camId, archived.filename);
+    assert.equal(del.deleted, true);
+    assert.equal(existsSync(archived.fullPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('camera-media HMAC token verification & Range recording streaming', async () => {
+  const home = makeTempDir('friday-cam-media-');
+  try {
+    const pluginDir = join(home, 'plugins', 'camera');
+    const storageDir = join(home, 'camera');
+    mkdirSync(pluginDir, { recursive: true });
+    mkdirSync(join(storageDir, 'living-room', 'raw', '2026-12-05'), { recursive: true });
+    writeFileSync(join(pluginDir, 'config.json'), JSON.stringify({ storageDir }), 'utf8');
+
+    const mp4Path = join(storageDir, 'living-room', 'raw', '2026-12-05', '12-00-00.mp4');
+    writeFileSync(mp4Path, Buffer.from('0123456789abcdef'));
+
+    const secret = await ensureCameraStreamSecret(home);
+    assert.equal(secret.length, 64);
+
+    const scope = 'rec:living-room:raw:2026-12-05/12-00-00.mp4';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const exp = nowSec + 300;
+    const sig = signCameraToken(secret, scope, exp);
+
+    assert.equal(verifyCameraToken(secret, scope, exp, sig, nowSec), true);
+    assert.equal(verifyCameraToken(secret, scope, nowSec - 1, sig, nowSec), false);
+    assert.equal(verifyCameraToken(secret, `${scope}x`, exp, sig, nowSec), false);
+
+    // Valid Range request
+    const req = Object.assign(new EventEmitter(), {
+      method: 'GET',
+      headers: { range: 'bytes=4-9' },
+    }) as unknown as IncomingMessage;
+    const mock = makeMockRes();
+    const url = new URL(`http://127.0.0.1:3210/media/camera/recording/living-room/raw/2026-12-05/12-00-00.mp4?exp=${exp}&sig=${sig}`);
+    await serveCameraMedia(home, req, mock.res, url);
+
+    assert.equal(mock.getStatus(), 206);
+    assert.equal(mock.getHeaders()['content-range'], 'bytes 4-9/16');
+    assert.equal(mock.getBody().toString('utf8'), '456789');
+
+    // Invalid signature rejected
+    const badReq = Object.assign(new EventEmitter(), { method: 'GET', headers: {} }) as unknown as IncomingMessage;
+    const badMock = makeMockRes();
+    const badUrl = new URL(`http://127.0.0.1:3210/media/camera/recording/living-room/raw/2026-12-05/12-00-00.mp4?exp=${exp}&sig=${'0'.repeat(64)}`);
+    await assert.rejects(() => serveCameraMedia(home, badReq, badMock.res, badUrl), /Invalid or expired/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('camera plugin config redaction, dashboard URLs, snapshot & AI analyze', async () => {
+  const home = makeTempDir('friday-cam-plug-');
+  try {
+    const storageDir = join(home, 'camera');
+    mkdirSync(join(storageDir, 'living-room', 'raw', '2026-12-05'), { recursive: true });
+    writeFileSync(join(storageDir, 'living-room', 'raw', '2026-12-05', '12-00-00.mp4'), Buffer.alloc(1024, 9));
+
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(300, 0x11), 0xff, 0xd9]);
+    let geminiCalled = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/api/streams')) {
+        return new Response(JSON.stringify({ 'living-room_main': {}, 'living-room_sub': {} }), { status: 200 });
+      }
+      if (url.includes('/api/frame.jpeg')) {
+        return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      if (url.includes(':generateContent')) {
+        geminiCalled = true;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        assert.equal(headers['x-goog-api-key'], 'test-google-key');
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '客厅灯光正常，无人移动。' }] } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const deps = {
+      homeDir: home,
+      fetch: mockFetch,
+      getDecisionCredentials: () => ({ apiKey: 'test-google-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }),
+      nowFn: () => Date.UTC(2026, 11, 5, 12, 5, 0),
+    };
+
+    const up = await runCamera(
+      'config',
+      {
+        op: 'upsert-camera',
+        camera: {
+          id: 'living-room',
+          name: '客厅摄像头',
+          host: '192.0.2.56',
+          password: 'super-secret-password',
+        },
+      },
+      deps,
+    );
+    assert.equal(up.ok, true);
+    const upCfg = (up.data as any).config;
+    assert.equal(upCfg.cameras[0].hasPassword, true);
+    assert.equal('password' in upCfg.cameras[0], false);
+    assert.doesNotMatch(JSON.stringify(up), /super-secret-password/);
+
+    // Updating camera without password keeps existing password
+    await runCamera('config', { op: 'set', storageDir, maxStorageGb: 80 }, deps);
+    const up2 = await runCamera(
+      'config',
+      { op: 'upsert-camera', camera: { id: 'living-room', name: '客厅主摄', host: '192.0.2.56' } },
+      deps,
+    );
+    assert.equal((up2.data as any).config.cameras[0].hasPassword, true);
+
+    const dash = await runCamera('dashboard', { live: false }, deps);
+    assert.equal(dash.ok, true);
+    assert.doesNotMatch(JSON.stringify(dash), /super-secret-password/);
+    assert.match((dash.data as any).streamUrls.liveSubUrl, /^\/media\/camera\/live\/living-room\/sub\.mp4\?exp=\d+&sig=[a-f0-9]{64}$/);
+    assert.match((dash.data as any).recordings.raw[0].playUrl, /^\/media\/camera\/recording\/living-room\/raw\/2026-12-05\/12-00-00\.mp4\?/);
+
+    const snap = await runCamera('snapshot', { stageFile: true }, deps);
+    assert.equal(snap.ok, true);
+    const stagedPath = (snap.data as any).stagedFilePath;
+    assert.equal(existsSync(stagedPath), true);
+    assert.equal(readFileSync(stagedPath).length, fakeJpeg.length);
+
+    const ai = await runCamera('analyze', { prompt: '看看画面' }, deps);
+    assert.equal(ai.ok, true);
+    assert.equal(geminiCalled, true);
+    assert.equal(ai.message, '客厅灯光正常，无人移动。');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

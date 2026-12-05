@@ -1,0 +1,119 @@
+{
+  "name": "camera",
+  "title": "本地监控 · 摄像头",
+  "runtime": "in-process",
+  "voiceFastpath": false,
+  "platforms": [
+    "linux"
+  ],
+  "promptHint": "本地局域网监控摄像头：实时抓拍与多模态 AI 看图分析、云台转向与预置位、查看/回放/归档 196 本地 4K 录像原片、截取短视频发给用户、ONVIF 本地校时。",
+  "description": "接入局域网 ONVIF/RTSP 摄像头（如 TP-LINK TL-IPC48AW），通过 196 本地 go2rtc 代理与 7×24 原片录像服务实现数据完全本地闭环：支持同源实时预览、高清抓拍（自动暂存供微信/Telegram 发图）、按需 AI 视觉分析、云台与预置位控制、4K 原片时间轴回放/下载/锁定归档、无损片段导出与 ONVIF 本地校时。",
+  "entry": "index.mjs",
+  "actions": [
+    "dashboard",
+    "status",
+    "snapshot",
+    "analyze",
+    "ptz",
+    "presets",
+    "recordings",
+    "archive",
+    "delete-saved",
+    "clip",
+    "ntp-sync",
+    "config"
+  ],
+  "actionSpecs": [
+    {
+      "name": "dashboard",
+      "label": "监控看板与录像概览",
+      "description": "读取脱敏配置、go2rtc 与录像守护进程状态、/mnt/data 录像占用配额、签名实时流/抓拍 URL 及近期录像分片；传 live=true 额外查询摄像头 ONVIF 设备信息与预置位。",
+      "defaultArgs": {
+        "live": false
+      }
+    },
+    {
+      "name": "status",
+      "label": "查询摄像头与录像状态",
+      "description": "检查摄像头 ONVIF 在线状态、设备时间、go2rtc 代理健康及 196 本地 4K 原片录制状态与磁盘配额。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "snapshot",
+      "label": "抓拍实时高清画面",
+      "description": "抓拍一帧实时 JPEG 图像；默认 stageFile=true 自动写入附件暂存区并返回 stagedFileName，可直接配合 send_file 发送给用户。",
+      "defaultArgs": {
+        "quality": "main",
+        "stageFile": true
+      }
+    },
+    {
+      "name": "analyze",
+      "label": "AI 看图分析当前画面",
+      "description": "按需抓拍当前摄像头画面并调用多模态视觉模型解读（可传 prompt 指定关注问题，默认进行综合巡检描述；stageFile=true 同时暂存图片供转发）。",
+      "defaultArgs": {
+        "prompt": "请用中文简明描述当前监控画面中的主要场景、人物/宠物/物品状态及有无异常。",
+        "stageFile": false
+      }
+    },
+    {
+      "name": "ptz",
+      "label": "云台方向控制",
+      "description": "通过本地 ONVIF 控制云台转动（direction: left|right|up|down|stop，speed: 0.1~1.0，durationMs: 100~2000）。",
+      "defaultArgs": {
+        "direction": "stop"
+      }
+    },
+    {
+      "name": "presets",
+      "label": "云台预置位管理",
+      "description": "通过 ONVIF 列出（op=list）、跳转（op=goto, presetToken）或保存当前位置为预置位（op=save, name）。",
+      "defaultArgs": {
+        "op": "list"
+      }
+    },
+    {
+      "name": "recordings",
+      "label": "查询本地原片录像",
+      "description": "按 cameraId、bucket（raw|saved）和 date（YYYY-MM-DD）列出保存在 196 本地磁盘的 4K 原片分片及签名播放/下载链接。",
+      "defaultArgs": {
+        "bucket": "raw"
+      }
+    },
+    {
+      "name": "archive",
+      "label": "锁定归档原片",
+      "description": "将指定 raw 分片（relPath）无损复制到 saved/ 目录永久保留，避免被自动循环配额清理。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "delete-saved",
+      "label": "删除已归档录像",
+      "description": "删除 saved/ 目录中指定的归档 MP4 文件（filename）。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "clip",
+      "label": "截取录像短片",
+      "description": "从指定或最新本地 4K 原片中无损/适配截取短片（startSec, durationSec）写入暂存区，方便通过 send_file 发送视频消息。",
+      "defaultArgs": {
+        "durationSec": 30,
+        "stageFile": true
+      }
+    },
+    {
+      "name": "ntp-sync",
+      "label": "ONVIF 本地校时",
+      "description": "立即使用 196 本地系统时钟通过 ONVIF SetSystemDateAndTime 给摄像头校时，保证断外网场景下时间准确。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "config",
+      "label": "摄像头与录像配置",
+      "description": "查看或更新摄像头连接信息、本地存储路径、循环配额 GB、分片时长及视觉分析模型（密码留空不覆盖旧密码，返回结果自动脱敏）。",
+      "defaultArgs": {
+        "op": "get"
+      }
+    }
+  ]
+}

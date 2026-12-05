@@ -47,6 +47,7 @@ import {
   SunIcon,
   TerminalIcon,
   TrendingUpIcon,
+  VideoIcon,
 } from 'lucide-react';
 import {
   Component,
@@ -92,6 +93,7 @@ const SURFACE_LIST: SurfaceMeta[] = [
   { name: 'ninebot', label: '九号守护 · 智能电摩', icon: BikeIcon, Component: lazy(() => import('@/components/plugins/NinebotSurface')) },
   { name: 'netlea', label: '鱼缸灯光 · 尼特利', icon: SunIcon, Component: lazy(() => import('@/components/plugins/NetleaSurface')) },
   { name: 'music', label: '音乐点播 · 小爱曲库', icon: MusicIcon, Component: lazy(() => import('@/components/plugins/MusicSurface')) },
+  { name: 'camera', label: '本地监控 · 摄像头', icon: VideoIcon, Component: lazy(() => import('@/components/plugins/CameraSurface')) },
 ];
 
 const SURFACE_BY_NAME = new Map(SURFACE_LIST.map(s => [s.name, s]));

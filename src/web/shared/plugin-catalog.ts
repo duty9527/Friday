@@ -83,6 +83,8 @@ const INTERNAL_ACTION_NAMES: ReadonlySet<string> = new Set([
   'downloads',
   'delete-track',
   'search-online',
+  'archive',
+  'delete-saved',
 ]);
 
 const SAFE_QUICK_RUN_ACTIONS: ReadonlySet<string> = new Set([
@@ -101,6 +103,7 @@ const SAFE_QUICK_RUN_ACTIONS: ReadonlySet<string> = new Set([
   'tree',
   'tracks',
   'lyrics',
+  'recordings',
 ]);
 
 const ACTION_FALLBACK_LABELS: Record<string, string> = {
@@ -162,6 +165,15 @@ const ACTION_FALLBACK_LABELS: Record<string, string> = {
   download: '下载音乐',
   downloads: '下载记录',
   'delete-track': '删除曲目',
+  snapshot: '高清抓拍',
+  analyze: 'AI 看图分析',
+  ptz: '云台控制',
+  presets: '预置位管理',
+  recordings: '原片录像',
+  archive: '锁定归档',
+  'delete-saved': '删除归档',
+  clip: '截取短片',
+  'ntp-sync': '本地校时',
 };
 
 const PARAM_KEY_LABELS: Record<string, string> = {
@@ -226,6 +238,16 @@ const PARAM_KEY_LABELS: Record<string, string> = {
   shuffle: '随机播放',
   playAfter: '下载后播放',
   quick: '快速扫描',
+  cameraId: '摄像头 ID',
+  direction: '方向',
+  speed: '速度',
+  prompt: '分析提示词',
+  date: '日期',
+  bucket: '存储区',
+  relPath: '分片路径',
+  startSec: '起始秒数',
+  stageFile: '暂存附件',
+  presetToken: '预置位编号',
 };
 
 const PLATFORM_LABELS: Record<string, string> = {
@@ -305,6 +327,12 @@ export const PLUGIN_PRESENTATION: Record<string, PluginPresentationMeta> = {
     shortTitle: '音乐点播 · 小爱曲库',
     domain: '影音娱乐',
     summary: '管理本地音乐曲库与歌单，支持 yt-dlp 在线搜歌下载、网页试听上传，并推送小爱音箱 LX06 连播与语音快控。',
+    quickCheckArgs: { live: false },
+  },
+  camera: {
+    shortTitle: '本地监控 · 摄像头',
+    domain: '智能家居',
+    summary: '接入局域网 ONVIF/RTSP 摄像头，在 196 本地保留 7×24 4K 原片录像，支持同源实时预览、AI 看图分析、云台控制与片段归档。',
     quickCheckArgs: { live: false },
   },
 };
