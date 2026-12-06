@@ -357,8 +357,8 @@ function ModelsTabPanel() {
                 className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {providers.map(p => (
-                  <option key={p.id} value={p.id} disabled={p.enabled === false}>
-                    {p.name}{p.enabled === false ? ' (已禁用)' : p.configured ? ' ✓' : ''}
+                  <option key={p.id} value={p.id} disabled={p.enabled === false || p.id === 'antigravity'}>
+                    {p.name}{p.id === 'antigravity' ? ' (仅 Worker)' : p.enabled === false ? ' (已禁用)' : p.configured ? ' ✓' : ''}
                   </option>
                 ))}
               </select>
@@ -460,7 +460,11 @@ function ModelsTabPanel() {
                 <div className="flex items-center gap-2">
                   <span className="font-semibold text-sm">{activeProv.name}</span>
                   <Badge size="sm" variant={activeProv.configured ? 'success' : 'secondary'}>
-                    {activeProv.authType === 'api_key' ? `Key (${activeProv.keyHint ?? '已存'})` : activeProv.authType}
+                    {activeProv.authType === 'cli'
+                      ? '本机 CLI (agy)'
+                      : activeProv.authType === 'api_key'
+                        ? `Key (${activeProv.keyHint ?? '已存'})`
+                        : activeProv.authType}
                   </Badge>
                 </div>
                 <div className="flex items-center gap-2 text-xs">
@@ -473,44 +477,63 @@ function ModelsTabPanel() {
                 </div>
               </div>
 
-              <div className="grid gap-2 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label className="text-xs">API Key（留空保持现有）</Label>
-                  <Input
-                    size="sm"
-                    type="password"
-                    disabled={disabled}
-                    placeholder={activeProv.configured ? `已配置 ${activeProv.keyHint ?? ''}` : '输入 API Key'}
-                    value={apiKeyDraft}
-                    onChange={e => setApiKeyDraft(e.target.value)}
-                  />
+              {activeProv.id === 'antigravity' ? (
+                <div className="rounded-md border bg-muted/25 p-2.5 text-xs text-muted-foreground space-y-1">
+                  {activeProv.configured ? (
+                    <p>
+                      已检测到本机 <code className="font-mono text-foreground">agy</code> CLI，编程任务将以{' '}
+                      <code className="font-mono text-foreground">--dangerously-skip-permissions</code> 自主执行；点击「拉取远端模型」同步账号可用模型，勾选后即可由调度引擎自动派发。
+                    </p>
+                  ) : (
+                    <p>
+                      未检测到 <code className="font-mono text-foreground">agy</code> CLI。请先在服务器安装{' '}
+                      <code className="font-mono text-foreground">curl -fsSL https://antigravity.google/cli/install.sh | bash</code>{' '}
+                      并在终端执行 <code className="font-mono text-foreground">agy</code> 完成 Google 登录。
+                    </p>
+                  )}
                 </div>
-                <div className="space-y-1">
-                  <Label className="text-xs">Base URL</Label>
-                  <Input
-                    size="sm"
-                    disabled={disabled}
-                    placeholder="https://api.example.com/v1"
-                    value={baseUrlDraft}
-                    onChange={e => {
-                      setBaseUrlDirty(true);
-                      setBaseUrlDraft(e.target.value);
-                    }}
-                  />
+              ) : (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label className="text-xs">API Key（留空保持现有）</Label>
+                    <Input
+                      size="sm"
+                      type="password"
+                      disabled={disabled}
+                      placeholder={activeProv.configured ? `已配置 ${activeProv.keyHint ?? ''}` : '输入 API Key'}
+                      value={apiKeyDraft}
+                      onChange={e => setApiKeyDraft(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Base URL</Label>
+                    <Input
+                      size="sm"
+                      disabled={disabled}
+                      placeholder="https://api.example.com/v1"
+                      value={baseUrlDraft}
+                      onChange={e => {
+                        setBaseUrlDirty(true);
+                        setBaseUrlDraft(e.target.value);
+                      }}
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="grid gap-2 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label className="text-xs">追加自定义模型 ID（逗号分隔）</Label>
-                  <Input
-                    size="sm"
-                    disabled={disabled}
-                    placeholder="例如 model-a, model-b"
-                    value={customModelsDraft}
-                    onChange={e => setCustomModelsDraft(e.target.value)}
-                  />
-                </div>
+                {activeProv.id !== 'antigravity' && (
+                  <div className="space-y-1">
+                    <Label className="text-xs">追加自定义模型 ID（逗号分隔）</Label>
+                    <Input
+                      size="sm"
+                      disabled={disabled}
+                      placeholder="例如 model-a, model-b"
+                      value={customModelsDraft}
+                      onChange={e => setCustomModelsDraft(e.target.value)}
+                    />
+                  </div>
+                )}
                 <div className="space-y-1">
                   <Label className="text-xs">探针测试模型</Label>
                   <select
@@ -527,20 +550,24 @@ function ModelsTabPanel() {
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                <Button size="xs" variant="default" disabled={disabled || provBusy} onClick={() => void saveAndProbeProv(true)}>
-                  保存并测试
-                </Button>
-                <Button size="xs" variant="outline" disabled={disabled || provBusy || activeProv.enabled === false} onClick={() => void saveAndProbeProv(false)}>
-                  仅测试连通性
+                {activeProv.id !== 'antigravity' && (
+                  <Button size="xs" variant="default" disabled={disabled || provBusy} onClick={() => void saveAndProbeProv(true)}>
+                    保存并测试
+                  </Button>
+                )}
+                <Button size="xs" variant={activeProv.id === 'antigravity' ? 'default' : 'outline'} disabled={disabled || provBusy || activeProv.enabled === false} onClick={() => void saveAndProbeProv(false)}>
+                  {activeProv.id === 'antigravity' ? '实测连通性' : '仅测试连通性'}
                 </Button>
                 <Button size="xs" variant="outline" disabled={disabled || provBusy || activeProv.enabled === false} onClick={() => void fetchProvModels()}>
                   <RefreshCwIcon className="size-3" />
                   <span>拉取远端模型</span>
                 </Button>
-                <Button size="xs" variant="destructive-outline" disabled={disabled || provBusy} onClick={() => setConfirmClearOpen(true)}>
-                  <Trash2Icon className="size-3" />
-                  <span>清除凭据</span>
-                </Button>
+                {activeProv.id !== 'antigravity' && (
+                  <Button size="xs" variant="destructive-outline" disabled={disabled || provBusy} onClick={() => setConfirmClearOpen(true)}>
+                    <Trash2Icon className="size-3" />
+                    <span>清除凭据</span>
+                  </Button>
+                )}
               </div>
 
               {provProbe && (

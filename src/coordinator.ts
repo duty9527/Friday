@@ -1782,15 +1782,17 @@ export class Coordinator {
     const extractBashCmd = (data: unknown): string => {
       if (typeof data === 'string') {
         try {
-          const parsed = JSON.parse(data) as { command?: unknown };
+          const parsed = JSON.parse(data) as { command?: unknown; CommandLine?: unknown };
           if (typeof parsed?.command === 'string') return parsed.command;
+          if (typeof parsed?.CommandLine === 'string') return parsed.CommandLine;
         } catch {
           return data;
         }
       }
       if (data && typeof data === 'object' && !Array.isArray(data)) {
-        const cmd = (data as { command?: unknown }).command;
-        if (typeof cmd === 'string') return cmd;
+        const obj = data as { command?: unknown; CommandLine?: unknown };
+        if (typeof obj.command === 'string') return obj.command;
+        if (typeof obj.CommandLine === 'string') return obj.CommandLine;
       }
       return '';
     };
@@ -1863,7 +1865,7 @@ export class Coordinator {
           }
         },
         onEvent: event => {
-          if (event.kind === 'tool_start' && event.toolName === 'bash' && event.id) {
+          if (event.kind === 'tool_start' && (event.toolName === 'bash' || event.toolName === 'run_command') && event.id) {
             const matched = classifyBashCommandCs80Scene(extractBashCmd(event.data));
             if (matched) {
               activeToolScenes.set(event.id, matched);

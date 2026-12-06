@@ -94,7 +94,7 @@ export interface ModelProviderView {
   name: string;
   enabled: boolean;
   configured: boolean;
-  authType: 'oauth' | 'api_key' | 'environment' | 'none';
+  authType: 'oauth' | 'api_key' | 'environment' | 'cli' | 'none';
   keyHint?: string;
   baseUrl?: string;
   supportsOAuth: boolean;

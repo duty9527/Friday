@@ -347,8 +347,10 @@ export function resolveModelUnitPrice(
   if (
     normProvider === 'offline'
     || normProvider === 'ollama'
+    || normProvider === 'antigravity'
     || trimmedModel.startsWith('offline/')
     || trimmedModel.startsWith('ollama/')
+    || trimmedModel.startsWith('antigravity/')
   ) {
     return { ...ZERO_FREE_PRICE };
   }

@@ -449,7 +449,13 @@ export function classifyModelSpecialties(
   const id = modelId.toLowerCase();
   const sampleTiers = caps?.sampleTiers;
   let tier: ComplexityTier = 'balanced';
-  if (sampleTiers?.strong === modelId && sampleTiers?.strong !== sampleTiers?.fast) {
+  if (providerId === 'antigravity') {
+    if (/(?:-(?:xhigh|high|max)$|neon|orchestrator|opus)/i.test(id)) {
+      tier = 'strong';
+    } else if (/-low$/i.test(id)) {
+      tier = 'fast';
+    }
+  } else if (sampleTiers?.strong === modelId && sampleTiers?.strong !== sampleTiers?.fast) {
     tier = 'strong';
   } else if (sampleTiers?.fast === modelId && sampleTiers?.fast !== sampleTiers?.balanced) {
     tier = 'fast';
@@ -464,8 +470,12 @@ export function classifyModelSpecialties(
     CODING_MODEL_ID_RE.test(id)
     || providerId === 'anthropic'
     || providerId === 'openai-codex'
+    || providerId === 'antigravity'
   ) {
     specialties.push('代码工程');
+  }
+  if (providerId === 'antigravity') {
+    specialties.push('Agentic CLI');
   }
   if (caps?.reasoning || /(?:opus|o1|o3|o4|reasoner|r1|thinking|grok-4|qwen-max)/i.test(id)) {
     specialties.push('深度推理');

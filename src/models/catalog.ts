@@ -127,6 +127,7 @@ export const FEATURED_PROVIDERS: Array<{ id: string; name: string }> = [
   { id: 'siliconflow', name: 'SiliconFlow (硅基流动)' },
   { id: 'xai', name: 'xAI (Grok)' },
   { id: 'ollama', name: 'Ollama (本地)' },
+  { id: 'antigravity', name: 'Antigravity CLI (agy)' },
 ];
 
 export const DEFAULT_PROVIDER_ENDPOINTS: Record<string, string> = {
@@ -209,6 +210,11 @@ export const REAL_PROVIDER_DEFAULTS: Record<string, { fast: string[]; balanced: 
     fast: ['gemini-2.5-flash', 'gemini-2.5-flash-lite'],
     balanced: ['gemini-2.5-flash'],
     strong: ['gemini-2.5-pro'],
+  },
+  antigravity: {
+    fast: ['gemini-4-carbon-low', 'gemini-4-carbon-medium'],
+    balanced: ['gemini-4-carbon-high', 'claude-sonnet-5-5-high'],
+    strong: ['gemini-4-neon-high', 'claude-opus-5-5-high'],
   },
 };
 
@@ -293,6 +299,15 @@ export const FALLBACK_PROVIDER_MODELS: Record<string, ModelCatalogEntry[]> = {
   ollama: [
     { id: 'qwen2.5-coder:latest', name: 'Qwen2.5 Coder (Local)', supportsImages: false, reasoning: false, contextWindow: 128_000, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0 },
     { id: 'deepseek-r1:latest', name: 'DeepSeek R1 (Local)', supportsImages: false, reasoning: true, contextWindow: 128_000, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0 },
+  ],
+  antigravity: [
+    { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
+    { id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['xhigh'] },
+    { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
+    { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['medium'] },
+    { id: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['low'] },
+    { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
+    { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
   ],
 };
 
@@ -548,7 +563,13 @@ export function normalizeProviderId(id: string | undefined): string | undefined 
   if (!id) return undefined;
   const trimmed = id.trim();
   if (!trimmed) return undefined;
-  return trimmed === 'gemini' ? 'google' : trimmed;
+  if (trimmed === 'gemini') return 'google';
+  if (trimmed === 'agy') return 'antigravity';
+  return trimmed;
+}
+
+export function isCliProvider(providerId: string | undefined): boolean {
+  return normalizeProviderId(providerId) === 'antigravity';
 }
 
 export function isOpenCodeProvider(providerId: string, baseUrl?: string): boolean {
@@ -575,6 +596,7 @@ const KNOWN_PROVIDER_IDS = new Set([
   ...FEATURED_PROVIDERS.map(p => p.id),
   ...Object.keys(DEFAULT_PROVIDER_ENDPOINTS),
   'gemini',
+  'agy',
 ]);
 
 export function getKnownProviderIds(extraProviders?: Iterable<string>): Set<string> {

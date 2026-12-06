@@ -32,6 +32,13 @@ import type {
   PooledModelEntry,
 } from './view.js';
 import {
+  ANTIGRAVITY_PROVIDER_ID,
+  fetchAgyModels,
+  inferAgyThinkingLevel,
+  isAgyInstalled,
+  probeAgyModel,
+} from './agent/agy-runtime.js';
+import {
   assertSafeBaseUrlForCredentials,
   buildModelTiers,
   classifyModelEntry,
@@ -43,6 +50,7 @@ import {
   FEATURED_PROVIDERS,
   getKnownProviderIds,
   getPristineSdkModel,
+  isCliProvider,
   isOfficialOpenCodeUrl,
   isOpenCodeProvider,
   maskKey,
@@ -441,6 +449,25 @@ export class ModelHub {
   ): Promise<ModelCatalogEntry[]> {
     const baseModels = this.getBaseModels(runtime, providerId);
     const persisted = this.state.providers[providerId] ?? {};
+    if (isCliProvider(providerId)) {
+      try {
+        const fetched = await fetchAgyModels();
+        this.state.providers[providerId] = {
+          ...this.state.providers[providerId],
+          fetchedModels: fetched,
+          modelsFetchedAt: Date.now(),
+          fetchError: undefined,
+        };
+        return fetched;
+      } catch (error) {
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        this.state.providers[providerId] = {
+          ...this.state.providers[providerId],
+          fetchError: rawMsg,
+        };
+        throw error;
+      }
+    }
     const allowStoredKey = !inline?.baseUrl?.trim() || this.isSameOriginInlineBaseUrl(runtime, providerId, inline.baseUrl);
     const apiKey = inline?.apiKey?.trim()
       || (allowStoredKey ? await this.resolveProviderApiKey(runtime, providerId) : undefined);
@@ -562,8 +589,12 @@ export class ModelHub {
           }
         }
 
-        const effectiveBaseUrl = cfg.baseUrl || defaultSample?.baseUrl || DEFAULT_PROVIDER_ENDPOINTS[providerId] || 'https://api.openai.com/v1';
-        const effectiveApi = cfg.baseUrl ? 'openai-completions' : (defaultSample?.api ?? 'openai-completions');
+        const effectiveBaseUrl = isCliProvider(providerId)
+          ? 'http://127.0.0.1/antigravity-cli'
+          : (cfg.baseUrl || defaultSample?.baseUrl || DEFAULT_PROVIDER_ENDPOINTS[providerId] || 'https://api.openai.com/v1');
+        const effectiveApi = isCliProvider(providerId)
+          ? 'openai-completions'
+          : (cfg.baseUrl ? 'openai-completions' : (defaultSample?.api ?? 'openai-completions'));
 
         if (catalogMap.size > 0) {
           this.overriddenProviders.add(providerId);
@@ -687,17 +718,23 @@ export class ModelHub {
     let routerProvider = normalizeProviderId(this.state.routerProvider) ?? this.currentRouterProvider;
     let routerModel = this.state.routerModel ?? this.currentTiers.router;
     if (workerProvider !== 'offline' && !this.isProviderEnabled(workerProvider) && this.cachedCatalog.length > 0) {
-      workerProvider = this.cachedCatalog[0]!.providerId;
-      this.state.workerProvider = workerProvider;
-      delete this.state.fastModel;
-      delete this.state.balancedModel;
-      delete this.state.strongModel;
+      const fallbackWorker = this.cachedCatalog.find(p => !isCliProvider(p.providerId) && p.providerId !== 'offline');
+      if (fallbackWorker) {
+        workerProvider = fallbackWorker.providerId;
+        this.state.workerProvider = workerProvider;
+        delete this.state.fastModel;
+        delete this.state.balancedModel;
+        delete this.state.strongModel;
+      }
     }
-    if (routerProvider !== 'offline' && !this.isProviderEnabled(routerProvider) && this.cachedCatalog.length > 0) {
-      routerProvider = this.cachedCatalog[0]!.providerId;
-      routerModel = this.cachedCatalog.find(p => p.providerId === routerProvider && p.tier === 'balanced')?.modelId ?? this.cachedCatalog[0]!.modelId;
-      this.state.routerProvider = routerProvider;
-      this.state.routerModel = routerModel;
+    if (routerProvider !== 'offline' && (!this.isProviderEnabled(routerProvider) || isCliProvider(routerProvider)) && this.cachedCatalog.length > 0) {
+      const nonCli = this.cachedCatalog.find(p => !isCliProvider(p.providerId) && p.providerId !== 'offline');
+      if (nonCli) {
+        routerProvider = nonCli.providerId;
+        routerModel = this.cachedCatalog.find(p => p.providerId === routerProvider && p.tier === 'balanced')?.modelId ?? nonCli.modelId;
+        this.state.routerProvider = routerProvider;
+        this.state.routerModel = routerModel;
+      }
     }
     if (routerProvider !== 'offline') {
       const persistedRouterCfg = this.state.providers[routerProvider];
@@ -775,6 +812,9 @@ export class ModelHub {
     modelId: string,
     reasoning: boolean,
   ): ThinkingLevel[] {
+    if (isCliProvider(providerId)) {
+      return [inferAgyThinkingLevel(modelId)];
+    }
     const sdkModel = this.findReferenceModel(runtime, providerId, modelId)
       ?? runtime.getModel(providerId, modelId);
     if (sdkModel) {
@@ -1008,7 +1048,10 @@ export class ModelHub {
       const hasOAuth = oauthSet.has(id);
       const hasEffectiveKey = Boolean(this.getEffectiveProviderKey(id).key);
       const hasApiKey = Boolean(hasEffectiveKey || authStatus.source === 'runtime' || authStatus.source === 'stored');
-      const configured = hasOAuth || hasApiKey || authStatus.configured || Boolean(persisted?.baseUrl);
+      const cliReady = isCliProvider(id) && isAgyInstalled();
+      const configured = isCliProvider(id)
+        ? cliReady
+        : (hasOAuth || hasApiKey || authStatus.configured || Boolean(persisted?.baseUrl));
       if (!configured) continue;
 
       const providerName = persisted?.name ?? featured?.name ?? catalogProvider?.name ?? id;
@@ -1479,18 +1522,21 @@ export class ModelHub {
       const hasPersistedOrRuntimeKey = effectiveKeyInfo.source === 'persisted'
         || authStatus.source === 'stored'
         || (!effectiveKeyInfo.key && authStatus.source === 'runtime');
-      const authType: ModelProviderView['authType'] = hasOAuth
-        ? 'oauth'
-        : effectiveKeyInfo.source === 'persisted'
-          ? 'api_key'
-          : effectiveKeyInfo.source === 'environment'
-            ? 'environment'
-            : hasPersistedOrRuntimeKey
-              ? 'api_key'
-              : authStatus.configured
-                ? 'environment'
-                : 'none';
-      const configured = authType !== 'none' || Boolean(persisted?.baseUrl);
+      const cliReady = isCliProvider(id) && isAgyInstalled();
+      const authType: ModelProviderView['authType'] = isCliProvider(id)
+        ? (cliReady ? 'cli' : 'none')
+        : hasOAuth
+          ? 'oauth'
+          : effectiveKeyInfo.source === 'persisted'
+            ? 'api_key'
+            : effectiveKeyInfo.source === 'environment'
+              ? 'environment'
+              : hasPersistedOrRuntimeKey
+                ? 'api_key'
+                : authStatus.configured
+                  ? 'environment'
+                  : 'none';
+      const configured = authType !== 'none' || (!isCliProvider(id) && Boolean(persisted?.baseUrl));
       const hasRemoteModels = Boolean(persisted?.fetchedModels?.length);
       const models = this.buildProviderCatalogModels(runtime, id, persisted);
       const sampleDefault = models[0]?.id ?? 'default';
@@ -1657,6 +1703,9 @@ export class ModelHub {
     let explicitRouterProvider = false;
     if (input.routerProvider !== undefined && input.routerProvider.trim()) {
       const candidateRouterProv = normalizeProviderId(input.routerProvider)!;
+      if (isCliProvider(candidateRouterProv)) {
+        throw new Error('Antigravity CLI (agy) 仅支持作为后台 Worker 引擎，不能设为 F.R.I.D.A.Y. 主控 Router 模型');
+      }
       if (!isPendingProviderEnabled(candidateRouterProv)) {
         throw new Error(`提供方 "${candidateRouterProv}" 已禁用，无法设为 F.R.I.D.A.Y. 主控提供方；请先启用该提供方`);
       }
@@ -1677,6 +1726,9 @@ export class ModelHub {
         ]),
       });
       const resolvedProv = parsedRouter.providerId !== 'unknown' ? parsedRouter.providerId : nextRouterProvider;
+      if (isCliProvider(resolvedProv)) {
+        throw new Error('Antigravity CLI (agy) 仅支持作为后台 Worker 引擎，不能设为 F.R.I.D.A.Y. 主控 Router 模型');
+      }
       if (resolvedProv && !isPendingProviderEnabled(resolvedProv)) {
         throw new Error(`提供方 "${resolvedProv}" 已禁用，无法设为 F.R.I.D.A.Y. 主控模型；请先启用该提供方`);
       }
@@ -1717,9 +1769,15 @@ export class ModelHub {
         this.overriddenProviders.add(targetProvider);
       }
       if (this.mode === 'real' && nextProviderEntry?.enabled !== false && !input.clearApiKey) {
-        const effKey = this.getEffectiveProviderKey(targetProvider).key;
-        if (effKey || nextProviderEntry?.baseUrl) {
-          await this.syncProviderModelsFromApi(runtime, targetProvider).catch(() => {});
+        if (isCliProvider(targetProvider)) {
+          if (!nextProviderEntry?.fetchedModels?.length && isAgyInstalled()) {
+            await this.syncProviderModelsFromApi(runtime, targetProvider).catch(() => {});
+          }
+        } else {
+          const effKey = this.getEffectiveProviderKey(targetProvider).key;
+          if (effKey || nextProviderEntry?.baseUrl) {
+            await this.syncProviderModelsFromApi(runtime, targetProvider).catch(() => {});
+          }
         }
       }
     }
@@ -1780,6 +1838,57 @@ export class ModelHub {
         error: `提供方 "${provider}" 已禁用，无法调用。请先在模型管理中启用该提供方。`,
         testedAt: Date.now(),
       };
+      this.state.lastProbe = result;
+      await this.saveState();
+      return result;
+    }
+
+    if (isCliProvider(provider)) {
+      const cliReady = isAgyInstalled();
+      if (this.mode === 'offline' && !cliReady) {
+        const result: ModelProbeResult = {
+          ok: true,
+          provider,
+          model: modelId,
+          mode: 'offline',
+          latencyMs: Math.max(1, Date.now() - start),
+          supportsImages: true,
+          contextWindow: /claude/i.test(modelId) ? 200_000 : 1_000_000,
+          reply: `[离线模拟探针] ${ANTIGRAVITY_PROVIDER_ID}/${modelId} CLI 引擎接口就绪（未检测到本机 agy，当前为模拟响应）。`,
+          testedAt: Date.now(),
+        };
+        this.state.lastProbe = result;
+        await this.saveState();
+        return result;
+      }
+      if (!cliReady) {
+        const result: ModelProbeResult = {
+          ok: false,
+          provider,
+          model: modelId,
+          mode: 'real',
+          latencyMs: Math.max(1, Date.now() - start),
+          supportsImages: true,
+          error: '未检测到 agy CLI，请先安装 Antigravity CLI（curl -fsSL https://antigravity.google/cli/install.sh | bash）并运行 agy 完成 Google 登录。',
+          testedAt: Date.now(),
+        };
+        this.state.lastProbe = result;
+        await this.saveState();
+        return result;
+      }
+      const probeRes = await probeAgyModel(modelId, input.prompt);
+      const result: ModelProbeResult = {
+        ok: probeRes.ok,
+        provider,
+        model: modelId,
+        mode: 'real',
+        latencyMs: probeRes.latencyMs,
+        supportsImages: true,
+        contextWindow: /claude/i.test(modelId) ? 200_000 : 1_000_000,
+        ...(probeRes.ok ? { reply: probeRes.reply } : { error: probeRes.error }),
+        testedAt: Date.now(),
+      };
+      this.recordProbeStats(`${provider}/${modelId}`, probeRes.ok, probeRes.latencyMs);
       this.state.lastProbe = result;
       await this.saveState();
       return result;

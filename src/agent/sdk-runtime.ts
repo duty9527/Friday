@@ -24,6 +24,7 @@ import {
   buildModelTiers,
   ensureRealProviderCatalog,
   FALLBACK_PROVIDER_MODELS,
+  isCliProvider,
   normalizeProviderId,
   normalizeSelectedModels,
   REAL_PROVIDER_DEFAULTS,
@@ -34,6 +35,7 @@ import {
 import { NativeCommandInterrupted, nativeShellOperations } from '../native-shell.js';
 import { resolveEnv } from '../paths.js';
 import type { ModelTier, ModelTierConfig, WorkerProfile } from '../view.js';
+import { ANTIGRAVITY_PROVIDER_ID, AgyAgentPort } from './agy-runtime.js';
 import { buildAgentSystemPrompts, resourceLoader, type Role } from './prompts.js';
 import { isHostEventUserMessage, transformAgentContextMessages } from './router-diet.js';
 
@@ -173,6 +175,8 @@ function resolveProviderAndModelSpec(
     return { provider: fallbackProvider, modelId: tail, explicitlyPrefixed: true };
   }
   const knownProviders = new Set<string>(runtime.getProviders().map(item => item.id));
+  knownProviders.add(ANTIGRAVITY_PROVIDER_ID);
+  knownProviders.add('agy');
   if (persistedProviders) {
     for (const id of Object.keys(persistedProviders)) knownProviders.add(id);
   }
@@ -184,8 +188,14 @@ function resolveProviderAndModelSpec(
   if (!matchedProvider) {
     return { provider: fallbackProvider, modelId: raw, explicitlyPrefixed: false };
   }
-  if (disabledProviders?.has(matchedProvider) || runtime.getModel(matchedProvider, tail) || persistedProviders?.[matchedProvider]) {
-    return { provider: matchedProvider, modelId: tail, explicitlyPrefixed: true };
+  const normalizedMatched = normalizeProviderId(matchedProvider) ?? matchedProvider;
+  if (
+    disabledProviders?.has(normalizedMatched)
+    || isCliProvider(normalizedMatched)
+    || runtime.getModel(normalizedMatched, tail)
+    || persistedProviders?.[normalizedMatched]
+  ) {
+    return { provider: normalizedMatched, modelId: tail, explicitlyPrefixed: true };
   }
   return { provider: fallbackProvider, modelId: raw, explicitlyPrefixed: false };
 }
@@ -946,6 +956,7 @@ export async function realFactory(home: string, config: {
     async create(role, id, tools, options) {
       let selectedModel = role === 'router' ? activeRouterModel : activeWorkerModel;
       let effectiveProvider = role === 'router' ? routerProvider : activeProvider;
+      let cliModelId: string | undefined;
       const requestedWorkerModel = (role === 'worker' || role === 'dreamer' || role === 'distiller')
         ? (options?.model || options?.tier
             ? resolveWorkerModelFromTiers(currentModelTiers, { model: options.model, tier: options.tier, profile: options.profile }).model
@@ -965,40 +976,45 @@ export async function realFactory(home: string, config: {
           if (currentDisabledProviders.has(targetProvider)) {
             throw new Error(`提供方 "${targetProvider}" 已禁用，无法调用`);
           }
-          let custom = !currentDisabledProviders.has(targetProvider) ? runtime.getModel(targetProvider, targetModelId) : undefined;
-          if (!custom && !spec.explicitlyPrefixed) {
-            for (const prov of runtime.getProviders()) {
-              if (currentDisabledProviders.has(prov.id)) continue;
-              const found = runtime.getModel(prov.id, targetModelId);
-              if (found) {
-                custom = found;
-                targetProvider = prov.id;
-                break;
-              }
-            }
-            if (!custom) {
+          if (isCliProvider(targetProvider)) {
+            effectiveProvider = ANTIGRAVITY_PROVIDER_ID;
+            cliModelId = targetModelId;
+          } else {
+            let custom = !currentDisabledProviders.has(targetProvider) ? runtime.getModel(targetProvider, targetModelId) : undefined;
+            if (!custom && !spec.explicitlyPrefixed) {
               for (const prov of runtime.getProviders()) {
-                if (currentDisabledProviders.has(prov.id) && runtime.getModel(prov.id, targetModelId)) {
-                  throw new Error(`提供方 "${prov.id}" 已禁用，无法调用`);
+                if (currentDisabledProviders.has(prov.id)) continue;
+                const found = runtime.getModel(prov.id, targetModelId);
+                if (found) {
+                  custom = found;
+                  targetProvider = prov.id;
+                  break;
+                }
+              }
+              if (!custom) {
+                for (const prov of runtime.getProviders()) {
+                  if (currentDisabledProviders.has(prov.id) && runtime.getModel(prov.id, targetModelId)) {
+                    throw new Error(`提供方 "${prov.id}" 已禁用，无法调用`);
+                  }
                 }
               }
             }
+            if (!custom && effectiveConfigBaseUrl && targetProvider === activeProvider && !currentDisabledProviders.has(activeProvider)) {
+              const existing = runtime.getModels(activeProvider).map(item => item.id);
+              const ids = [...new Set([...existing, targetModelId])];
+              runtime.registerProvider(activeProvider, {
+                baseUrl: effectiveConfigBaseUrl, api: 'openai-completions', ...(effectiveConfigApiKey ? { apiKey: effectiveConfigApiKey } : {}),
+                models: ids.map(item => ({ id: item, name: item, reasoning: false, input: inferModelInput(item, activeProvider), cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 8192 })),
+              });
+              custom = runtime.getModel(activeProvider, targetModelId);
+            }
+            if (currentDisabledProviders.has(targetProvider)) {
+              throw new Error(`提供方 "${targetProvider}" 已禁用，无法调用`);
+            }
+            if (!custom) throw new Error(modelLookupError(runtime, targetProvider, targetModelId));
+            selectedModel = custom;
+            effectiveProvider = targetProvider;
           }
-          if (!custom && effectiveConfigBaseUrl && targetProvider === activeProvider && !currentDisabledProviders.has(activeProvider)) {
-            const existing = runtime.getModels(activeProvider).map(item => item.id);
-            const ids = [...new Set([...existing, targetModelId])];
-            runtime.registerProvider(activeProvider, {
-              baseUrl: effectiveConfigBaseUrl, api: 'openai-completions', ...(effectiveConfigApiKey ? { apiKey: effectiveConfigApiKey } : {}),
-              models: ids.map(item => ({ id: item, name: item, reasoning: false, input: inferModelInput(item, activeProvider), cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128_000, maxTokens: 8192 })),
-            });
-            custom = runtime.getModel(activeProvider, targetModelId);
-          }
-          if (currentDisabledProviders.has(targetProvider)) {
-            throw new Error(`提供方 "${targetProvider}" 已禁用，无法调用`);
-          }
-          if (!custom) throw new Error(modelLookupError(runtime, targetProvider, targetModelId));
-          selectedModel = custom;
-          effectiveProvider = targetProvider;
         } catch (err) {
           if (role !== 'distiller' || currentDisabledProviders.has(routerProvider)) throw err;
           selectedModel = activeRouterModel;
@@ -1014,6 +1030,42 @@ export async function realFactory(home: string, config: {
         }
       }
       const sessionDir = join(sdkDir, id);
+      const hasPersistedRestore = Boolean(options?.restore && existsSync(options.restore.sessionFile));
+      if (isCliProvider(effectiveProvider)) {
+        if (role === 'router') {
+          throw new Error('Antigravity CLI (agy) 仅支持作为后台 Worker 引擎');
+        }
+        if (role === 'dreamer' || role === 'distiller') {
+          if (currentDisabledProviders.has(routerProvider) || isCliProvider(routerProvider)) {
+            throw new Error(`提供方 "${effectiveProvider}" 仅支持 Worker 任务`);
+          }
+          selectedModel = activeRouterModel;
+          effectiveProvider = routerProvider;
+        } else {
+          await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+          const agyCwd = options?.cwd ?? process.cwd();
+          const restoreConversationId = hasPersistedRestore && options?.restore?.leafId
+            ? options.restore.leafId
+            : undefined;
+          return new AgyAgentPort({
+            modelId: cliModelId ?? selectedModel.id,
+            thinkingLevel: options?.thinkingLevel,
+            cwd: agyCwd,
+            sessionDir,
+            profile: options?.profile,
+            restoreConversationId,
+            onEvent: options?.onEvent,
+            nativeTool: options?.nativeTool,
+            onModelUsage: entry => {
+              factoryObj.onModelUsage?.({
+                ...entry,
+                sessionId: id,
+              });
+            },
+            checkDisabled: () => (currentDisabledProviders.has(ANTIGRAVITY_PROVIDER_ID) ? ANTIGRAVITY_PROVIDER_ID : undefined),
+          });
+        }
+      }
       if (role !== 'dreamer' && role !== 'distiller') await mkdir(sessionDir, { recursive: true, mode: 0o700 });
       const native = role === 'worker' && options?.execution === 'native';
       const dreamerReadonly = role === 'dreamer' && options?.execution === 'native';
@@ -1032,7 +1084,6 @@ export async function realFactory(home: string, config: {
       if (native) customTools.push(...nativeDefinitions(cwd, options));
       if (dreamerReadonly) customTools.push(...readonlyDefinitions(cwd));
       const { systemPrompt, promptSuffix } = buildAgentSystemPrompts({ home, role, native, profile: options?.profile });
-      const hasPersistedRestore = Boolean(options?.restore && existsSync(options.restore.sessionFile));
       if (options?.restore && !hasPersistedRestore && role !== 'dreamer' && role !== 'distiller') {
         console.warn('[sdk-runtime] ignoring unpersisted checkpoint session file; starting fresh session');
       }

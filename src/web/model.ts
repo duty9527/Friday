@@ -94,6 +94,10 @@ export interface TimelineStep {
 const WORKER_TOOLS: Record<string, string> = {
   read: '读取文件', ls: '列出目录', find: '查找文件', grep: '搜索内容', bash: '执行命令',
   edit: '修改文件', write: '写入文件', start_read: '读取文件副本',
+  view_file: '读取文件', list_dir: '列出目录', find_by_name: '查找文件', grep_search: '搜索内容',
+  run_command: '执行命令', replace_file_content: '修改文件', multi_replace_file_content: '批量修改文件',
+  write_to_file: '写入文件', search_web: '网页搜索', read_url_content: '读取网页',
+  invoke_subagent: '委派子代理', sed_file: '正则替换文件',
 };
 const ROUTER_TOOLS = new Set(['start_work', 'continue_work', 'inspect_work', 'stop_work', 'resume_work', 'recall_messages', 'search_memory', 'save_memory', 'manage_note', 'manage_diary', 'manage_timer', 'run_plugin', 'send_file', 'switch_channel', 'dispatch_worker']);
 const NOT_A_STEP = new Set(['visible_text', 'thinking', 'work_linked', 'session_assigned']);
