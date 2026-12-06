@@ -11,6 +11,7 @@ import {
   sanitizeCameraError,
 } from '../plugins/camera/index.mjs';
 import {
+  armPeopleOnGlobalAbsence,
   computeEligiblePeople,
   computeGridDiff,
   computeLumaGridFromJpeg,
@@ -384,10 +385,13 @@ async function main() {
       const nowMs = Date.now();
       const nowDate = new Date(nowMs);
       const state = loadGreeterState(paths.pluginDataDir);
+      const quiet = isWithinQuietHours(nowDate, cfg.greeter.quietStart, cfg.greeter.quietEnd);
+      if (!quiet) {
+        armPeopleOnGlobalAbsence(cfg.greeter, state, nowMs);
+      }
       const eligible = computeEligiblePeople(cfg.greeter, state, refCounts, nowDate);
       state.lastMotionAt = nowMs;
 
-      const quiet = isWithinQuietHours(nowDate, cfg.greeter.quietStart, cfg.greeter.quietEnd);
       const cooldownMs = Math.max(15, Number(cfg.greeter.verifyCooldownSec ?? 120)) * 1000;
       const inCooldown = state.lastCheckAt > 0 && nowMs - state.lastCheckAt < cooldownMs;
 
@@ -461,6 +465,7 @@ async function main() {
           scores: vision.scores,
           matched: vision.matched,
           greeting: vision.greeting,
+          ...(vision.flashFallbackError ? { flashFallbackError: vision.flashFallbackError } : {}),
           xiaoaiResult,
           cs80Result,
         };

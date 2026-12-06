@@ -35,9 +35,12 @@ import {
   setPrivacyMask,
 } from '../plugins/camera/slp.mjs';
 import {
+  armPeopleOnGlobalAbsence,
+  composeGreetingViaFlash,
   computeEligiblePeople,
   GREETER_DECISION_MODEL,
   identifyAndComposeGreeting,
+  isValidSpokenGreeting,
   isWithinQuietHours,
   localDateKey,
   normalizeGreeterConfig,
@@ -458,17 +461,22 @@ test('greeter quiet hours, away reset, multi-person eligibility, and JSON parser
     lastCheckAt: 0,
     lastEvent: null,
     people: {
-      boss: { lastSeenAt: now.getTime() - 10 * 60_000, lastGreetedAt: now.getTime() - 3600_000, lastGreetedDate: today, armed: false },
+      // Stale lastSeenAt (180m ago) while room motion was 10m ago must NOT trigger away_return
+      boss: { lastSeenAt: now.getTime() - 180 * 60_000, lastGreetedAt: now.getTime() - 3600_000, lastGreetedDate: today, armed: false },
       guodandan: { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true },
     },
   };
 
-  // boss already greeted today & seen 10m ago -> only guodandan eligible
+  // boss already greeted today & room active 10m ago -> only guodandan eligible
   const e1 = computeEligiblePeople(cfg, state, { boss: 1, guodandan: 1 }, now);
   assert.deepEqual(e1.map(p => p.id), ['guodandan']);
 
-  // global absence > 120 min -> both boss and guodandan re-armed!
-  const later = new Date(now.getTime() + 125 * 60_000);
+  // global absence > 120 min -> armPeopleOnGlobalAbsence persists armed=true across refreshed lastMotionAt
+  const laterMs = now.getTime() + 125 * 60_000;
+  const later = new Date(laterMs);
+  assert.equal(armPeopleOnGlobalAbsence(cfg, state, now.getTime()), false);
+  assert.equal(armPeopleOnGlobalAbsence(cfg, state, laterMs), true);
+  state.lastMotionAt = laterMs;
   const e2 = computeEligiblePeople(cfg, state, { boss: 1, guodandan: 1 }, later);
   assert.deepEqual(e2.map(p => [p.id, p.reason]), [['boss', 'away_return'], ['guodandan', 'first_today']]);
 
@@ -669,4 +677,74 @@ test('greeter hybrid JEV skips Flash on no-match and uses template fallback if F
   assert.equal(r2.matched.length, 1);
   assert.equal(r2.matched[0]?.id, 'boss');
   assert.match(r2.greeting, /老板/);
+});
+
+test('greeter Flash greeting strips thought parts, enforces low thinking + 1024 budget, and rejects truncated outputs', async () => {
+  const matchedPeople = [{ id: 'boss', name: '老板', reason: 'away_return', confidence: 0.92 }];
+  assert.equal(isValidSpokenGreeting('visually', matchedPeople, 'STOP'), false);
+  assert.equal(isValidSpokenGreeting('老板，', matchedPeople, 'MAX_TOKENS'), false);
+  assert.equal(isValidSpokenGreeting('老板回来啦，中午', matchedPeople, 'MAX_TOKENS'), false);
+  assert.equal(isValidSpokenGreeting('老板，', matchedPeople, 'STOP'), false);
+  assert.equal(isValidSpokenGreeting('老板，下午好，还在忙呢', matchedPeople, 'STOP'), true);
+
+  const liveBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(120, 0x44), 0xff, 0xd9]);
+
+  // 1) Thought part ignored; non-thought Chinese greeting kept; generationConfig verified
+  const thoughtFetch: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    assert.equal(body.generationConfig?.maxOutputTokens, 1024);
+    assert.equal(body.generationConfig?.thinkingConfig?.thinkingLevel, 'low');
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: {
+              parts: [
+                { thought: true, text: 'Let me describe this visually first...' },
+                { text: '老板中午好，回来休息会儿吧' },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  const okRes = await composeGreetingViaFlash({
+    apiKey: 'k',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'gemini-3.8-flash',
+    currentJpeg: liveBytes,
+    matchedPeople,
+    nowDate: new Date(2026, 11, 6, 13, 3),
+    sceneTag: 'sitting',
+    fetchFn: thoughtFetch,
+  });
+  assert.equal(okRes.greetingModel, 'gemini-3.8-flash');
+  assert.equal(okRes.greeting, '老板中午好，回来休息会儿吧');
+
+  // 2) Truncated/leak outputs fall back cleanly to buildFallbackGreeting
+  for (const badCand of [
+    { finishReason: 'MAX_TOKENS', content: { parts: [{ text: '老板回来啦，中午' }] } },
+    { finishReason: 'STOP', content: { parts: [{ text: 'visually' }] } },
+    { finishReason: 'STOP', content: { parts: [{ text: '老板，' }] } },
+  ]) {
+    const badFetch: typeof fetch = async () => new Response(
+      JSON.stringify({ candidates: [badCand] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+    const fbRes = await composeGreetingViaFlash({
+      apiKey: 'k',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      model: 'gemini-3.8-flash',
+      currentJpeg: liveBytes,
+      matchedPeople,
+      nowDate: new Date(2026, 11, 6, 13, 3),
+      sceneTag: 'sitting',
+      fetchFn: badFetch,
+    });
+    assert.equal(fbRes.greetingModel, 'fallback-template');
+    assert.equal(fbRes.greeting, '老板，回来啦');
+  }
 });

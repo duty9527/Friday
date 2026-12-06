@@ -225,7 +225,36 @@ export function saveGreeterState(pluginDataDir, state) {
 }
 
 /**
+ * Arm all enabled people when global living-room motion has been absent for >= awayResetMinutes.
+ * This ensures a fleeting initial motion frame (before a face is visible) preserves re-arm state
+ * even after `state.lastMotionAt` is refreshed to `nowMs`.
+ * @param {GreeterConfig} greeterCfg
+ * @param {GreeterState} state
+ * @param {number} [nowMs]
+ * @returns {boolean}
+ */
+export function armPeopleOnGlobalAbsence(greeterCfg, state, nowMs = Date.now()) {
+  const awayMs = Math.max(5, Number(greeterCfg.awayResetMinutes ?? 120)) * 60_000;
+  if (!(state.lastMotionAt > 0 && nowMs - state.lastMotionAt >= awayMs)) {
+    return false;
+  }
+  for (const p of greeterCfg.people) {
+    if (!p.enabled) continue;
+    const prev = state.people[p.id] ?? { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+    state.people[p.id] = {
+      lastSeenAt: prev.lastSeenAt,
+      lastGreetedAt: prev.lastGreetedAt,
+      lastGreetedDate: prev.lastGreetedDate,
+      armed: true,
+    };
+  }
+  return true;
+}
+
+/**
  * Determine which enrolled people are currently eligible to be greeted.
+ * Uses global living-room absence (`state.lastMotionAt`) instead of stale `ps.lastSeenAt`
+ * so continuously occupied living rooms do not re-trigger every 2 hours.
  * @param {GreeterConfig} greeterCfg
  * @param {GreeterState} state
  * @param {Record<string, number>} refCounts
@@ -245,13 +274,12 @@ export function computeEligiblePeople(greeterCfg, state, refCounts, nowDate = ne
     if ((refCounts[p.id] ?? 0) <= 0) continue;
     const ps = state.people[p.id] ?? { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
     const firstToday = ps.lastGreetedDate !== today;
-    const awayReturned = globalAway || (ps.lastSeenAt > 0 && nowMs - ps.lastSeenAt >= awayMs);
     if (firstToday) {
       eligible.push({ ...p, reason: 'first_today' });
-    } else if (awayReturned) {
+    } else if (globalAway) {
       eligible.push({ ...p, reason: 'away_return' });
     } else if (ps.armed) {
-      eligible.push({ ...p, reason: 'armed' });
+      eligible.push({ ...p, reason: ps.lastGreetedDate === today ? 'away_return' : 'armed' });
     }
   }
   return eligible;
@@ -799,6 +827,98 @@ export async function identifyPeopleViaJev(params) {
 }
 
 /**
+ * Extract only non-thought answer text and finishReason from a Gemini generateContent payload.
+ * @param {Record<string, any>} payload
+ * @returns {{ text: string; finishReason: string }}
+ */
+export function extractAnswerText(payload) {
+  const cand = payload?.candidates?.[0];
+  const finishReason = String(cand?.finishReason ?? '').trim();
+  const parts = cand?.content?.parts;
+  const text = Array.isArray(parts)
+    ? parts
+        .filter(p => p && p.thought !== true && typeof p.text === 'string')
+        .map(p => p.text)
+        .join('')
+        .trim()
+    : '';
+  return { text, finishReason };
+}
+
+/**
+ * Validate that a generated spoken greeting is complete, contains the addressee's name,
+ * and does not look truncated or leaked from English reasoning.
+ * @param {string} text
+ * @param {Array<{ id: string; name: string }>} matchedPeople
+ * @param {string} [finishReason]
+ * @returns {boolean}
+ */
+export function isValidSpokenGreeting(text, matchedPeople, finishReason = '') {
+  if (finishReason === 'MAX_TOKENS') return false;
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed || trimmed.length < 4) return false;
+  if (/[，,、：:（(\-—]$/.test(trimmed)) return false;
+
+  const names = matchedPeople.map(p => String(p.name || p.id || '').trim()).filter(Boolean);
+  if (names.length === 0) return false;
+
+  const lowerText = trimmed.toLowerCase();
+  const hasAnyName = names.some(name => (
+    /[\u4e00-\u9fff]/.test(name)
+      ? trimmed.includes(name)
+      : lowerText.includes(name.toLowerCase())
+  ));
+  if (!hasAnyName) return false;
+
+  let remainder = trimmed;
+  for (const name of names) {
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    remainder = remainder.replace(new RegExp(escaped, 'gi'), '');
+  }
+  remainder = remainder.replace(/[\s，,。.！!？?、：:~～·\-—]/g, '');
+  if (remainder.length < 2) return false;
+
+  const expectsChinese = names.some(name => /[\u4e00-\u9fff]/.test(name));
+  if (expectsChinese && !/[\u4e00-\u9fff]/.test(remainder)) return false;
+
+  return true;
+}
+
+/**
+ * Call Gemini generateContent with `low` thinking level and automatically retry without
+ * `thinkingConfig` if an endpoint/model rejects thinking parameters with HTTP 400.
+ * @param {{
+ *   endpoint: string;
+ *   apiKey: string;
+ *   body: Record<string, any>;
+ *   timeoutMs: number;
+ *   fetchFn: typeof fetch;
+ * }} req
+ */
+async function postGenerateContentWithThinking(req) {
+  const send = body => req.fetchFn(req.endpoint, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-goog-api-key': req.apiKey,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(req.timeoutMs),
+  });
+
+  const first = await send(req.body);
+  if (first.status === 400 && req.body?.generationConfig?.thinkingConfig) {
+    const errTxt = await first.text().catch(() => '');
+    if (/thinking/i.test(errTxt)) {
+      const { thinkingConfig: _drop, ...restGen } = req.body.generationConfig;
+      return send({ ...req.body, generationConfig: restGen });
+    }
+    return new Response(errTxt, { status: first.status, headers: first.headers });
+  }
+  return first;
+}
+
+/**
  * Compose a natural short spoken greeting using Flash vision (live frame only, no ref photos).
  * @param {{
  *   apiKey: string;
@@ -820,6 +940,10 @@ export async function composeGreetingViaFlash(params) {
   const roster = params.matchedPeople
     .map(p => `- 称呼：${p.name}（触发原因：${p.reason || 'armed'}，置信度 ${Math.round(p.confidence * 100)}%）`)
     .join('\n');
+  const isReturning = params.sceneTag === 'entering' || params.matchedPeople.some(p => p.reason === 'away_return');
+  const returnRule = isReturning
+    ? '可自然带一句刚回来的寒暄（如“回来啦”）或结合时间与画面状态打招呼。'
+    : '请直接按当前时间和画面状态自然问候（例如早/午/晚安好、在忙什么或休息一下），不要说“回来啦”。';
 
   const prompt = `你是家庭 AI 管家 F.R.I.D.A.Y.。系统已确认画面中出现了以下家人：
 ${roster}
@@ -827,7 +951,8 @@ ${roster}
 
 请结合这张客厅实时画面，生成 1 句自然、简短、有人情味的中文口语问候给智能音箱直接朗读：
 1. 称呼必须严格使用上面给出的“称呼”（例如“老板”或“郭蛋蛋”；如果多人在场就自然合并成一句）。
-2. 最多 24 个汉字，直接输出这一句纯文本，不要任何引号、括号、表情符号、Markdown 或解释。`;
+2. ${returnRule}
+3. 输出完整的一句话（约 6 到 24 个汉字），直接输出纯中文文本，不要英文、引号、括号、表情符号、Markdown 或解释。`;
 
   const candidates = [params.model || 'gemini-3.8-flash', ...FALLBACK_VISION_MODELS].filter(
     (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx,
@@ -837,13 +962,12 @@ ${roster}
   for (const model of candidates) {
     try {
       const endpoint = buildGenerateContentUrl(params.baseUrl, model);
-      const res = await fetchFn(endpoint, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': params.apiKey,
-        },
-        body: JSON.stringify({
+      const res = await postGenerateContentWithThinking({
+        endpoint,
+        apiKey: params.apiKey,
+        timeoutMs: 12_000,
+        fetchFn,
+        body: {
           contents: [
             {
               role: 'user',
@@ -853,9 +977,12 @@ ${roster}
               ],
             },
           ],
-          generationConfig: { temperature: 0.45, maxOutputTokens: 120 },
-        }),
-        signal: AbortSignal.timeout(10_000),
+          generationConfig: {
+            temperature: 0.45,
+            maxOutputTokens: 1024,
+            thinkingConfig: { thinkingLevel: 'low' },
+          },
+        },
       });
       if (res.status === 404) {
         lastErr = `Model ${model} returned 404`;
@@ -867,15 +994,12 @@ ${roster}
         break;
       }
       const payload = /** @type {Record<string, any>} */ (await res.json());
-      const respParts = payload?.candidates?.[0]?.content?.parts;
-      const rawText = Array.isArray(respParts)
-        ? respParts.map(p => (typeof p?.text === 'string' ? p.text : '')).join('')
-        : '';
-      const clean = sanitizeSpokenGreeting(rawText);
-      if (clean) {
+      const { text: answerText, finishReason } = extractAnswerText(payload);
+      const clean = sanitizeSpokenGreeting(answerText);
+      if (isValidSpokenGreeting(clean, params.matchedPeople, finishReason)) {
         return { greeting: clean, greetingModel: model };
       }
-      lastErr = `Model ${model} returned empty text`;
+      lastErr = `Rejected invalid/truncated flash output (model=${model}, finishReason=${finishReason || 'unknown'}, text=${JSON.stringify(clean)})`;
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
       break;
@@ -956,17 +1080,19 @@ ${personRoster}
   let lastErr = 'Vision request failed';
   for (const model of candidates) {
     const endpoint = buildGenerateContentUrl(params.baseUrl, model);
-    const res = await fetchFn(endpoint, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-goog-api-key': params.apiKey,
-      },
-      body: JSON.stringify({
+    const res = await postGenerateContentWithThinking({
+      endpoint,
+      apiKey: params.apiKey,
+      timeoutMs: 25_000,
+      fetchFn,
+      body: {
         contents: [{ role: 'user', parts }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: 400 },
-      }),
-      signal: AbortSignal.timeout(25_000),
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 1024,
+          thinkingConfig: { thinkingLevel: 'low' },
+        },
+      },
     });
 
     if (res.status === 404) {
@@ -978,10 +1104,7 @@ ${personRoster}
       throw new Error(`Vision API HTTP ${res.status}: ${txt.slice(0, 200)}`);
     }
     const payload = /** @type {Record<string, any>} */ (await res.json());
-    const respParts = payload?.candidates?.[0]?.content?.parts;
-    const rawText = Array.isArray(respParts)
-      ? respParts.map(p => (typeof p?.text === 'string' ? p.text : '')).join('').trim()
-      : '';
+    const { text: rawText } = extractAnswerText(payload);
     const parsed = parseGreeterVisionJson(rawText);
     const allowedIds = new Set(params.peopleWithRefs.map(p => p.id));
     const matched = parsed.matched.filter(m => allowedIds.has(m.id) && m.confidence >= minConfidence);

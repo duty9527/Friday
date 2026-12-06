@@ -752,7 +752,11 @@ export async function analyzeImageWithGemini(params) {
     const payload = /** @type {Record<string, any>} */ (await res.json());
     const parts = payload?.candidates?.[0]?.content?.parts;
     const text = Array.isArray(parts)
-      ? parts.map(p => (typeof p?.text === 'string' ? p.text : '')).join('').trim()
+      ? parts
+          .filter(p => p && p.thought !== true && typeof p.text === 'string')
+          .map(p => p.text)
+          .join('')
+          .trim()
       : '';
     if (!text) {
       throw new Error('Vision API returned empty text');
@@ -1411,6 +1415,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           scores: vision.scores,
           matched: vision.matched,
           greeting: vision.greeting,
+          ...(vision.flashFallbackError ? { flashFallbackError: vision.flashFallbackError } : {}),
           xiaoaiResult,
           cs80Result,
         };
