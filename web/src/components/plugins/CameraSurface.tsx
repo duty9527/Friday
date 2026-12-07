@@ -1,12 +1,15 @@
 import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/auth-http.js';
 import { errorText } from '@friday/web/shared/format.js';
 import {
+  AlertCircleIcon,
   ArrowDownIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
   ArrowUpIcon,
   BookmarkCheckIcon,
   CameraIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   ClockIcon,
   DownloadIcon,
   EyeOffIcon,
@@ -15,6 +18,7 @@ import {
   LightbulbIcon,
   PlayIcon,
   PlusIcon,
+  RadioIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   SmileIcon,
@@ -239,6 +243,94 @@ function formatTime(ms: number | null | undefined): string {
   });
 }
 
+function parseSegmentStartMinutes(filename: string): number | null {
+  const m = /^(\d{2})-(\d{2})-(\d{2})\.mp4$/.exec(filename);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = Number(m[3]);
+  if (hh > 23 || mm > 59 || ss > 59) return null;
+  return hh * 60 + mm + ss / 60;
+}
+
+function formatClockMin(totalMin: number): string {
+  const clamped = Math.max(0, Math.min(1440, Math.round(totalMin)));
+  const hh = Math.floor(clamped / 60);
+  const mm = clamped % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function formatSegmentRange(
+  item: RecordingItemView,
+  segmentSeconds: number,
+): { title: string; subtitle: string } {
+  if (item.bucket === 'raw') {
+    const startMin = parseSegmentStartMinutes(item.filename);
+    if (startMin !== null) {
+      const startClock = formatClockMin(Math.floor(startMin));
+      const endMin = Math.floor(startMin) + Math.max(1, Math.round(segmentSeconds / 60));
+      const title = item.recordingActive
+        ? `${startClock} – 现在`
+        : `${startClock} – ${formatClockMin(endMin)}`;
+      return {
+        title,
+        subtitle: `${item.date.slice(5)} · ${formatBytes(item.sizeBytes)}`,
+      };
+    }
+    return {
+      title: item.filename,
+      subtitle: `${item.date.slice(5)} · ${formatBytes(item.sizeBytes)}`,
+    };
+  }
+  const savedMatch = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:-(.+))?\.mp4$/.exec(item.filename);
+  if (savedMatch) {
+    const [, , mo, d, hh, mi, ss, label] = savedMatch;
+    return {
+      title: label ? `${label} (${hh}:${mi})` : `${mo}-${d} ${hh}:${mi}:${ss}`,
+      subtitle: `${item.date.slice(5)} · ${formatBytes(item.sizeBytes)}`,
+    };
+  }
+  return {
+    title: item.filename,
+    subtitle: `${item.date} · ${formatBytes(item.sizeBytes)}`,
+  };
+}
+
+function formatDateChip(dateStr: string): string {
+  const now = new Date();
+  const toKey = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const today = toKey(now);
+  const yesterday = toKey(new Date(now.getTime() - 86_400_000));
+  if (dateStr === today) return `今天 ${dateStr.slice(5)}`;
+  if (dateStr === yesterday) return `昨天 ${dateStr.slice(5)}`;
+  return dateStr.slice(5);
+}
+
+function buildTimelineSlots(
+  items: RecordingItemView[],
+  segmentSeconds: number,
+): Array<RecordingItemView | null> {
+  const slots: Array<RecordingItemView | null> = Array.from({ length: 144 }, () => null);
+  const segMin = Math.max(10, Math.round(segmentSeconds / 60));
+  // Iterate oldest -> newest so newer/recordingActive segment takes precedence on overlap
+  const ordered = [...items].reverse();
+  for (const item of ordered) {
+    if (item.bucket !== 'raw') continue;
+    const startMin = parseSegmentStartMinutes(item.filename);
+    if (startMin === null) continue;
+    const startSlot = Math.max(0, Math.min(143, Math.floor(startMin / 10)));
+    const endSlot = Math.max(
+      startSlot,
+      Math.min(143, Math.floor((startMin + segMin - 0.001) / 10)),
+    );
+    for (let s = startSlot; s <= endSlot; s += 1) {
+      slots[s] = item;
+    }
+  }
+  return slots;
+}
+
 export default function CameraSurface() {
   const { api, token } = useFriday();
 
@@ -250,6 +342,7 @@ export default function CameraSurface() {
 
   // Live view state
   const [liveMode, setLiveMode] = useState<'sub' | 'main' | 'snapshot'>('sub');
+  const [liveStatus, setLiveStatus] = useState<'connecting' | 'playing' | 'error'>('connecting');
   const [snapNonce, setSnapNonce] = useState(0);
   const [liveNonce, setLiveNonce] = useState(0);
 
@@ -265,7 +358,12 @@ export default function CameraSurface() {
   const [recDate, setRecDate] = useState('');
   const [recItems, setRecItems] = useState<RecordingItemView[]>([]);
   const [activeRec, setActiveRec] = useState<RecordingItemView | null>(null);
+  const [recPlayNonce, setRecPlayNonce] = useState(1);
+  const [recStatus, setRecStatus] = useState<'loading' | 'playing' | 'error'>('loading');
+  const [playbackRate, setPlaybackRate] = useState<0.5 | 1 | 2 | 4>(1);
+  const [autoContinue, setAutoContinue] = useState(true);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
+  const recVideoRef = useRef<HTMLVideoElement | null>(null);
 
   // Config editor state
   const [cfgStorageDir, setCfgStorageDir] = useState('/mnt/data/camera');
@@ -1008,6 +1106,67 @@ export default function CameraSurface() {
     return `${data.streamUrls.snapshotUrl}&_s=${snapNonce}`;
   }, [data?.streamUrls, snapNonce]);
 
+  const activeRecSrc = useMemo(() => {
+    if (!activeRec) return '';
+    const sep = activeRec.playUrl.includes('?') ? '&' : '?';
+    return `${activeRec.playUrl}${sep}_r=${recPlayNonce}`;
+  }, [activeRec, recPlayNonce]);
+
+  const segmentSeconds = data?.config.segmentSeconds ?? 600;
+  const activeRecMeta = useMemo(
+    () => (activeRec ? formatSegmentRange(activeRec, segmentSeconds) : null),
+    [activeRec, segmentSeconds],
+  );
+  const timelineSlots = useMemo(
+    () => buildTimelineSlots(recBucket === 'raw' ? recItems : [], segmentSeconds),
+    [recBucket, recItems, segmentSeconds],
+  );
+  const activeRecIndex = useMemo(
+    () => (activeRec ? recItems.findIndex(i => i.bucket === activeRec.bucket && i.relPath === activeRec.relPath) : -1),
+    [activeRec, recItems],
+  );
+  const earlierRec = activeRecIndex >= 0 && activeRecIndex + 1 < recItems.length ? recItems[activeRecIndex + 1]! : null;
+  const newerRec = activeRecIndex > 0 ? recItems[activeRecIndex - 1]! : null;
+
+  useEffect(() => {
+    if (liveMode !== 'snapshot' && currentLiveSrc) {
+      setLiveStatus('connecting');
+    }
+  }, [currentLiveSrc, liveMode]);
+
+  useEffect(() => {
+    if (activeRecSrc) {
+      setRecStatus('loading');
+    }
+  }, [activeRecSrc]);
+
+  useEffect(() => {
+    if (recVideoRef.current) {
+      recVideoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, activeRecSrc]);
+
+  const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false) => {
+    setActiveRec(item);
+    setRecStatus('loading');
+    if (forceRefresh || item.recordingActive || (activeRec?.relPath === item.relPath && activeRec?.bucket === item.bucket)) {
+      setRecPlayNonce(n => n + 1);
+    }
+  }, [activeRec]);
+
+  const handleRefreshActiveRecording = () => {
+    setRecPlayNonce(n => n + 1);
+    setRecStatus('loading');
+    void loadRecordings(recBucket, recDate);
+  };
+
+  const seekRecordingBy = (deltaSec: number) => {
+    const el = recVideoRef.current;
+    if (!el || !Number.isFinite(el.currentTime)) return;
+    const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
+    el.currentTime = Math.max(0, Math.min(maxDur, el.currentTime + deltaSec));
+  };
+
   if (loading && !data) {
     return (
       <div className="flex h-full min-h-48 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -1137,48 +1296,62 @@ export default function CameraSurface() {
             <div className="flex min-h-64 flex-col overflow-hidden rounded-xl border bg-card lg:min-h-0">
               <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
                 <div className="flex items-center gap-2 text-xs">
-                  <span className="font-medium">同源实时预览</span>
+                  <span className="font-medium">{selectedCam.name} · 实时画面</span>
                   <span className="text-muted-foreground">
                     {liveMode === 'main'
-                      ? '4K HEVC 主码流'
+                      ? '4K HEVC 原流'
                       : liveMode === 'sub'
                         ? '640×360 H.264 流畅流'
                         : '196 实时 JPEG 抓拍'}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
+                  <div className="inline-flex items-center rounded-md bg-muted p-0.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={liveMode === 'sub' ? 'default' : 'ghost'}
+                      onClick={() => {
+                        setLiveMode('sub');
+                        setLiveNonce(n => n + 1);
+                      }}
+                    >
+                      流畅
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={liveMode === 'main' ? 'default' : 'ghost'}
+                      onClick={() => {
+                        setLiveMode('main');
+                        setLiveNonce(n => n + 1);
+                      }}
+                    >
+                      4K
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={liveMode === 'snapshot' ? 'default' : 'ghost'}
+                      onClick={() => {
+                        setLiveMode('snapshot');
+                        setSnapNonce(n => n + 1);
+                      }}
+                    >
+                      抓拍图
+                    </Button>
+                  </div>
                   <Button
                     type="button"
                     size="xs"
-                    variant={liveMode === 'sub' ? 'default' : 'outline'}
+                    variant="outline"
                     onClick={() => {
-                      setLiveMode('sub');
-                      setLiveNonce(n => n + 1);
+                      if (liveMode === 'snapshot') setSnapNonce(n => n + 1);
+                      else setLiveNonce(n => n + 1);
                     }}
                   >
-                    流畅 H.264
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant={liveMode === 'main' ? 'default' : 'outline'}
-                    onClick={() => {
-                      setLiveMode('main');
-                      setLiveNonce(n => n + 1);
-                    }}
-                  >
-                    4K 原流
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant={liveMode === 'snapshot' ? 'default' : 'outline'}
-                    onClick={() => {
-                      setLiveMode('snapshot');
-                      setSnapNonce(n => n + 1);
-                    }}
-                  >
-                    静态抓拍
+                    <RotateCcwIcon className="size-3.5" />
+                    <span>重连</span>
                   </Button>
                   <Button
                     type="button"
@@ -1188,12 +1361,45 @@ export default function CameraSurface() {
                     onClick={() => void handleSnapshot()}
                   >
                     <CameraIcon className="size-3.5" />
-                    <span>抓拍</span>
+                    <span>截图</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => handleTabChange('recordings')}
+                  >
+                    <FilmIcon className="size-3.5" />
+                    <span>看回放</span>
                   </Button>
                 </div>
               </div>
 
-              <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black">
+              <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black">
+                <div className="pointer-events-none absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1.5 rounded-full bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white backdrop-blur-sm">
+                  {liveMode === 'snapshot' ? (
+                    <>
+                      <span className="size-2 rounded-full bg-sky-400" />
+                      <span>静态抓拍</span>
+                    </>
+                  ) : liveStatus === 'playing' ? (
+                    <>
+                      <span className="size-2 animate-pulse rounded-full bg-rose-500" />
+                      <span>直播中 · {liveMode === 'main' ? '4K 原流' : '流畅 H.264'}</span>
+                    </>
+                  ) : liveStatus === 'error' ? (
+                    <>
+                      <span className="size-2 rounded-full bg-red-500" />
+                      <span>连接中断</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="size-2 animate-pulse rounded-full bg-amber-400" />
+                      <span>正在连接实时流…</span>
+                    </>
+                  )}
+                </div>
+
                 {liveMode === 'snapshot' ? (
                   <img
                     src={currentSnapSrc}
@@ -1201,15 +1407,76 @@ export default function CameraSurface() {
                     className="h-full w-full object-contain"
                   />
                 ) : (
-                  <video
-                    key={currentLiveSrc}
-                    src={currentLiveSrc}
-                    controls
-                    autoPlay
-                    muted
-                    playsInline
-                    className="h-full w-full object-contain"
-                  />
+                  <>
+                    <video
+                      key={currentLiveSrc}
+                      src={currentLiveSrc}
+                      controls
+                      autoPlay
+                      muted
+                      playsInline
+                      onLoadStart={() => setLiveStatus('connecting')}
+                      onCanPlay={() => setLiveStatus('playing')}
+                      onPlaying={() => setLiveStatus('playing')}
+                      onWaiting={() => setLiveStatus('connecting')}
+                      onError={() => setLiveStatus('error')}
+                      className="h-full w-full object-contain"
+                    />
+                    {liveStatus === 'connecting' && (
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
+                        <div className="inline-flex items-center gap-2 rounded-lg bg-black/75 px-3 py-1.5 text-xs text-white">
+                          <Spinner className="size-3.5" />
+                          <span>正在拉取摄像头实时画面…</span>
+                        </div>
+                      </div>
+                    )}
+                    {liveStatus === 'error' && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/75 p-4 text-center text-xs text-white">
+                        <div className="inline-flex items-center gap-1.5 font-medium text-red-300">
+                          <AlertCircleIcon className="size-4" />
+                          <span>
+                            {liveMode === 'main'
+                              ? '4K HEVC 原流加载失败（部分浏览器不支持实时解码 H.265）'
+                              : '实时流连接中断，请尝试重新连接'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="secondary"
+                            onClick={() => setLiveNonce(n => n + 1)}
+                          >
+                            重新连接
+                          </Button>
+                          {liveMode === 'main' && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="default"
+                              onClick={() => {
+                                setLiveMode('sub');
+                                setLiveNonce(n => n + 1);
+                              }}
+                            >
+                              切到流畅 H.264
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              setLiveMode('snapshot');
+                              setSnapNonce(n => n + 1);
+                            }}
+                          >
+                            改看实时抓拍
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -1403,18 +1670,50 @@ export default function CameraSurface() {
       )}
 
       {tab === 'recordings' && (
-        <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_300px] lg:overflow-hidden">
-          {/* Left recording player */}
+        <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden">
+          {/* Left recording player + timeline strip */}
           <div className="flex min-h-64 flex-col overflow-hidden rounded-xl border bg-card lg:min-h-0">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs">
               <div className="flex min-w-0 items-center gap-2">
                 <FilmIcon className="size-3.5 shrink-0 text-primary" />
-                <span className="truncate font-mono">
-                  {activeRec ? `${activeRec.relPath} (${formatBytes(activeRec.sizeBytes)})` : '196 本地 4K 原片回放'}
-                </span>
+                {activeRec && activeRecMeta ? (
+                  <>
+                    <span className="truncate font-medium">{activeRecMeta.title}</span>
+                    <span className="shrink-0 text-muted-foreground">{activeRecMeta.subtitle}</span>
+                    {activeRec.recordingActive && (
+                      <Badge variant="default" className="shrink-0 gap-1 px-1.5 py-0 text-[10px]">
+                        <span className="size-1.5 animate-pulse rounded-full bg-current" />
+                        <span>录制中</span>
+                      </Badge>
+                    )}
+                  </>
+                ) : (
+                  <span className="font-medium">196 本地 4K 原片回放</span>
+                )}
               </div>
               {activeRec && (
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {activeRec.recordingActive && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={busyAction === 'recordings'}
+                      onClick={handleRefreshActiveRecording}
+                    >
+                      <RefreshCwIcon className={busyAction === 'recordings' ? 'size-3.5 animate-spin' : 'size-3.5'} />
+                      <span>刷新最新进度</span>
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => handleTabChange('live')}
+                  >
+                    <RadioIcon className="size-3.5" />
+                    <span>切到实时</span>
+                  </Button>
                   <a
                     href={activeRec.downloadUrl}
                     download={activeRec.filename}
@@ -1450,21 +1749,185 @@ export default function CameraSurface() {
               )}
             </div>
 
-            <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black">
+            <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black">
               {activeRec ? (
-                <video
-                  key={activeRec.playUrl}
-                  src={activeRec.playUrl}
-                  controls
-                  playsInline
-                  className="h-full w-full object-contain"
-                />
+                <>
+                  <video
+                    ref={recVideoRef}
+                    key={activeRecSrc}
+                    src={activeRecSrc}
+                    controls
+                    autoPlay
+                    playsInline
+                    onLoadStart={() => setRecStatus('loading')}
+                    onLoadedMetadata={() => {
+                      if (recVideoRef.current) recVideoRef.current.playbackRate = playbackRate;
+                    }}
+                    onCanPlay={() => setRecStatus('playing')}
+                    onPlaying={() => setRecStatus('playing')}
+                    onError={() => setRecStatus('error')}
+                    onEnded={() => {
+                      if (autoContinue && recBucket === 'raw' && newerRec) {
+                        selectRecording(newerRec);
+                      }
+                    }}
+                    className="h-full w-full object-contain"
+                  />
+                  {recStatus === 'loading' && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
+                      <div className="inline-flex items-center gap-2 rounded-lg bg-black/75 px-3 py-1.5 text-xs text-white">
+                        <Spinner className="size-3.5" />
+                        <span>
+                          {activeRec.recordingActive
+                            ? '正在索引当前录制片段的已写入画面…'
+                            : '正在加载 4K 回放片段…'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                  {recStatus === 'error' && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/75 p-4 text-center text-xs text-white">
+                      <div className="inline-flex items-center gap-1.5 font-medium text-red-300">
+                        <AlertCircleIcon className="size-4" />
+                        <span>无法在浏览器中直接播放该片段，请重试或下载到本地播放</span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="secondary"
+                          onClick={handleRefreshActiveRecording}
+                        >
+                          重试加载
+                        </Button>
+                        <a
+                          href={activeRec.downloadUrl}
+                          download={activeRec.filename}
+                          className="inline-flex h-7 items-center gap-1 rounded-md border border-white/30 px-2.5 text-xs font-medium text-white hover:bg-white/15"
+                        >
+                          <DownloadIcon className="size-3.5" />
+                          <span>下载原片</span>
+                        </a>
+                      </div>
+                    </div>
+                  )}
+                </>
               ) : (
                 <span className="text-sm text-muted-foreground">
                   {busyAction === 'recordings' ? '正在加载录像分片…' : '暂无可回放的原片分片'}
                 </span>
               )}
             </div>
+
+            {activeRec && (
+              <div className="flex shrink-0 flex-col gap-2 border-t bg-card px-3 py-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={!earlierRec}
+                      onClick={() => earlierRec && selectRecording(earlierRec)}
+                    >
+                      <ChevronLeftIcon className="size-3.5" />
+                      <span>上一段</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => seekRecordingBy(-10)}
+                    >
+                      -10s
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => seekRecordingBy(10)}
+                    >
+                      +10s
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={!newerRec}
+                      onClick={() => newerRec && selectRecording(newerRec)}
+                    >
+                      <span>下一段</span>
+                      <ChevronRightIcon className="size-3.5" />
+                    </Button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="inline-flex items-center rounded-md bg-muted p-0.5">
+                      {([0.5, 1, 2, 4] as const).map(rate => (
+                        <Button
+                          key={rate}
+                          type="button"
+                          size="xs"
+                          variant={playbackRate === rate ? 'default' : 'ghost'}
+                          onClick={() => setPlaybackRate(rate)}
+                        >
+                          {rate}×
+                        </Button>
+                      ))}
+                    </div>
+                    {recBucket === 'raw' && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={autoContinue ? 'secondary' : 'outline'}
+                        onClick={() => setAutoContinue(v => !v)}
+                      >
+                        自动连播
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {recBucket === 'raw' && (
+                  <div className="flex flex-col gap-1">
+                    <div className="flex h-6 w-full items-stretch gap-px rounded-md bg-muted/50 p-0.5">
+                      {timelineSlots.map((slotRec, idx) => {
+                        if (!slotRec) {
+                          return <span key={idx} className="flex-1 rounded-[1px] bg-transparent" />;
+                        }
+                        const isSelected = activeRec?.relPath === slotRec.relPath && activeRec?.bucket === slotRec.bucket;
+                        const range = formatSegmentRange(slotRec, segmentSeconds);
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            title={`${range.title} · ${formatBytes(slotRec.sizeBytes)}${slotRec.recordingActive ? ' (录制中)' : ''}`}
+                            aria-label={range.title}
+                            onClick={() => selectRecording(slotRec, slotRec.recordingActive)}
+                            className={`flex-1 rounded-[1px] transition-colors ${
+                              isSelected
+                                ? 'bg-primary'
+                                : slotRec.recordingActive
+                                  ? 'bg-rose-500/85 hover:bg-rose-500'
+                                  : 'bg-primary/45 hover:bg-primary/75'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                    <div className="flex justify-between text-[10px] text-muted-foreground">
+                      <span>00:00</span>
+                      <span>04:00</span>
+                      <span>08:00</span>
+                      <span>12:00</span>
+                      <span>16:00</span>
+                      <span>20:00</span>
+                      <span>24:00</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Right scrollable segment timeline */}
@@ -1509,7 +1972,7 @@ export default function CameraSurface() {
                         void loadRecordings('raw', d);
                       }}
                     >
-                      {d}
+                      {formatDateChip(d)}
                     </Button>
                   ))}
                 </div>
@@ -1523,23 +1986,32 @@ export default function CameraSurface() {
                 <div className="flex flex-col gap-1">
                   {recItems.map(item => {
                     const selected = activeRec?.relPath === item.relPath && activeRec?.bucket === item.bucket;
+                    const range = formatSegmentRange(item, segmentSeconds);
                     return (
                       <Button
                         key={`${item.bucket}:${item.relPath}`}
                         type="button"
                         variant={selected ? 'secondary' : 'ghost'}
                         size="xs"
-                        className="h-auto w-full justify-between gap-2 px-2 py-1.5 text-left"
-                        onClick={() => setActiveRec(item)}
+                        className="h-auto w-full justify-between gap-2 px-2.5 py-2 text-left"
+                        onClick={() => selectRecording(item, item.recordingActive)}
                       >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <PlayIcon className="size-3 shrink-0" />
-                          <span className="truncate font-mono">{item.filename}</span>
-                          {item.recordingActive && (
-                            <Badge variant="default" className="px-1 py-0 text-[10px]">
-                              录制中
-                            </Badge>
-                          )}
+                        <span className="flex min-w-0 items-center gap-2">
+                          <PlayIcon className="size-3 shrink-0 text-primary" />
+                          <span className="flex min-w-0 flex-col">
+                            <span className="flex items-center gap-1.5">
+                              <span className="truncate font-medium">{range.title}</span>
+                              {item.recordingActive && (
+                                <Badge variant="default" className="gap-1 px-1 py-0 text-[10px]">
+                                  <span className="size-1.5 animate-pulse rounded-full bg-current" />
+                                  <span>录制中·可回看</span>
+                                </Badge>
+                              )}
+                            </span>
+                            <span className="truncate text-[10px] text-muted-foreground">
+                              {item.filename}
+                            </span>
+                          </span>
                         </span>
                         <span className="shrink-0 text-[11px] text-muted-foreground">
                           {formatBytes(item.sizeBytes)}

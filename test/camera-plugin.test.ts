@@ -6,8 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Writable } from 'node:stream';
+import { open } from 'node:fs/promises';
 import {
+  buildVirtualFmp4Snapshot,
+  clearVirtualFmp4Cache,
   ensureCameraStreamSecret,
+  hasTrailingMfraBox,
   serveCameraMedia,
   signCameraToken,
   verifyCameraToken,
@@ -947,6 +951,151 @@ test('greeter per-person LAN phone presence, away/return re-arm, scan-lan, and l
     assert.equal((scanRes.data as any).neighbors.length, 1);
     assert.equal((scanRes.data as any).neighbors[0].ip, '192.168.31.182');
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function mp4Box(type: string, payload: Buffer): Buffer {
+  const out = Buffer.allocUnsafe(8 + payload.length);
+  out.writeUInt32BE(out.length, 0);
+  out.write(type, 4, 'ascii');
+  payload.copy(out, 8);
+  return out;
+}
+
+function buildMockFragment(seq: number, trackDecodeTimes: Array<{ trackId: number; decodeTime: number }>, payloadSize = 64): { moof: Buffer; mdat: Buffer } {
+  const mfhdPayload = Buffer.alloc(8);
+  mfhdPayload.writeUInt32BE(seq, 4);
+  const mfhd = mp4Box('mfhd', mfhdPayload);
+
+  const trafs = trackDecodeTimes.map(({ trackId, decodeTime }) => {
+    const tfhdPayload = Buffer.alloc(8);
+    tfhdPayload.writeUInt32BE(trackId, 4);
+    const tfhd = mp4Box('tfhd', tfhdPayload);
+
+    const tfdtPayload = Buffer.alloc(12);
+    tfdtPayload[0] = 1; // version 1
+    tfdtPayload.writeBigUInt64BE(BigInt(decodeTime), 4);
+    const tfdt = mp4Box('tfdt', tfdtPayload);
+
+    return mp4Box('traf', Buffer.concat([tfhd, tfdt]));
+  });
+
+  const moof = mp4Box('moof', Buffer.concat([mfhd, ...trafs]));
+  const mdat = mp4Box('mdat', Buffer.alloc(payloadSize, seq & 0xff));
+  return { moof, mdat };
+}
+
+test('camera-media synthesizes virtual fMP4 snapshot & Range-stable stream for actively recording raw segments', async () => {
+  clearVirtualFmp4Cache();
+  const home = makeTempDir('friday-cam-live-rec-');
+  const storageDir = join(home, 'storage');
+  const dataDir = join(home, 'plugins', 'camera');
+  mkdirSync(join(storageDir, 'living-room', 'raw', '2026-12-07'), { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ storageDir }));
+  const secret = await ensureCameraStreamSecret(home);
+
+  const ftyp = mp4Box('ftyp', Buffer.from('iso5\x00\x00\x02\x00iso5iso6mp41', 'latin1'));
+  const moov = mp4Box('moov', Buffer.alloc(32, 0x11));
+  const frag1 = buildMockFragment(1, [{ trackId: 1, decodeTime: 0 }, { trackId: 2, decodeTime: 0 }], 64);
+  const frag2 = buildMockFragment(2, [{ trackId: 1, decodeTime: 180000 }, { trackId: 2, decodeTime: 32000 }], 80);
+  // Truncated in-flight third fragment (header says size=1000, only 40 bytes on disk)
+  const frag3 = buildMockFragment(3, [{ trackId: 1, decodeTime: 360000 }, { trackId: 2, decodeTime: 64000 }], 992);
+  const partialFrag3 = Buffer.concat([frag3.moof, frag3.mdat.subarray(0, 40)]);
+
+  const relPath = '2026-12-07/22-30-01.mp4';
+  const recPath = join(storageDir, 'living-room', 'raw', relPath);
+  const activeBuf = Buffer.concat([ftyp, moov, frag1.moof, frag1.mdat, frag2.moof, frag2.mdat, partialFrag3]);
+  writeFileSync(recPath, activeBuf);
+
+  try {
+    // 1. Direct snapshot inspection trims truncated frag3 and synthesizes mfra pointing to frag1 & frag2
+    const expectedSafeSize = ftyp.length + moov.length + frag1.moof.length + frag1.mdat.length + frag2.moof.length + frag2.mdat.length;
+    const oldMtime = Date.now() - 10_000;
+    const snap = await buildVirtualFmp4Snapshot(recPath, activeBuf.length, oldMtime, Date.now());
+    assert.ok(snap);
+    assert.equal(snap.fragmentCount, 2);
+    assert.equal(snap.safeSize, expectedSafeSize);
+    assert.equal(snap.mfra.toString('ascii', 4, 8), 'mfra');
+    assert.equal(snap.mfra.toString('ascii', snap.mfra.length - 12, snap.mfra.length - 8), 'mfro');
+    assert.equal(snap.mfra.readUInt32BE(snap.mfra.length - 4), snap.mfra.length);
+
+    // 2. Active recent mtime (<4s) pops one trailing clean pair if >=2 pairs & EOF matches, keeping at least 1 fragment
+    const cleanOnlyBuf = Buffer.concat([ftyp, moov, frag1.moof, frag1.mdat, frag2.moof, frag2.mdat]);
+    const recentPath = join(storageDir, 'living-room', 'raw', '2026-12-07', '22-40-01.mp4');
+    writeFileSync(recentPath, cleanOnlyBuf);
+    const snapRecent = await buildVirtualFmp4Snapshot(recentPath, cleanOnlyBuf.length, 50_000, 51_000);
+    assert.ok(snapRecent);
+    assert.equal(snapRecent.fragmentCount, 1);
+    assert.equal(snapRecent.safeSize, ftyp.length + moov.length + frag1.moof.length + frag1.mdat.length);
+
+    // 3. Finalized file with mfra returns null (served untouched) & non-MP4 files return null
+    const finalizedBuf = Buffer.concat([cleanOnlyBuf, snap.mfra]);
+    const finalPath = join(storageDir, 'living-room', 'raw', '2026-12-07', '22-20-01.mp4');
+    writeFileSync(finalPath, finalizedBuf);
+    const fhFinal = await open(finalPath, 'r');
+    try {
+      assert.equal(await hasTrailingMfraBox(fhFinal, finalizedBuf.length), true);
+    } finally {
+      await fhFinal.close();
+    }
+    assert.equal(await buildVirtualFmp4Snapshot(finalPath, finalizedBuf.length, oldMtime, Date.now()), null);
+
+    // 4. HTTP serving: 200 full virtual stream, Range within disk, Range spanning disk->mfra, Range inside mfra
+    const expSec = Math.floor(Date.now() / 1000) + 600;
+    const sig = signCameraToken(secret, `rec:living-room:raw:${relPath}`, expSec);
+    const totalVirtualLen = expectedSafeSize + snap.mfra.length;
+
+    // Force old mtime so frag2 is kept deterministically in HTTP snapshot
+    const oldSec = Math.floor(oldMtime / 1000);
+    utimesSync(recPath, oldSec, oldSec);
+
+    const urlR1 = new URL(`http://127.0.0.1:3210/media/camera/recording/living-room/raw/${relPath}?exp=${expSec}&sig=${sig}&_r=1`);
+    const fullRes = makeMockRes();
+    await serveCameraMedia(home, Object.assign(new EventEmitter(), { method: 'GET', headers: {} }) as unknown as IncomingMessage, fullRes.res, urlR1);
+    assert.equal(fullRes.getStatus(), 200);
+    assert.equal(fullRes.getHeaders()['cache-control'], 'no-store');
+    assert.equal(Number(fullRes.getHeaders()['content-length']), totalVirtualLen);
+    assert.deepEqual(fullRes.getBody(), Buffer.concat([activeBuf.subarray(0, expectedSafeSize), snap.mfra]));
+
+    // Cross-boundary Range spanning last 20 bytes of disk + first 20 bytes of mfra
+    const spanStart = expectedSafeSize - 20;
+    const spanEnd = expectedSafeSize + 19;
+    const spanRes = makeMockRes();
+    await serveCameraMedia(home, Object.assign(new EventEmitter(), { method: 'GET', headers: { range: `bytes=${spanStart}-${spanEnd}` } }) as unknown as IncomingMessage, spanRes.res, urlR1);
+    assert.equal(spanRes.getStatus(), 206);
+    assert.equal(spanRes.getHeaders()['content-range'], `bytes ${spanStart}-${spanEnd}/${totalVirtualLen}`);
+    assert.deepEqual(spanRes.getBody(), Buffer.concat([activeBuf.subarray(spanStart, expectedSafeSize), snap.mfra.subarray(0, 20)]));
+
+    // Pure mfra tail Range
+    const tailStart = expectedSafeSize + 10;
+    const tailEnd = totalVirtualLen - 1;
+    const tailRes = makeMockRes();
+    await serveCameraMedia(home, Object.assign(new EventEmitter(), { method: 'GET', headers: { range: `bytes=${tailStart}-${tailEnd}` } }) as unknown as IncomingMessage, tailRes.res, urlR1);
+    assert.equal(tailRes.getStatus(), 206);
+    assert.equal(tailRes.getHeaders()['content-range'], `bytes ${tailStart}-${tailEnd}/${totalVirtualLen}`);
+    assert.deepEqual(tailRes.getBody(), snap.mfra.subarray(10));
+
+    // 5. Append frag3 completely on disk: same _r=1 stays pinned to original virtual length; _r=2 sees all 3 fragments
+    const grownBuf = Buffer.concat([ftyp, moov, frag1.moof, frag1.mdat, frag2.moof, frag2.mdat, frag3.moof, frag3.mdat]);
+    writeFileSync(recPath, grownBuf);
+    utimesSync(recPath, oldSec, oldSec);
+
+    const pinnedRes = makeMockRes();
+    await serveCameraMedia(home, Object.assign(new EventEmitter(), { method: 'GET', headers: { range: 'bytes=0-15' } }) as unknown as IncomingMessage, pinnedRes.res, urlR1);
+    assert.equal(pinnedRes.getStatus(), 206);
+    assert.equal(pinnedRes.getHeaders()['content-range'], `bytes 0-15/${totalVirtualLen}`);
+
+    const urlR2 = new URL(`http://127.0.0.1:3210/media/camera/recording/living-room/raw/${relPath}?exp=${expSec}&sig=${sig}&_r=2`);
+    const refreshedRes = makeMockRes();
+    await serveCameraMedia(home, Object.assign(new EventEmitter(), { method: 'GET', headers: { range: 'bytes=0-15' } }) as unknown as IncomingMessage, refreshedRes.res, urlR2);
+    assert.equal(refreshedRes.getStatus(), 206);
+    const rangeHdr = refreshedRes.getHeaders()['content-range']!;
+    const refreshedTotal = Number(rangeHdr.split('/')[1]);
+    assert.ok(refreshedTotal > totalVirtualLen);
+  } finally {
+    clearVirtualFmp4Cache();
     rmSync(home, { recursive: true, force: true });
   }
 });

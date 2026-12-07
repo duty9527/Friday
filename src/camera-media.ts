@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, realpath, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
@@ -21,6 +21,238 @@ const MAX_REF_UPLOAD_BYTES = 8 * 1024 * 1024;
 const MAX_REFS_PER_PERSON = 3;
 
 const DEFAULT_GO2RTC_URL = 'http://127.0.0.1:1984';
+const VIRTUAL_FMP4_CACHE_TTL_MS = 5 * 60_000;
+const VIRTUAL_FMP4_CACHE_MAX = 24;
+
+type VirtualFmp4Snapshot = {
+  safeSize: number;
+  mfra: Buffer;
+  fragmentCount: number;
+};
+
+type CachedVirtualFmp4 = VirtualFmp4Snapshot & {
+  createdAt: number;
+};
+
+const VIRTUAL_FMP4_CACHE = new Map<string, CachedVirtualFmp4>();
+
+export function clearVirtualFmp4Cache(): void {
+  VIRTUAL_FMP4_CACHE.clear();
+}
+
+export async function hasTrailingMfraBox(fh: FileHandle, fileSize: number): Promise<boolean> {
+  if (fileSize < 24) return false;
+  const mfroBuf = Buffer.allocUnsafe(16);
+  const tailRead = await fh.read(mfroBuf, 0, 16, fileSize - 16);
+  if (tailRead.bytesRead < 16) return false;
+  if (mfroBuf.toString('ascii', 4, 8) !== 'mfro') return false;
+  const mfraSize = mfroBuf.readUInt32BE(12);
+  if (mfraSize < 24 || mfraSize > fileSize) return false;
+  const mfraHdr = Buffer.allocUnsafe(8);
+  const hdrRead = await fh.read(mfraHdr, 0, 8, fileSize - mfraSize);
+  if (hdrRead.bytesRead < 8) return false;
+  return mfraHdr.toString('ascii', 4, 8) === 'mfra';
+}
+
+function buildSyntheticMfra(
+  trackEntries: Map<number, Array<{ time: bigint; moofOffset: bigint }>>,
+): Buffer | null {
+  if (trackEntries.size === 0) return null;
+  const tfraBuffers: Buffer[] = [];
+  let tfraTotalBytes = 0;
+
+  for (const [trackId, entries] of trackEntries.entries()) {
+    if (entries.length === 0) continue;
+    const sz = 24 + entries.length * 19;
+    const buf = Buffer.allocUnsafe(sz);
+    buf.writeUInt32BE(sz, 0);
+    buf.write('tfra', 4, 'ascii');
+    buf.writeUInt32BE(0x01000000, 8); // version 1, flags 0
+    buf.writeUInt32BE(trackId >>> 0, 12);
+    buf.writeUInt32BE(0, 16); // length fields all 0 (1-byte traf/trun/sample numbers)
+    buf.writeUInt32BE(entries.length, 20);
+    let offset = 24;
+    for (const entry of entries) {
+      buf.writeBigUInt64BE(entry.time, offset);
+      buf.writeBigUInt64BE(entry.moofOffset, offset + 8);
+      buf[offset + 16] = 1;
+      buf[offset + 17] = 1;
+      buf[offset + 18] = 1;
+      offset += 19;
+    }
+    tfraBuffers.push(buf);
+    tfraTotalBytes += sz;
+  }
+
+  if (tfraBuffers.length === 0) return null;
+
+  const mfraSize = 8 + tfraTotalBytes + 16;
+  const mfra = Buffer.allocUnsafe(mfraSize);
+  mfra.writeUInt32BE(mfraSize, 0);
+  mfra.write('mfra', 4, 'ascii');
+  let cursor = 8;
+  for (const tfra of tfraBuffers) {
+    tfra.copy(mfra, cursor);
+    cursor += tfra.length;
+  }
+  mfra.writeUInt32BE(16, cursor);
+  mfra.write('mfro', cursor + 4, 'ascii');
+  mfra.writeUInt32BE(0, cursor + 8);
+  mfra.writeUInt32BE(mfraSize, cursor + 12);
+  return mfra;
+}
+
+export async function buildVirtualFmp4Snapshot(
+  filePath: string,
+  fileSize: number,
+  mtimeMs: number,
+  nowMs = Date.now(),
+): Promise<VirtualFmp4Snapshot | null> {
+  if (fileSize < 64) return null;
+  let fh: FileHandle | undefined;
+  try {
+    fh = await open(filePath, 'r');
+    const hdr = Buffer.allocUnsafe(16);
+    const first = await fh.read(hdr, 0, 8, 0);
+    if (first.bytesRead < 8 || hdr.toString('ascii', 4, 8) !== 'ftyp') {
+      return null;
+    }
+    if (await hasTrailingMfraBox(fh, fileSize)) {
+      return null;
+    }
+
+    let pos = 0;
+    let hasMoov = false;
+    let pendingMoof: { pos: number; size: number } | null = null;
+    const pairs: Array<{ moofPos: number; moofSize: number; endPos: number }> = [];
+
+    while (pos + 8 <= fileSize) {
+      const readLen = Math.min(16, fileSize - pos);
+      const { bytesRead } = await fh.read(hdr, 0, readLen, pos);
+      if (bytesRead < 8) break;
+      let size = hdr.readUInt32BE(0);
+      const type = hdr.toString('ascii', 4, 8);
+      if (size === 1) {
+        if (bytesRead < 16) break;
+        const big = hdr.readBigUInt64BE(8);
+        if (big > BigInt(Number.MAX_SAFE_INTEGER)) break;
+        size = Number(big);
+      } else if (size === 0) {
+        break;
+      }
+      if (size < 8 || pos + size > fileSize) break;
+
+      if (type === 'moov') {
+        hasMoov = true;
+        pendingMoof = null;
+      } else if (type === 'moof') {
+        pendingMoof = { pos, size };
+      } else if (type === 'mdat' && pendingMoof && pendingMoof.pos + pendingMoof.size === pos) {
+        pairs.push({ moofPos: pendingMoof.pos, moofSize: pendingMoof.size, endPos: pos + size });
+        pendingMoof = null;
+      } else {
+        pendingMoof = null;
+      }
+
+      pos += size;
+    }
+
+    if (!hasMoov || pairs.length === 0) return null;
+
+    if (nowMs - mtimeMs < 4000 && pairs.length >= 2 && pairs[pairs.length - 1]!.endPos === fileSize) {
+      pairs.pop();
+    }
+
+    const safeSize = pairs[pairs.length - 1]!.endPos;
+    const trackEntries = new Map<number, Array<{ time: bigint; moofOffset: bigint }>>();
+
+    for (const pair of pairs) {
+      if (pair.moofSize > 256 * 1024) continue;
+      const moofBuf = Buffer.allocUnsafe(pair.moofSize);
+      const { bytesRead } = await fh.read(moofBuf, 0, pair.moofSize, pair.moofPos);
+      if (bytesRead < pair.moofSize) continue;
+
+      let off = 8;
+      while (off + 8 <= moofBuf.length) {
+        const cSize = moofBuf.readUInt32BE(off);
+        const cType = moofBuf.toString('ascii', off + 4, off + 8);
+        if (cSize < 8 || off + cSize > moofBuf.length) break;
+        if (cType === 'traf') {
+          let tOff = off + 8;
+          const trafEnd = off + cSize;
+          let trackId: number | null = null;
+          let decodeTime: bigint | null = null;
+          while (tOff + 8 <= trafEnd) {
+            const tSize = moofBuf.readUInt32BE(tOff);
+            const tType = moofBuf.toString('ascii', tOff + 4, tOff + 8);
+            if (tSize < 8 || tOff + tSize > trafEnd) break;
+            if (tType === 'tfhd' && tSize >= 16) {
+              trackId = moofBuf.readUInt32BE(tOff + 12);
+            } else if (tType === 'tfdt' && tSize >= 16) {
+              const ver = moofBuf[tOff + 8] ?? 0;
+              if (ver === 1 && tSize >= 20) {
+                decodeTime = moofBuf.readBigUInt64BE(tOff + 12);
+              } else if (ver === 0) {
+                decodeTime = BigInt(moofBuf.readUInt32BE(tOff + 12));
+              }
+            }
+            tOff += tSize;
+          }
+          if (trackId !== null && decodeTime !== null) {
+            let list = trackEntries.get(trackId);
+            if (!list) {
+              list = [];
+              trackEntries.set(trackId, list);
+            }
+            list.push({ time: decodeTime, moofOffset: BigInt(pair.moofPos) });
+          }
+        }
+        off += cSize;
+      }
+    }
+
+    const mfra = buildSyntheticMfra(trackEntries);
+    if (!mfra) return null;
+
+    return {
+      safeSize,
+      mfra,
+      fragmentCount: pairs.length,
+    };
+  } finally {
+    await fh?.close().catch(() => {});
+  }
+}
+
+async function resolveVirtualFmp4ForRequest(
+  fileReal: string,
+  fileSize: number,
+  mtimeMs: number,
+  bucket: 'raw' | 'saved',
+  url: URL,
+): Promise<VirtualFmp4Snapshot | null> {
+  if (bucket !== 'raw') return null;
+  const nowMs = Date.now();
+  const nonce = url.searchParams.get('_r') || url.searchParams.get('exp') || 'default';
+  const cacheKey = `${fileReal}|${nonce}`;
+  const cached = VIRTUAL_FMP4_CACHE.get(cacheKey);
+  if (cached) {
+    if (nowMs - cached.createdAt < VIRTUAL_FMP4_CACHE_TTL_MS && fileSize >= cached.safeSize) {
+      return cached;
+    }
+    VIRTUAL_FMP4_CACHE.delete(cacheKey);
+  }
+
+  const snap = await buildVirtualFmp4Snapshot(fileReal, fileSize, mtimeMs, nowMs);
+  if (!snap) return null;
+
+  if (VIRTUAL_FMP4_CACHE.size >= VIRTUAL_FMP4_CACHE_MAX) {
+    const oldestKey = VIRTUAL_FMP4_CACHE.keys().next().value;
+    if (oldestKey !== undefined) VIRTUAL_FMP4_CACHE.delete(oldestKey);
+  }
+  VIRTUAL_FMP4_CACHE.set(cacheKey, { ...snap, createdAt: nowMs });
+  return snap;
+}
 
 export class CameraMediaError extends Error {
   constructor(readonly status: number, message: string) {
@@ -335,15 +567,21 @@ async function serveRecordingFile(
     throw new CameraMediaError(403, 'Recording path outside storage root');
   }
 
-  let size: number;
+  let fileSize: number;
+  let mtimeMs: number;
   try {
     const info = await stat(fileReal);
     if (!info.isFile()) throw new CameraMediaError(404, 'Recording not found');
-    size = info.size;
+    fileSize = info.size;
+    mtimeMs = info.mtimeMs;
   } catch (err) {
     if (err instanceof CameraMediaError) throw err;
     throw new CameraMediaError(404, 'Recording not found');
   }
+
+  const virtualSnap = await resolveVirtualFmp4ForRequest(fileReal, fileSize, mtimeMs, bucket, url);
+  const size = virtualSnap ? virtualSnap.safeSize + virtualSnap.mfra.length : fileSize;
+  const cacheControl = virtualSnap ? 'no-store' : 'private, max-age=60';
 
   response.socket?.setTimeout(0);
   const method = incoming.method ?? 'GET';
@@ -362,7 +600,7 @@ async function serveRecordingFile(
         'content-range': `bytes */${size}`,
         'accept-ranges': 'bytes',
         'content-length': '0',
-        'cache-control': 'private, max-age=60',
+        'cache-control': cacheControl,
       });
       response.end();
       return;
@@ -378,7 +616,7 @@ async function serveRecordingFile(
     'content-length': String(contentLength),
     'accept-ranges': 'bytes',
     'content-disposition': download ? `attachment; filename="${safeName}"` : 'inline',
-    'cache-control': 'private, max-age=60',
+    'cache-control': cacheControl,
     'cross-origin-resource-policy': 'same-origin',
     'x-content-type-options': 'nosniff',
   };
@@ -392,8 +630,20 @@ async function serveRecordingFile(
     return;
   }
 
+  if (virtualSnap && start >= virtualSnap.safeSize) {
+    const mfraStart = start - virtualSnap.safeSize;
+    const mfraEnd = end - virtualSnap.safeSize + 1;
+    response.end(virtualSnap.mfra.subarray(mfraStart, mfraEnd));
+    return;
+  }
+
+  const diskEnd = virtualSnap ? Math.min(end, virtualSnap.safeSize - 1) : end;
+  const mfraTail = virtualSnap && end >= virtualSnap.safeSize
+    ? virtualSnap.mfra.subarray(0, end - virtualSnap.safeSize + 1)
+    : null;
+
   await new Promise<void>((resolveStream, rejectStream) => {
-    const stream = createReadStream(fileReal, { start, end });
+    const stream = createReadStream(fileReal, { start, end: diskEnd });
     let settled = false;
     const finish = (err?: Error) => {
       if (settled) return;
@@ -401,6 +651,7 @@ async function serveRecordingFile(
       response.off('close', onClose);
       response.off('finish', onFinish);
       stream.off('error', onError);
+      stream.off('end', onDiskEnd);
       if (err) {
         stream.destroy();
         rejectStream(err);
@@ -413,6 +664,11 @@ async function serveRecordingFile(
       finish();
     };
     const onFinish = () => finish();
+    const onDiskEnd = () => {
+      if (mfraTail && !response.destroyed && !response.writableEnded) {
+        response.end(mfraTail);
+      }
+    };
     const onError = (err: Error) => {
       if (!response.headersSent) {
         finish(new CameraMediaError(404, 'Unable to read recording file'));
@@ -424,7 +680,12 @@ async function serveRecordingFile(
     response.once('close', onClose);
     response.once('finish', onFinish);
     stream.once('error', onError);
-    stream.pipe(response);
+    if (mfraTail) {
+      stream.once('end', onDiskEnd);
+      stream.pipe(response, { end: false });
+    } else {
+      stream.pipe(response);
+    }
   });
 }
 
