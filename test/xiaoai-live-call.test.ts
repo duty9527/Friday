@@ -227,7 +227,7 @@ test('createGeminiLiveCallSession sends verified Gemini 4 Live setup (voice zh-c
     'zh-cn-techagent-1',
   );
   assert.deepEqual((setup.realtimeInputConfig as Record<string, unknown>).automaticActivityDetection, { disabled: true });
-  assert.deepEqual(setup.proactivity, { proactiveAudio: true });
+  assert.equal(setup.proactivity, undefined);
 
   // Queue audio before setupComplete -> flushed right when setupComplete arrives
   session.sendActivityStart();
@@ -767,7 +767,7 @@ test('OnlineHexBeamformer.setPreferredAzimuth locks output sector while reportin
   );
 });
 
-test('XiaoaiLiveCallController uses 500ms default verify window with preRoll, skips too_short/extract_failed rejects, and enforces idle DOA filter', async () => {
+test('XiaoaiLiveCallController uses 500ms default verify window with preRoll, skips too_short/extract_failed rejects, and does not hard-drop idle off-wake-DOA speech', async () => {
   const session = new MockLiveCallSession();
   const player = new MockLivePlayer();
   const verifyCalls: Array<{ len: number; wakeVerified?: boolean }> = [];
@@ -807,15 +807,15 @@ test('XiaoaiLiveCallController uses 500ms default verify window with preRoll, sk
 
   controller.seedInitialTurn();
 
-  // Feed 160ms pre-roll silence, then off-axis speech (doa=100° vs wakeDoa=10°) -> blocked before verification
+  // Feed 160ms pre-roll silence, then off-wake-DOA speech (doa=100° vs wakeDoa=10°) -> enters verifying_speech instead of silent drop
   controller.pushFrame(makeSamples(0, 2560), { dominantAzimuthDeg: 10 });
   controller.pushFrame(makeSamples(0.25, 1600), { dominantAzimuthDeg: 100 });
-  assert.equal(controller.getState(), 'listening_idle');
+  assert.equal(controller.getState(), 'verifying_speech');
   assert.equal(verifyCalls.length, 0);
 
-  // Feed 500ms on-axis speech -> verifyUtterance gets preRoll + 500ms (>= 8000 samples) and wakeVerified=true
+  // Feed remaining 400ms speech -> verifyUtterance gets preRoll + 500ms (>= 8000 samples) and wakeVerified=true
   // Returning reason='too_short' must NOT increment noisy-room consecutiveRejects
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 4; i++) {
     controller.pushFrame(makeSamples(0.25, 1600), { dominantAzimuthDeg: 12 });
   }
   await until(() => verifyCalls.length === 1 && controller.getState() === 'listening_idle');
@@ -1508,4 +1508,69 @@ test('formatRouterLocalTime, buildVoiceTurnHint, and agent prompts include time 
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('XiaoaiLiveCallController allows idle off-wake-DOA owner speech and rescues borderline idle voiceprint via denoiser', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  const logs: string[] = [];
+  let verifyCalls = 0;
+  let denoiseCalls = 0;
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    wakeDoa: 349,
+    lockedAzimuthToleranceDeg: 60,
+    speechRmsThreshold: 0.05,
+    verifyBufferMs: 100,
+    endSilenceMs: 40,
+    responseTimeoutMs: 70,
+    initialWaitTimeoutMs: 1_500,
+    idleHangupTimeoutMs: 1_500,
+    denoiserManager: {
+      isModelReady: () => true,
+      denoiseAsync: async (samples) => {
+        denoiseCalls++;
+        const out = new Float32Array(samples.length);
+        out.set(samples);
+        if (out.length > 0) out[0] = 0.777;
+        return out;
+      },
+    },
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: ({ samples }) => {
+        verifyCalls++;
+        const isDenoised = Math.abs((samples[0] ?? 0) - 0.777) < 0.001;
+        return isDenoised
+          ? { matched: true, score: 0.42, threshold: 0.38, speaker: { id: 'owner-1', name: '主人', role: 'owner', score: 0.42 } }
+          : { matched: false, score: 0.18, threshold: 0.38 };
+      },
+    },
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onLog: (m) => logs.push(m),
+  });
+
+  controller.seedInitialTurn();
+  assert.equal(controller.getState(), 'listening_idle');
+
+  // Even though dominantAzimuthDeg=100 differs from wakeDoa=349 by 111° (>60°),
+  // idle listening must NOT drop it, and GTCRN denoiser rescues raw score=0.18 -> 0.42!
+  for (let i = 0; i < 3; i++) {
+    controller.pushFrame(makeSamples(0.25, 640), { dominantAzimuthDeg: 100 });
+  }
+  await until(() => controller.getState() === 'streaming_user', 500);
+  assert.equal(verifyCalls, 2);
+  assert.equal(denoiseCalls, 1);
+  assert.equal(session.activityStarts, 1);
+
+  // Trigger response timeout diagnostic log including inTx= and sentMs=
+  controller.pushFrame(makeSamples(0, 800));
+  await until(() => controller.getState() === 'model_responding', 500);
+  session.handlers.onInputTranscription?.('现在几点了');
+  await until(() => logs.some((l) => l.includes('模型本轮静默未回复') && l.includes('inTx="现在几点了"') && l.includes('sentMs=')), 500);
+  controller.close('test_done');
 });

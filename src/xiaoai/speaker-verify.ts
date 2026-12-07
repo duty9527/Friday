@@ -1084,8 +1084,8 @@ export class XiaoaiSpeakerManager {
       ? (opts?.source !== 'asr-rescue'
         ? Math.max(0.24, baseThreshold - (isUltraShortWake ? 0.14 : 0.12))
         : (isUltraShortWake
-          ? Math.max(0.28, baseThreshold - 0.10)
-          : Math.max(0.32, baseThreshold - 0.06)))
+          ? Math.max(0.24, baseThreshold - 0.14)
+          : Math.max(0.28, baseThreshold - 0.10)))
       : Math.max(0.24, baseThreshold - 0.14);
     return this.matchSamples(wakeAudio, sampleRate, {
       speakerVerify: opts?.speakerVerify,

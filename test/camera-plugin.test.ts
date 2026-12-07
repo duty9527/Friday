@@ -53,6 +53,7 @@ import {
   parseIpNeighOutput,
   probePersonPresence,
   reconcilePersonPresence,
+  scanLanNeighbors,
 } from '../plugins/camera/greeter.mjs';
 
 function makeTempDir(prefix: string): string {
@@ -950,6 +951,36 @@ test('greeter per-person LAN phone presence, away/return re-arm, scan-lan, and l
     assert.equal(scanRes.ok, true);
     assert.equal((scanRes.data as any).neighbors.length, 1);
     assert.equal((scanRes.data as any).neighbors[0].ip, '192.168.31.182');
+
+    // scanLanNeighbors sorts REACHABLE ahead of STALE and by numeric IPv4 order, and triggers activeSweep
+    let swept = false;
+    const sortedNeighbors = await scanLanNeighbors({
+      activeSweep: true,
+      sweepSubnetFn: async () => { swept = true; },
+      execFileFn: (async () => ({
+        stdout: [
+          '192.168.31.229 dev enp1s0 lladdr 1a:65:b5:d3:4f:ec STALE',
+          '192.168.31.117 dev enp1s0 lladdr 64:31:35:0e:66:3e REACHABLE',
+          '192.168.31.5 dev enp1s0 lladdr 50:5a:65:4a:0e:9f REACHABLE',
+        ].join('\n'),
+        stderr: '',
+      })) as any,
+    });
+    assert.equal(swept, true);
+    assert.deepEqual(sortedNeighbors.map(n => n.ip), ['192.168.31.5', '192.168.31.117', '192.168.31.229']);
+
+    // MAC-only binding with empty initial neighbor cache triggers sweepSubnetFn and rediscovers online phone
+    let macSweepCount = 0;
+    const rediscovered = await probePersonPresence(['64:31:35:0e:66:3e'], [], {
+      sweepSubnetFn: async () => { macSweepCount += 1; },
+      udpNudgeFn: async () => {},
+      execFileFn: (async () => { throw new Error('icmp blocked'); }) as any,
+      scanNeighborsFn: async () => [
+        { ip: '192.168.31.117', mac: '64:31:35:0e:66:3e', state: 'REACHABLE', dev: 'enp1s0' },
+      ],
+    });
+    assert.equal(macSweepCount, 1);
+    assert.deepEqual(rediscovered, { online: true, matchedHost: '64:31:35:0e:66:3e' });
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

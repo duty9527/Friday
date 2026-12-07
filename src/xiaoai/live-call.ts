@@ -215,7 +215,6 @@ export function createGeminiLiveCallSession(
         },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
-        proactivity: { proactiveAudio: true },
         tools: [
           {
             functionDeclarations: [
@@ -660,6 +659,7 @@ export class XiaoaiLiveCallController {
 
   private streamingChunks: Float32Array[] = [];
   private streamingSamples = 0;
+  private lastSentAudioSamples = 0;
   private streamingSilenceSamples = 0;
   private lastMidCheckSamples = 0;
   private midCheckFailStreak = 0;
@@ -826,6 +826,8 @@ export class XiaoaiLiveCallController {
         this.close('model_end_call');
         return;
       }
+      const inTxPreview = this.currentTurnUserText.trim().slice(0, 60);
+      const sentMs = Math.round((this.lastSentAudioSamples / this.sampleRate) * 1000);
       if (
         !this.currentTurnProducedAudio
         && !this.currentTurnAssistantText.trim()
@@ -838,10 +840,10 @@ export class XiaoaiLiveCallController {
         this.state = 'listening_idle';
         this.setPhase('listening');
         this.armIdleTimer(this.idleHangupTimeoutMs, 'idle_timeout');
-        this.log(`模型本轮静默未回复 (${this.responseTimeoutMs}ms)，恢复待听状态`);
+        this.log(`模型本轮静默未回复 (${this.responseTimeoutMs}ms, inTx=${JSON.stringify(inTxPreview)}, sentMs=${sentMs})，恢复待听状态`);
         return;
       }
-      this.log(`等待模型响应超时 (${this.responseTimeoutMs}ms)，退出实时通话`);
+      this.log(`等待模型响应超时 (${this.responseTimeoutMs}ms, inTx=${JSON.stringify(inTxPreview)}, sentMs=${sentMs})，退出实时通话`);
       this.close('response_timeout');
     }, this.responseTimeoutMs);
     this.responseTimer.unref?.();
@@ -1161,6 +1163,7 @@ export class XiaoaiLiveCallController {
       this.state = 'streaming_user';
       this.streamingChunks = [...options.preVerifiedChunks];
       this.streamingSamples = 0;
+      this.lastSentAudioSamples = 0;
       for (const c of this.streamingChunks) {
         this.streamingSamples += c.length;
       }
@@ -1186,6 +1189,7 @@ export class XiaoaiLiveCallController {
       this.resetNoOwnerTimer();
       this.state = 'model_responding';
       this.turnInFlight = true;
+      this.lastSentAudioSamples = 0;
       this.currentTurnUserText = clean;
       this.setPhase('thinking');
       this.session.sendClientText(clean, true);
@@ -1230,6 +1234,7 @@ export class XiaoaiLiveCallController {
     this.state = 'streaming_user';
     this.streamingChunks = [...initialChunks];
     this.streamingSamples = 0;
+    this.lastSentAudioSamples = 0;
     for (const c of this.streamingChunks) {
       this.streamingSamples += c.length;
     }
@@ -1253,6 +1258,7 @@ export class XiaoaiLiveCallController {
       this.session.sendAudioPcm16(rem);
     }
     this.session.sendActivityEnd();
+    this.lastSentAudioSamples = this.streamingSamples;
     this.streamingChunks = [];
     this.streamingSamples = 0;
     this.streamingSilenceSamples = 0;
@@ -1329,21 +1335,26 @@ export class XiaoaiLiveCallController {
 
       if (
         !passed
-        && origin === 'barge_in'
-        && refRmsAtTrigger >= 0.0005
-        && verdict.score >= 0.16
+        && verdict.reason !== 'too_short'
+        && verdict.reason !== 'extract_failed'
         && this.denoiserManager?.isModelReady()
+        && (
+          (origin === 'barge_in' && refRmsAtTrigger >= 0.0005 && verdict.score >= 0.16)
+          || (origin === 'idle' && verdict.score >= 0.14)
+        )
       ) {
         const denoised = await this.denoiserManager.denoiseAsync(candidate, this.sampleRate).catch(() => undefined);
         if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
           return;
         }
         if (denoised && denoised.length > 0) {
-          const denVerdict = await this.evaluateSpeaker(denoised, { wakeVerified: false });
+          const denVerdict = await this.evaluateSpeaker(denoised, { wakeVerified: useWakeRelief });
           if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
             return;
           }
-          const denRequired = Math.max(denVerdict.threshold, this.bargeInMinThreshold);
+          const denRequired = origin === 'barge_in'
+            ? Math.max(denVerdict.threshold, this.bargeInMinThreshold)
+            : (denVerdict.threshold > 0 ? Math.max(denVerdict.threshold, 0.28) : denVerdict.threshold);
           if (denVerdict.matched && denVerdict.score >= denRequired) {
             verdict = denVerdict;
             passed = true;
@@ -1594,14 +1605,6 @@ export class XiaoaiLiveCallController {
     // 'listening_idle'
     if (!isSpeech) {
       this.pushPreRoll(samples);
-      return;
-    }
-
-    const doaMismatch =
-      this.wakeDoa !== undefined
-      && meta?.dominantAzimuthDeg !== undefined
-      && circularAzimuthDiffDeg(meta.dominantAzimuthDeg, this.wakeDoa) > this.lockedAzimuthToleranceDeg;
-    if (doaMismatch) {
       return;
     }
 

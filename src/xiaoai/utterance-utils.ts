@@ -116,7 +116,7 @@ export function extractLeadingXiaoaiWakeKeyword(
   if (!text) return undefined;
 
   const m = text.match(
-    /^(?:(你好|您好|嗨|嘿|喂|诶|唉|欸|黑|呼叫)\s*)?(?:(星期[五5]|friday)|(星期[武午舞屋吾无物务]|新期[五武午舞吾无]|心期[五武午舞吾无]|星[七奇期][五武午舞]|行期[五武午舞]|星期的五))([\s\S]*)$/i,
+    /^(?:(你好|您好|嗨|嘿|喂|诶|唉|欸|黑|呼叫)\s*)?(?:(星期[五5]|friday)|(星期[武午舞屋吾无物务]|新期[五武午舞吾无]|心期[五武午舞吾无]|星[七奇期][五武午舞]|行期[五武午舞]|星期的五|引起我))([\s\S]*)$/i,
   );
   if (!m) return undefined;
 

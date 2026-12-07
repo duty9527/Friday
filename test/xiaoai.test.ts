@@ -1378,6 +1378,9 @@ test('XiaoAI KWS keywords auto-sync, follow-up cancel parsing, and Router non-th
   assert.deepEqual(extractLeadingXiaoaiWakeKeyword('<|zh|>星期五。'), { keyword: '星期五', remainder: '' });
   assert.deepEqual(extractLeadingXiaoaiWakeKeyword('星期5。'), { keyword: '星期五', remainder: '' });
   assert.deepEqual(extractLeadingXiaoaiWakeKeyword('新期五。'), { keyword: '星期五', remainder: '' });
+  assert.deepEqual(extractLeadingXiaoaiWakeKeyword('引起我。'), { keyword: '星期五', remainder: '' });
+  assert.deepEqual(extractLeadingXiaoaiWakeKeyword('引起我啊。'), { keyword: '星期五', remainder: '' });
+  assert.equal(extractLeadingXiaoaiWakeKeyword('引起我的注意'), undefined);
   assert.equal(extractLeadingXiaoaiWakeKeyword('新期五个人去吃饭'), undefined);
   assert.deepEqual(extractLeadingXiaoaiWakeKeyword('星期五，打开客厅灯'), { keyword: '星期五', remainder: '打开客厅灯' });
   assert.deepEqual(

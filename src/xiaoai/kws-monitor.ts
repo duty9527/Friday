@@ -2759,7 +2759,7 @@ export class XiaoaiKwsMonitor {
       const maxRms = worker.kwsBurstMaxRms;
       const rawBurst = concatFloat32Arrays(worker.kwsBurstChunks);
       const keep = Math.max(msToSamples(320), rawBurst.length - Math.max(0, silenceLen - msToSamples(160)));
-      const LOW_GAIN_ASR_RESCUE_MIN_RMS = 0.0022;
+      const LOW_GAIN_ASR_RESCUE_MIN_RMS = 0.0012;
       const shouldRescue =
         speechLen >= msToSamples(300)
         && Date.now() - worker.lastWakeAt >= this.cooldownMs

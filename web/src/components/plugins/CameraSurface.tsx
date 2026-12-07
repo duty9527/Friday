@@ -907,14 +907,16 @@ export default function CameraSurface() {
     }
   };
 
-  const handlePickLanHost = (personId: string, host: string) => {
+  const handlePickLanHost = (personId: string, ip: string, mac: string) => {
     setPresenceDrafts(prev => {
       const current = (prev[personId] ?? '')
         .split(/[\s,，;；]+/)
         .map(s => s.trim())
         .filter(Boolean);
-      if (!current.includes(host)) current.push(host);
-      return { ...prev, [personId]: current.join(', ') };
+      for (const candidate of [ip, mac]) {
+        if (candidate && !current.includes(candidate)) current.push(candidate);
+      }
+      return { ...prev, [personId]: current.slice(0, 4).join(', ') };
     });
   };
 
@@ -2134,22 +2136,28 @@ export default function CameraSurface() {
                       </Button>
                     </div>
                     {lanScanned && activePresencePersonId === person.id && (
-                      <div className="flex flex-wrap gap-1 rounded-lg bg-muted/50 p-1.5 text-[10px]">
+                      <div className="flex max-h-32 flex-wrap gap-1 overflow-y-auto rounded-lg bg-muted/50 p-1.5 text-[10px]">
                         {lanNeighbors.length === 0 ? (
                           <span className="text-muted-foreground">未发现活跃局域网设备</span>
                         ) : (
-                          lanNeighbors.slice(0, 12).map(item => {
-                            const pickValue = item.mac || item.ip;
+                          lanNeighbors.map(item => {
+                            const isLive = item.state === 'REACHABLE' || item.state === 'DELAY';
                             return (
                               <Button
                                 key={`${item.ip}-${item.mac}`}
                                 type="button"
                                 size="xs"
                                 variant="outline"
-                                className="h-5 px-1.5 text-[10px]"
-                                onClick={() => handlePickLanHost(person.id, pickValue)}
+                                className="h-5 gap-1 px-1.5 text-[10px]"
+                                onClick={() => handlePickLanHost(person.id, item.ip, item.mac)}
                               >
-                                {item.ip}{item.mac ? ` (${item.mac.slice(-8)})` : ''}
+                                <span
+                                  className={`size-1.5 rounded-full ${isLive ? 'bg-emerald-500' : 'bg-muted-foreground/50'}`}
+                                />
+                                <span>
+                                  {item.ip}
+                                  {item.mac ? ` (${item.mac.slice(-8)})` : ''}
+                                </span>
                               </Button>
                             );
                           })

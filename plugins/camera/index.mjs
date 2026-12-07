@@ -1424,7 +1424,11 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       }
 
       if (op === 'scan-lan') {
-        const neighbors = await scanLanNeighbors({ execFileFn: deps.execFileFn });
+        const neighbors = await scanLanNeighbors({
+          activeSweep: true,
+          ...(deps.execFileFn ? { execFileFn: deps.execFileFn } : {}),
+          ...(deps.sweepSubnetFn ? { sweepSubnetFn: deps.sweepSubnetFn } : {}),
+        });
         return success(
           '局域网设备列表',
           neighbors.length > 0

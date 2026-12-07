@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import { isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import {
   chmodSync,
   existsSync,
@@ -370,16 +371,131 @@ export function parseIpNeighOutput(stdout) {
   return entries;
 }
 
+function neighborStateRank(state) {
+  switch (String(state ?? '').toUpperCase()) {
+    case 'REACHABLE':
+      return 0;
+    case 'DELAY':
+      return 1;
+    case 'PROBE':
+      return 2;
+    case 'STALE':
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function compareIpv4(a, b) {
+  const pa = String(a ?? '').split('.').map(Number);
+  const pb = String(b ?? '').split('.').map(Number);
+  for (let i = 0; i < 4; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function isPrivateLanIpv4(ip) {
+  const parts = String(ip ?? '').split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  if (parts[0] === 192 && parts[1] === 168) return true;
+  if (parts[0] === 10) return true;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  return false;
+}
+
 /**
- * Read current LAN IPv4 neighbor cache via `ip -4 neigh show`.
- * @param {{ execFileFn?: typeof execFileAsync }} [deps]
+ * Send lightweight unprivileged UDP nudges across local /24 LAN subnets so online phones
+ * (including ICMP-blocking iPhones) populate the kernel ARP neighbor cache.
+ * @param {{ networkInterfacesFn?: typeof networkInterfaces; waitMs?: number }} [deps]
+ * @returns {Promise<void>}
+ */
+export async function sweepLanSubnet(deps = {}) {
+  const ifaces = (deps.networkInterfacesFn ?? networkInterfaces)();
+  /** @type {Array<{ prefix: string; selfLast: number }>} */
+  const targets = [];
+  const seenPrefixes = new Set();
+
+  for (const [ifName, addrs] of Object.entries(ifaces ?? {})) {
+    if (!Array.isArray(addrs)) continue;
+    if (/^(?:docker|br-|veth|virbr|tailscale|wg|tun|tap|lo)/i.test(ifName)) continue;
+    for (const addr of addrs) {
+      if (!addr || addr.internal || addr.family !== 'IPv4' || !isPrivateLanIpv4(addr.address)) continue;
+      const octets = addr.address.split('.');
+      const prefix = `${octets[0]}.${octets[1]}.${octets[2]}`;
+      if (seenPrefixes.has(prefix)) continue;
+      seenPrefixes.add(prefix);
+      targets.push({ prefix, selfLast: Number(octets[3]) });
+      if (targets.length >= 2) break;
+    }
+    if (targets.length >= 2) break;
+  }
+  if (targets.length === 0) return;
+
+  const sock = createSocket('udp4');
+  const payload = Buffer.alloc(1);
+  try {
+    await new Promise(resolveSend => {
+      let pending = 0;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolveSend();
+      };
+      const timer = setTimeout(finish, 600);
+      sock.once('error', () => {
+        clearTimeout(timer);
+        finish();
+      });
+      for (const { prefix, selfLast } of targets) {
+        for (let i = 1; i <= 254; i += 1) {
+          if (i === selfLast) continue;
+          pending += 1;
+          sock.send(payload, 5353, `${prefix}.${i}`, () => {
+            pending -= 1;
+            if (pending <= 0) {
+              clearTimeout(timer);
+              finish();
+            }
+          });
+        }
+      }
+      if (pending === 0) {
+        clearTimeout(timer);
+        finish();
+      }
+    });
+  } finally {
+    try { sock.close(); } catch { /* ignore */ }
+  }
+
+  const waitMs = Math.max(0, Number(deps.waitMs ?? 350));
+  if (waitMs > 0) {
+    await new Promise(r => setTimeout(r, waitMs));
+  }
+}
+
+/**
+ * Read current LAN IPv4 neighbor cache via `ip -4 neigh show` (optionally preceded by active UDP ARP sweep).
+ * @param {{ execFileFn?: typeof execFileAsync; activeSweep?: boolean; sweepSubnetFn?: () => Promise<void> }} [deps]
  * @returns {Promise<Array<{ ip: string; mac: string; state: string; dev: string }>>}
  */
 export async function scanLanNeighbors(deps = {}) {
+  if (deps.activeSweep) {
+    if (deps.sweepSubnetFn) {
+      await deps.sweepSubnetFn().catch(() => {});
+    } else if (!deps.execFileFn) {
+      await sweepLanSubnet().catch(() => {});
+    }
+  }
   const runExec = deps.execFileFn ?? execFileAsync;
   try {
     const { stdout } = await runExec('ip', ['-4', 'neigh', 'show'], { timeout: 3000 });
-    return parseIpNeighOutput(String(stdout ?? ''));
+    return parseIpNeighOutput(String(stdout ?? '')).sort(
+      (a, b) => (neighborStateRank(a.state) - neighborStateRank(b.state)) || compareIpv4(a.ip, b.ip),
+    );
   } catch {
     return [];
   }
@@ -421,22 +537,43 @@ async function probeIpv4Reachable(ip, deps = {}) {
  * Probe whether any bound IP/MAC in `presenceHosts` is currently online on the LAN.
  * @param {string[]} presenceHosts
  * @param {Array<{ ip: string; mac: string; state: string; dev: string }>} neighbors
- * @param {{ execFileFn?: typeof execFileAsync; udpNudgeFn?: (ip: string) => Promise<void>; scanNeighborsFn?: () => Promise<Array<{ ip: string; mac: string; state: string; dev: string }>> }} [deps]
+ * @param {{
+ *   execFileFn?: typeof execFileAsync;
+ *   udpNudgeFn?: (ip: string) => Promise<void>;
+ *   scanNeighborsFn?: () => Promise<Array<{ ip: string; mac: string; state: string; dev: string }>>;
+ *   sweepSubnetFn?: () => Promise<void>;
+ * }} [deps]
  * @returns {Promise<{ online: boolean; matchedHost?: string }>}
  */
 export async function probePersonPresence(presenceHosts, neighbors, deps = {}) {
   const hosts = normalizePresenceHosts(presenceHosts);
   if (hosts.length === 0) return { online: false };
 
-  /** @type {Array<{ host: string; ip: string }>} */
-  const targets = [];
-  for (const host of hosts) {
-    if (isIP(host) === 4) {
-      targets.push({ host, ip: host });
-    } else {
-      const matched = neighbors.find(n => n.mac === host);
-      if (matched?.ip) targets.push({ host, ip: matched.ip });
+  const resolveTargets = list => {
+    /** @type {Array<{ host: string; ip: string }>} */
+    const out = [];
+    for (const host of hosts) {
+      if (isIP(host) === 4) {
+        out.push({ host, ip: host });
+      } else {
+        const matched = list.find(n => n.mac === host);
+        if (matched?.ip) out.push({ host, ip: matched.ip });
+      }
     }
+    return out;
+  };
+
+  let targets = resolveTargets(neighbors);
+  if (targets.length === 0 && hosts.some(h => isIP(h) !== 4)) {
+    if (deps.sweepSubnetFn) {
+      await deps.sweepSubnetFn().catch(() => {});
+    } else if (!deps.execFileFn) {
+      await sweepLanSubnet().catch(() => {});
+    }
+    const sweptNeighbors = deps.scanNeighborsFn
+      ? await deps.scanNeighborsFn()
+      : await scanLanNeighbors(deps);
+    targets = resolveTargets(sweptNeighbors);
   }
   if (targets.length === 0) return { online: false };
 
