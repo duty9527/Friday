@@ -19,6 +19,7 @@
     "privacy",
     "track",
     "features",
+    "privacy-guard",
     "greeter",
     "recordings",
     "archive",
@@ -99,6 +100,14 @@
       "description": "读取（op=get）或设置（op=set）摄像头端侧内置功能：privacy（隐私遮蔽）、autoTrack（自动跟人）、led（指示灯）、timingReboot（每周定时重启）、wideDynamic（宽动态）、noiseReduce3d（3D降噪）、ldc（广角畸变矫正）。",
       "defaultArgs": {
         "op": "get"
+      }
+    },
+    {
+      "name": "privacy-guard",
+      "label": "本地离线隐私门禁",
+      "description": "在 196 本地用 NudeNet 320n ONNX 拦截敏感裸露画面（默认允许男士上身裸露 MALE_BREAST_EXPOSED，绝不把敏感照发往云端 Gemini）：op=status|config|download|test（支持 enabled、threshold 0.25~0.95、allowMaleShirtless、failClosed）。",
+      "defaultArgs": {
+        "op": "status"
       }
     },
     {

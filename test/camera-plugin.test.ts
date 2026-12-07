@@ -55,6 +55,12 @@ import {
   reconcilePersonPresence,
   scanLanNeighbors,
 } from '../plugins/camera/greeter.mjs';
+import {
+  evaluatePrivacyGuard,
+  NUDENET_V3_LABELS,
+  normalizePrivacyGuardConfig,
+  parseNudeNetOutput,
+} from '../plugins/camera/privacy-guard.mjs';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -306,6 +312,16 @@ test('camera plugin config redaction, dashboard URLs, snapshot & AI analyze', as
       fetch: mockFetch,
       getDecisionCredentials: () => ({ apiKey: 'test-google-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }),
       nowFn: () => Date.UTC(2026, 11, 5, 12, 5, 0),
+      privacyGuardFn: async () => ({
+        blocked: false,
+        skipped: false,
+        reason: 'clean',
+        modelReady: true,
+        latencyMs: 2,
+        detections: [],
+        blockedDetections: [],
+        allowedMaleShirtless: false,
+      }),
     };
 
     const up = await runCamera(
@@ -657,6 +673,16 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
       fetch: mockFetch,
       getDecisionCredentials: () => ({ apiKey: 'test-google-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }),
       nowFn: () => nowMs,
+      privacyGuardFn: async () => ({
+        blocked: false,
+        skipped: false,
+        reason: 'clean',
+        modelReady: true,
+        latencyMs: 2,
+        detections: [],
+        blockedDetections: [],
+        allowedMaleShirtless: false,
+      }),
     };
 
     await runCamera('config', { op: 'upsert-camera', camera: { id: 'living-room', host: '192.0.2.56', password: 'dummy' } }, deps);
@@ -1128,5 +1154,119 @@ test('camera-media synthesizes virtual fMP4 snapshot & Range-stable stream for a
   } finally {
     clearVirtualFmp4Cache();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('NudeNet local privacy guard: allows male shirtless, blocks sensitive exposed nudity, fails closed safely, and gates Gemini calls', async () => {
+  // 1. parseNudeNetOutput decodes [1, 22, N] with class-aware NMS & allowMaleShirtless policy
+  const stride = 4 + NUDENET_V3_LABELS.length; // 22
+  assert.equal(stride, 22);
+  const anchors = 4;
+  const tensor = new Float32Array(stride * anchors);
+  const setAnchor = (aIdx: number, box: [number, number, number, number], label: string, score: number) => {
+    tensor[0 * anchors + aIdx] = box[0];
+    tensor[1 * anchors + aIdx] = box[1];
+    tensor[2 * anchors + aIdx] = box[2];
+    tensor[3 * anchors + aIdx] = box[3];
+    const cIdx = NUDENET_V3_LABELS.indexOf(label);
+    assert.ok(cIdx >= 0, `Unknown label ${label}`);
+    tensor[(4 + cIdx) * anchors + aIdx] = score;
+  };
+  // Anchor 0: MALE_BREAST_EXPOSED (0.82)
+  setAnchor(0, [160, 140, 80, 70], 'MALE_BREAST_EXPOSED', 0.82);
+  // Anchor 1: overlapping duplicate MALE_BREAST_EXPOSED (0.65) -> suppressed by NMS
+  setAnchor(1, [162, 142, 78, 68], 'MALE_BREAST_EXPOSED', 0.65);
+  // Anchor 2: FACE_MALE (0.91)
+  setAnchor(2, [160, 70, 40, 40], 'FACE_MALE', 0.91);
+  // Anchor 3: FEMALE_BREAST_EXPOSED below threshold (0.31 < 0.50)
+  setAnchor(3, [50, 200, 30, 30], 'FEMALE_BREAST_EXPOSED', 0.31);
+
+  const maleAllow = parseNudeNetOutput(tensor, [1, 22, anchors], { threshold: 0.5, allowMaleShirtless: true });
+  assert.equal(maleAllow.blockedDetections.length, 0);
+  assert.equal(maleAllow.allowedMaleShirtless, true);
+  assert.deepEqual(maleAllow.detections.map(d => d.label), ['FACE_MALE', 'MALE_BREAST_EXPOSED']);
+
+  const maleDisallow = parseNudeNetOutput(tensor, [1, 22, anchors], { threshold: 0.5, allowMaleShirtless: false });
+  assert.equal(maleDisallow.blockedDetections.length, 1);
+  assert.equal(maleDisallow.blockedDetections[0]?.label, 'MALE_BREAST_EXPOSED');
+
+  // Anchor 3 turns high-confidence BUTTOCKS_EXPOSED (0.76) -> blocked even with allowMaleShirtless: true
+  tensor[(4 + NUDENET_V3_LABELS.indexOf('FEMALE_BREAST_EXPOSED')) * anchors + 3] = 0;
+  tensor[(4 + NUDENET_V3_LABELS.indexOf('BUTTOCKS_EXPOSED')) * anchors + 3] = 0.76;
+  const exposedBlocked = parseNudeNetOutput(tensor, [1, 22, anchors], { threshold: 0.5, allowMaleShirtless: true });
+  assert.equal(exposedBlocked.blockedDetections.length, 1);
+  assert.equal(exposedBlocked.blockedDetections[0]?.label, 'BUTTOCKS_EXPOSED');
+
+  // 2. evaluatePrivacyGuard failClosed when model missing vs disabled/failOpen
+  const guardHome = makeTempDir('friday-cam-pg-');
+  try {
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(300, 0x22), 0xff, 0xd9]);
+    const missClosed = await evaluatePrivacyGuard(fakeJpeg, { enabled: true, failClosed: true }, guardHome);
+    assert.equal(missClosed.blocked, true);
+    assert.equal(missClosed.reason, 'model_missing');
+
+    const missOpen = await evaluatePrivacyGuard(fakeJpeg, { enabled: true, failClosed: false }, guardHome);
+    assert.equal(missOpen.blocked, false);
+    assert.equal(missOpen.reason, 'model_missing_open');
+
+    const offRes = await evaluatePrivacyGuard(fakeJpeg, { enabled: false }, guardHome);
+    assert.equal(offRes.blocked, false);
+    assert.equal(offRes.skipped, true);
+
+    assert.equal(normalizePrivacyGuardConfig({ threshold: 2.0 }).threshold, 0.95);
+    assert.equal(normalizePrivacyGuardConfig({ threshold: 0.05 }).threshold, 0.25);
+
+    // 3. End-to-end analyze & greeter test make ZERO Gemini fetch calls when blocked by local privacy guard
+    let geminiCalls = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/streams')) {
+        return new Response(JSON.stringify({ 'living-room_main': {}, 'living-room_sub': {} }), { status: 200 });
+      }
+      if (url.includes('/api/frame.jpeg')) {
+        return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      if (url.includes(':generateContent') || url.endsWith('/decisions')) {
+        geminiCalls += 1;
+        return new Response('should not be called', { status: 500 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const deps = {
+      homeDir: guardHome,
+      fetch: mockFetch,
+      getDecisionCredentials: () => ({ apiKey: 'test-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }),
+      privacyGuardFn: async () => ({
+        blocked: true,
+        skipped: false,
+        reason: 'nudity_detected',
+        modelReady: true,
+        latencyMs: 12,
+        detections: [{ label: 'FEMALE_BREAST_EXPOSED', score: 0.88, box: [10, 10, 80, 80] as [number, number, number, number] }],
+        blockedDetections: [{ label: 'FEMALE_BREAST_EXPOSED', score: 0.88, box: [10, 10, 80, 80] as [number, number, number, number] }],
+        allowedMaleShirtless: false,
+      }),
+    };
+    await runCamera('config', { op: 'upsert-camera', camera: { id: 'living-room', host: '192.0.2.56', password: 'dummy' } }, deps);
+    await runCamera('greeter', { op: 'enroll-current', personId: 'boss' }, deps);
+
+    const blockedAnalyze = await runCamera('analyze', { prompt: '看看客厅' }, deps);
+    assert.equal(blockedAnalyze.ok, true);
+    assert.equal((blockedAnalyze.data as any).privacyBlocked, true);
+    assert.equal(geminiCalls, 0);
+
+    const blockedGreeter = await runCamera('greeter', { op: 'test' }, deps);
+    assert.equal(blockedGreeter.ok, true);
+    assert.equal((blockedGreeter.data as any).privacyBlocked, true);
+    assert.equal((blockedGreeter.data as any).greeter.lastEvent.privacyBlocked, true);
+    assert.equal(geminiCalls, 0);
+
+    const cfgPg = await runCamera('privacy-guard', { op: 'config', enabled: true, allowMaleShirtless: true, threshold: 0.55 }, deps);
+    assert.equal(cfgPg.ok, true);
+    assert.equal((cfgPg.data as any).privacyGuard.config.threshold, 0.55);
+    assert.equal((cfgPg.data as any).privacyGuard.config.allowMaleShirtless, true);
+  } finally {
+    rmSync(guardHome, { recursive: true, force: true });
   }
 });

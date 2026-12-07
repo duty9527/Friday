@@ -68,6 +68,14 @@ import {
   scanLanNeighbors,
   speakViaXiaoai,
 } from './greeter.mjs';
+import {
+  DEFAULT_PRIVACY_GUARD_CONFIG,
+  ensurePrivacyGuardModel,
+  evaluatePrivacyGuard,
+  getPrivacyGuardModelInfo,
+  loadPrivacyGuardState,
+  normalizePrivacyGuardConfig,
+} from './privacy-guard.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -81,6 +89,7 @@ export const ACTIONS = [
   'privacy',
   'track',
   'features',
+  'privacy-guard',
   'greeter',
   'recordings',
   'archive',
@@ -107,6 +116,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   defaultCameraId: '',
   cameras: [],
   greeter: DEFAULT_GREETER_CONFIG,
+  privacyGuard: DEFAULT_PRIVACY_GUARD_CONFIG,
 });
 
 /**
@@ -273,6 +283,7 @@ export function loadCameraConfig(paths) {
     defaultCameraId,
     cameras,
     greeter: normalizeGreeterConfig(raw.greeter),
+    privacyGuard: normalizePrivacyGuardConfig(raw.privacyGuard),
   };
 }
 
@@ -291,6 +302,7 @@ function configToPersistable(cfg) {
     defaultCameraId: cfg.defaultCameraId,
     cameras: cfg.cameras,
     greeter: cfg.greeter,
+    privacyGuard: cfg.privacyGuard,
   };
 }
 
@@ -308,6 +320,28 @@ function sanitizeConfigForView(cfg) {
     defaultCameraId: cfg.defaultCameraId,
     cameras: cfg.cameras.map(sanitizeCameraForView),
     greeter: cfg.greeter,
+    privacyGuard: cfg.privacyGuard,
+  };
+}
+
+/**
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ * @param {import('../_shared/types.d.ts').PluginPaths} paths
+ */
+function buildPrivacyGuardView(cfg, paths) {
+  const modelInfo = getPrivacyGuardModelInfo(paths.pluginDataDir);
+  const st = loadPrivacyGuardState(paths.pluginDataDir);
+  return {
+    config: cfg.privacyGuard,
+    modelReady: modelInfo.modelReady,
+    modelSizeBytes: modelInfo.modelSizeBytes,
+    blockCount: st.blockCount,
+    lastCheckedAt: st.lastCheckedAt || null,
+    lastCheckedAtLocal: formatLocalTimestamp(st.lastCheckedAt),
+    lastBlockedAt: st.lastBlockedAt || null,
+    lastBlockedAtLocal: formatLocalTimestamp(st.lastBlockedAt),
+    lastBlockedLabels: st.lastBlockedLabels,
+    lastLatencyMs: st.lastLatencyMs,
   };
 }
 
@@ -1032,6 +1066,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         features,
         go2rtc,
         recorder: recorderStatus,
+        privacyGuard: buildPrivacyGuardView(cfg, paths),
         greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
         storage: {
           storageDir: overview.storageDir,
@@ -1093,12 +1128,33 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       const stageFile = Boolean(args?.stageFile);
 
       const { bytes, source } = await captureJpegBytes(cam, cfg, quality, fetchFn);
+      const visionBytes = await shrinkJpegForVisionIfNeeded(bytes);
+      const guard = await evaluatePrivacyGuard(visionBytes, cfg.privacyGuard, paths.pluginDataDir, {
+        ...deps,
+        nowFn: () => nowMs,
+      });
+      if (guard.blocked) {
+        const reasonDesc = guard.reason === 'model_missing'
+          ? '本地 NudeNet 320n 模型尚未下载（Fail-Closed 已阻止外发）'
+          : guard.reason === 'inference_error'
+            ? '本地隐私推理异常（Fail-Closed 已阻止外发）'
+            : `检测到敏感裸露画面（${guard.blockedDetections.map(d => d.label).join(', ') || 'sensitive'}）`;
+        return success('本地隐私门禁已拦截', `${reasonDesc}，本次画面未上传云端`, {
+          cameraId: cam.id,
+          cameraName: cam.name,
+          privacyBlocked: true,
+          reason: guard.reason,
+          blockedLabels: guard.blockedDetections.map(d => d.label),
+          latencyMs: guard.latencyMs,
+          privacyGuard: buildPrivacyGuardView(cfg, paths),
+        });
+      }
+
       let staged = null;
       if (stageFile) {
         const fileName = `camera-${cam.id}-${compactTimestamp(new Date(nowMs))}.jpg`;
         staged = stageBinaryBuffer(paths.homeDir, env, fileName, bytes);
       }
-      const visionBytes = await shrinkJpegForVisionIfNeeded(bytes);
       const model = String(args?.model || cfg.visionModel || 'gemini-3.8-flash').trim();
       const result = await analyzeImageWithGemini({
         apiKey: creds.apiKey,
@@ -1116,8 +1172,78 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         captureSource: source,
         analyzedAt: nowMs,
         analysis: result.text,
+        privacyGuard: buildPrivacyGuardView(cfg, paths),
         ...(staged ? { stagedFileName: staged.fileName, stagedFilePath: staged.filePath } : {}),
       });
+    }
+
+    if (action === 'privacy-guard') {
+      const op = String(args?.op ?? 'status').trim().toLowerCase();
+      if (op === 'status') {
+        const pg = buildPrivacyGuardView(cfg, paths);
+        return success(
+          '本地隐私门禁状态',
+          `${pg.config.enabled ? '已启用' : '已关闭'} · 模型${pg.modelReady ? '已就绪' : '未下载'} · 已拦截 ${pg.blockCount} 次`,
+          { privacyGuard: pg },
+        );
+      }
+      if (op === 'config') {
+        const updated = await withFileLock(paths.configPath, async () => {
+          const current = loadCameraConfig(paths);
+          current.privacyGuard = normalizePrivacyGuardConfig({
+            ...current.privacyGuard,
+            ...(args?.enabled !== undefined ? { enabled: Boolean(args.enabled) } : {}),
+            ...(args?.threshold !== undefined ? { threshold: Number(args.threshold) } : {}),
+            ...(args?.allowMaleShirtless !== undefined ? { allowMaleShirtless: Boolean(args.allowMaleShirtless) } : {}),
+            ...(args?.failClosed !== undefined ? { failClosed: Boolean(args.failClosed) } : {}),
+          });
+          writeConfig(paths.configPath, configToPersistable(current));
+          return current;
+        });
+        const pg = buildPrivacyGuardView(updated, paths);
+        return success(
+          '本地隐私门禁已更新',
+          `${pg.config.enabled ? '已启用' : '已关闭'}（阈值 ${pg.config.threshold}，男士赤膊${pg.config.allowMaleShirtless ? '放行' : '拦截'}）`,
+          { privacyGuard: pg },
+        );
+      }
+      if (op === 'download') {
+        const dl = await ensurePrivacyGuardModel(paths.pluginDataDir, {
+          fetchFn,
+          force: Boolean(args?.force),
+        });
+        const pg = buildPrivacyGuardView(cfg, paths);
+        return success(
+          '本地隐私模型已就绪',
+          `${dl.downloaded ? '已下载' : '已校验'} NudeNet 320n（${(dl.modelSizeBytes / (1024 * 1024)).toFixed(1)} MB）`,
+          { ...dl, privacyGuard: pg },
+        );
+      }
+      if (op === 'test') {
+        if (!cam) return failure('摄像头未配置', '请先配置摄像头后再测试本地隐私门禁。');
+        const quality = args?.quality === 'sub' ? 'sub' : 'main';
+        const { bytes } = await captureJpegBytes(cam, cfg, quality, fetchFn);
+        const testBytes = await shrinkJpegForVisionIfNeeded(bytes);
+        const guard = await evaluatePrivacyGuard(
+          testBytes,
+          { ...cfg.privacyGuard, enabled: true },
+          paths.pluginDataDir,
+          { ...deps, nowFn: () => nowMs },
+        );
+        const pg = buildPrivacyGuardView(cfg, paths);
+        const msg = guard.blocked
+          ? guard.reason === 'model_missing'
+            ? '本地模型未下载（Fail-Closed 将阻止上传云端）'
+            : `检测拦截：发现 ${guard.blockedDetections.map(d => `${d.label}(${Math.round(d.score * 100)}%)`).join('、')}（耗时 ${guard.latencyMs}ms）`
+          : guard.allowedMaleShirtless
+            ? `检测放行：识别到男士上身裸露，按策略允许（耗时 ${guard.latencyMs}ms）`
+            : `检测通过：未见敏感裸露，允许正常识别（耗时 ${guard.latencyMs}ms）`;
+        return success('本地隐私门禁测试完成', msg, {
+          ...guard,
+          privacyGuard: pg,
+        });
+      }
+      return failure('未知 privacy-guard 操作', `不支持 op=${op}`);
     }
 
     if (action === 'ptz') {
@@ -1536,6 +1662,34 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
 
         const { bytes } = await captureJpegBytes(cam, cfg, 'main', fetchFn);
         const currentJpeg = await resizeJpegForRef(bytes, 1280);
+        const guard = await evaluatePrivacyGuard(currentJpeg, cfg.privacyGuard, paths.pluginDataDir, {
+          ...deps,
+          nowFn: () => nowMs,
+        });
+        if (guard.blocked) {
+          const st = loadGreeterState(paths.pluginDataDir);
+          st.lastCheckAt = nowMs;
+          st.lastEvent = {
+            at: nowMs,
+            mode: 'test',
+            privacyBlocked: true,
+            reason: guard.reason,
+            blockedLabels: guard.blockedDetections.map(d => d.label),
+            matched: [],
+            greeting: '',
+          };
+          saveGreeterState(paths.pluginDataDir, st);
+          const reasonMsg = guard.reason === 'model_missing'
+            ? '本地隐私模型未下载（Fail-Closed 已阻止上传云端）'
+            : `本地隐私门禁拦截（${guard.blockedDetections.map(d => d.label).join(', ') || guard.reason}），未上传云端`;
+          return success('本地隐私门禁已拦截', reasonMsg, {
+            privacyBlocked: true,
+            reason: guard.reason,
+            latencyMs: guard.latencyMs,
+            greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+            privacyGuard: buildPrivacyGuardView(cfg, paths),
+          });
+        }
         const model = String(args?.model || cfg.visionModel || 'gemini-3.8-flash').trim();
         const vision = await identifyAndComposeGreeting({
           apiKey: creds.apiKey,

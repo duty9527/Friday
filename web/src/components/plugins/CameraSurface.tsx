@@ -21,6 +21,7 @@ import {
   RadioIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  ShieldCheckIcon,
   SmileIcon,
   SparklesIcon,
   SquareIcon,
@@ -129,6 +130,24 @@ interface LanNeighborView {
   dev: string;
 }
 
+interface PrivacyGuardView {
+  config: {
+    enabled: boolean;
+    threshold: number;
+    allowMaleShirtless: boolean;
+    failClosed: boolean;
+  };
+  modelReady: boolean;
+  modelSizeBytes: number;
+  blockCount: number;
+  lastCheckedAt: number | null;
+  lastCheckedAtLocal?: string | null;
+  lastBlockedAt: number | null;
+  lastBlockedAtLocal?: string | null;
+  lastBlockedLabels: string[];
+  lastLatencyMs: number;
+}
+
 interface GreeterView {
   config: {
     enabled: boolean;
@@ -147,6 +166,9 @@ interface GreeterView {
     at?: number;
     mode?: string;
     trigger?: string;
+    privacyBlocked?: boolean;
+    reason?: string;
+    blockedLabels?: string[];
     recognitionModel?: string;
     greetingModel?: string | null;
     sceneTag?: string;
@@ -186,6 +208,7 @@ interface CameraDashboardPayload {
   } | null;
   presets?: PresetItemView[];
   features?: CameraFeaturesView | null;
+  privacyGuard?: PrivacyGuardView | null;
   greeter?: GreeterView | null;
   go2rtc: {
     running: boolean;
@@ -390,6 +413,12 @@ export default function CameraSurface() {
   const [feat3dNr, setFeat3dNr] = useState(false);
   const [featLdc, setFeatLdc] = useState(false);
 
+  // Local privacy guard state (NudeNet 320n)
+  const [pgEnabled, setPgEnabled] = useState(true);
+  const [pgThreshold, setPgThreshold] = useState('0.5');
+  const [pgAllowMaleShirtless, setPgAllowMaleShirtless] = useState(true);
+  const [pgFailClosed, setPgFailClosed] = useState(true);
+
   // Greeter state
   const [grEnabled, setGrEnabled] = useState(true);
   const [grQuietStart, setGrQuietStart] = useState('23:30');
@@ -456,6 +485,12 @@ export default function CameraSurface() {
           setFeatWdr(Boolean(d.features.wideDynamic));
           setFeat3dNr(Boolean(d.features.noiseReduce3d));
           setFeatLdc(Boolean(d.features.ldc));
+        }
+        if (d.privacyGuard?.config) {
+          setPgEnabled(Boolean(d.privacyGuard.config.enabled));
+          setPgThreshold(String(d.privacyGuard.config.threshold ?? 0.5));
+          setPgAllowMaleShirtless(Boolean(d.privacyGuard.config.allowMaleShirtless));
+          setPgFailClosed(Boolean(d.privacyGuard.config.failClosed));
         }
         if (d.greeter?.config) {
           setGrEnabled(Boolean(d.greeter.config.enabled));
@@ -836,6 +871,72 @@ export default function CameraSurface() {
         setFeat3dNr(Boolean(f.noiseReduce3d));
         setFeatLdc(Boolean(f.ldc));
       }
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const applyPrivacyGuardPayload = (pg: PrivacyGuardView | undefined) => {
+    if (!pg) return;
+    setData(prev => (prev ? { ...prev, privacyGuard: pg } : prev));
+    setPgEnabled(Boolean(pg.config.enabled));
+    setPgThreshold(String(pg.config.threshold ?? 0.5));
+    setPgAllowMaleShirtless(Boolean(pg.config.allowMaleShirtless));
+    setPgFailClosed(Boolean(pg.config.failClosed));
+  };
+
+  const handleSavePrivacyGuard = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyAction('pg:config');
+    try {
+      const th = Number(pgThreshold);
+      const res = await callCamera<{ privacyGuard?: PrivacyGuardView }>('privacy-guard', {
+        op: 'config',
+        enabled: pgEnabled,
+        threshold: Number.isFinite(th) ? th : 0.5,
+        allowMaleShirtless: pgAllowMaleShirtless,
+        failClosed: pgFailClosed,
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyPrivacyGuardPayload(res.data?.privacyGuard);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleDownloadPrivacyModel = async () => {
+    setBusyAction('pg:download');
+    try {
+      const res = await callCamera<{ privacyGuard?: PrivacyGuardView }>('privacy-guard', {
+        op: 'download',
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyPrivacyGuardPayload(res.data?.privacyGuard);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleTestPrivacyGuard = async () => {
+    const camId = data?.selectedCamera?.id;
+    if (!camId) return;
+    setBusyAction('pg:test');
+    try {
+      const res = await callCamera<{ privacyGuard?: PrivacyGuardView }>('privacy-guard', {
+        op: 'test',
+        cameraId: camId,
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyPrivacyGuardPayload(res.data?.privacyGuard);
     } catch (err) {
       if (mountedRef.current) notify('err', errorText(err));
     } finally {
@@ -2311,7 +2412,11 @@ export default function CameraSurface() {
                       </span>
                       <span>{formatTime(data.greeter.lastEvent.at)}</span>
                     </div>
-                    {data.greeter.lastEvent.greeting ? (
+                    {data.greeter.lastEvent.privacyBlocked ? (
+                      <p className="font-medium text-amber-600">
+                        本地隐私门禁已拦截本次画面（{data.greeter.lastEvent.blockedLabels?.join(', ') || data.greeter.lastEvent.reason || 'blocked'}），未上传云端
+                      </p>
+                    ) : data.greeter.lastEvent.greeting ? (
                       <p className="font-medium">“{data.greeter.lastEvent.greeting}”</p>
                     ) : (
                       <p className="text-muted-foreground">未命中已录入人员</p>
@@ -2451,6 +2556,91 @@ export default function CameraSurface() {
                   <Button type="submit" size="sm" variant="outline" loading={busyAction === 'save-global'}>
                     保存存储与模型配置
                   </Button>
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card className="lg:col-span-2">
+              <CardHeader className="pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="inline-flex items-center gap-1.5 text-sm">
+                    <ShieldCheckIcon className="size-4 text-emerald-600" />
+                    <span>本地离线隐私门禁（NudeNet 320n）</span>
+                  </CardTitle>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant={data?.privacyGuard?.modelReady ? 'default' : 'destructive'} className="text-[10px]">
+                      {data?.privacyGuard?.modelReady
+                        ? `模型已就绪 (${formatBytes(data.privacyGuard.modelSizeBytes)})`
+                        : '未下载模型'}
+                    </Badge>
+                    <Badge variant="outline" className="text-[10px]">
+                      已拦截 {data?.privacyGuard?.blockCount ?? 0} 次
+                    </Badge>
+                    {Boolean(data?.privacyGuard?.lastLatencyMs) && (
+                      <Badge variant="secondary" className="text-[10px]">
+                        耗时 {data?.privacyGuard?.lastLatencyMs} ms
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <CardDescription className="text-xs">
+                  纯在 196 本地 CPU 推理，绝不把敏感画面发往云端 Gemini（门禁拦截迎宾认人与 AI 看图，不动物理藏镜）；默认放行男士上身裸露。
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={e => void handleSavePrivacyGuard(e)} className="flex flex-col gap-3">
+                  <div className="grid gap-2.5 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={pgEnabled} onCheckedChange={v => setPgEnabled(Boolean(v))} />
+                      <span>云端外发前本地检测裸露</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox
+                        checked={pgAllowMaleShirtless}
+                        onCheckedChange={v => setPgAllowMaleShirtless(Boolean(v))}
+                      />
+                      <span>允许男士上身裸露（光膀子放行）</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={pgFailClosed} onCheckedChange={v => setPgFailClosed(Boolean(v))} />
+                      <span>模型未就绪时阻止上传</span>
+                    </label>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
+                      <Label htmlFor="pg-threshold" className="shrink-0 text-xs">敏感阈值</Label>
+                      <Input
+                        id="pg-threshold"
+                        value={pgThreshold}
+                        onChange={e => setPgThreshold(e.target.value)}
+                        placeholder="0.5"
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={busyAction === 'pg:download'}
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void handleDownloadPrivacyModel()}
+                    >
+                      {data?.privacyGuard?.modelReady ? '校验本地模型' : '下载本地模型 (~12MB)'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={busyAction === 'pg:test'}
+                      disabled={!selectedCam || Boolean(busyAction)}
+                      onClick={() => void handleTestPrivacyGuard()}
+                    >
+                      本地检测当前画面
+                    </Button>
+                    <Button type="submit" size="sm" loading={busyAction === 'pg:config'} disabled={Boolean(busyAction)}>
+                      保存隐私门禁
+                    </Button>
+                  </div>
                 </form>
               </CardContent>
             </Card>

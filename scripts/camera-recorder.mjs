@@ -37,6 +37,7 @@ import {
 } from '../plugins/camera/onvif.mjs';
 import { enforceDiskQuota, getStorageOverview } from '../plugins/camera/recordings.mjs';
 import { getDeviceFeatures } from '../plugins/camera/slp.mjs';
+import { evaluatePrivacyGuard } from '../plugins/camera/privacy-guard.mjs';
 
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
 const NTP_INTERVAL_MS = 6 * 3600 * 1000;
@@ -423,6 +424,26 @@ async function main() {
       const rawJpeg = Buffer.from(await frameRes.arrayBuffer());
       if (rawJpeg.length < 512) return;
       const currentJpeg = await resizeJpegForRef(rawJpeg, 1280);
+
+      const guard = await evaluatePrivacyGuard(currentJpeg, cfg.privacyGuard, paths.pluginDataDir, {});
+      if (guard.blocked) {
+        state.lastCheckAt = nowMs;
+        state.lastEvent = {
+          at: nowMs,
+          mode: 'auto',
+          trigger: source,
+          privacyBlocked: true,
+          reason: guard.reason,
+          blockedLabels: guard.blockedDetections.map(d => d.label),
+          matched: [],
+          greeting: '',
+        };
+        saveGreeterState(paths.pluginDataDir, state);
+        console.log(
+          `[camera-greeter] local privacy guard blocked cloud upload (reason=${guard.reason}, latencyMs=${guard.latencyMs})`,
+        );
+        return;
+      }
 
       const eligibleMap = new Map(eligible.map(e => [e.id, e]));
       const candidates = peopleWithRefs
