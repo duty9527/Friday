@@ -24,6 +24,7 @@ import {
   UploadIcon,
   UserCheckIcon,
   VideoIcon,
+  WifiIcon,
 } from 'lucide-react';
 import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
@@ -101,12 +102,27 @@ interface GreeterPersonView {
   name: string;
   role: 'owner' | 'member';
   enabled: boolean;
+  presenceHosts?: string[];
   refs: GreeterRefView[];
   greetedToday: boolean;
   lastSeenAt: number | null;
+  lastSeenAtLocal?: string | null;
   lastGreetedAt: number | null;
+  lastGreetedAtLocal?: string | null;
   lastGreetedDate: string;
   armed: boolean;
+  presenceState?: 'online' | 'offline' | 'unknown';
+  lastOnlineAt?: number | null;
+  lastOnlineAtLocal?: string | null;
+  offlineSinceAt?: number | null;
+  offlineSinceAtLocal?: string | null;
+}
+
+interface LanNeighborView {
+  ip: string;
+  mac: string;
+  state: string;
+  dev: string;
 }
 
 interface GreeterView {
@@ -286,6 +302,10 @@ export default function CameraSurface() {
   const [newPersonId, setNewPersonId] = useState('');
   const [newPersonName, setNewPersonName] = useState('');
   const [uploadPersonId, setUploadPersonId] = useState('');
+  const [presenceDrafts, setPresenceDrafts] = useState<Record<string, string>>({});
+  const [lanNeighbors, setLanNeighbors] = useState<LanNeighborView[]>([]);
+  const [lanScanned, setLanScanned] = useState(false);
+  const [activePresencePersonId, setActivePresencePersonId] = useState('');
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
 
   const mountedRef = useRef(true);
@@ -346,6 +366,13 @@ export default function CameraSurface() {
           setGrAwayMin(String(d.greeter.config.awayResetMinutes ?? 120));
           setGrXiaoai(Boolean(d.greeter.config.xiaoaiEnabled));
           setGrCs80(Boolean(d.greeter.config.cs80Enabled));
+        }
+        if (d.greeter?.people) {
+          const drafts: Record<string, string> = {};
+          for (const person of d.greeter.people) {
+            drafts[person.id] = (person.presenceHosts ?? []).join(', ');
+          }
+          setPresenceDrafts(drafts);
         }
       }
     },
@@ -721,6 +748,76 @@ export default function CameraSurface() {
   const applyGreeterPayload = (g: GreeterView | undefined) => {
     if (!g) return;
     setData(prev => (prev ? { ...prev, greeter: g } : prev));
+    if (g.people) {
+      setPresenceDrafts(prev => {
+        const next = { ...prev };
+        for (const person of g.people) {
+          next[person.id] = (person.presenceHosts ?? []).join(', ');
+        }
+        return next;
+      });
+    }
+  };
+
+  const handleSavePersonPresence = async (person: GreeterPersonView) => {
+    setBusyAction(`greeter:presence:${person.id}`);
+    try {
+      const raw = presenceDrafts[person.id] ?? '';
+      const hosts = raw
+        .split(/[\s,，;；]+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', {
+        op: 'upsert-person',
+        person: {
+          id: person.id,
+          name: person.name,
+          role: person.role,
+          enabled: person.enabled,
+          presenceHosts: hosts,
+        },
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.ok ? `已更新「${person.name}」的手机探测绑定` : res.message);
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleScanLanNeighbors = async (personId: string) => {
+    setActivePresencePersonId(personId);
+    setBusyAction(`greeter:scan:${personId}`);
+    try {
+      const res = await callCamera<{ neighbors?: LanNeighborView[]; greeter?: GreeterView }>('greeter', {
+        op: 'scan-lan',
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        notify('err', res.message);
+        return;
+      }
+      setLanNeighbors(res.data?.neighbors ?? []);
+      setLanScanned(true);
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handlePickLanHost = (personId: string, host: string) => {
+    setPresenceDrafts(prev => {
+      const current = (prev[personId] ?? '')
+        .split(/[\s,，;；]+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      if (!current.includes(host)) current.push(host);
+      return { ...prev, [personId]: current.join(', ') };
+    });
   };
 
   const handleSaveGreeterConfig = async (e: FormEvent) => {
@@ -1481,6 +1578,18 @@ export default function CameraSurface() {
                       <Badge variant={person.greetedToday ? 'secondary' : 'default'} className="text-[10px]">
                         {person.greetedToday ? '今日已问候' : '待问候'}
                       </Badge>
+                      {(person.presenceHosts?.length ?? 0) > 0 && (
+                        <Badge
+                          variant={person.presenceState === 'online' ? 'secondary' : 'outline'}
+                          className="text-[10px]"
+                        >
+                          {person.presenceState === 'online'
+                            ? '手机在线'
+                            : person.presenceState === 'offline'
+                              ? '手机已离家'
+                              : '手机待探测'}
+                        </Badge>
+                      )}
                     </div>
                     <Button
                       type="button"
@@ -1519,6 +1628,61 @@ export default function CameraSurface() {
                           </Button>
                         </div>
                       ))
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-1.5 border-t pt-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Input
+                        value={presenceDrafts[person.id] ?? (person.presenceHosts ?? []).join(', ')}
+                        onChange={e => setPresenceDrafts(prev => ({ ...prev, [person.id]: e.target.value }))}
+                        placeholder="手机 IP 或 MAC（如 192.168.31.x）"
+                        className="h-7 min-w-0 flex-1 text-[11px]"
+                      />
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={Boolean(busyAction)}
+                        loading={busyAction === `greeter:presence:${person.id}`}
+                        onClick={() => void handleSavePersonPresence(person)}
+                      >
+                        保存手机
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={Boolean(busyAction)}
+                        loading={busyAction === `greeter:scan:${person.id}`}
+                        onClick={() => void handleScanLanNeighbors(person.id)}
+                      >
+                        <WifiIcon className="size-3" />
+                        <span>扫描局域网</span>
+                      </Button>
+                    </div>
+                    {lanScanned && activePresencePersonId === person.id && (
+                      <div className="flex flex-wrap gap-1 rounded-lg bg-muted/50 p-1.5 text-[10px]">
+                        {lanNeighbors.length === 0 ? (
+                          <span className="text-muted-foreground">未发现活跃局域网设备</span>
+                        ) : (
+                          lanNeighbors.slice(0, 12).map(item => {
+                            const pickValue = item.mac || item.ip;
+                            return (
+                              <Button
+                                key={`${item.ip}-${item.mac}`}
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                className="h-5 px-1.5 text-[10px]"
+                                onClick={() => handlePickLanHost(person.id, pickValue)}
+                              >
+                                {item.ip}{item.mac ? ` (${item.mac.slice(-8)})` : ''}
+                              </Button>
+                            );
+                          })
+                        )}
+                      </div>
                     )}
                   </div>
 

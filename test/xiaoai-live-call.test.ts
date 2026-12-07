@@ -6,8 +6,10 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { buildAgentSystemPrompts } from '../src/agent/prompts.js';
 import { offlineFactory } from '../src/agent.js';
-import { Coordinator } from '../src/coordinator.js';
+import { Coordinator, formatRouterLocalTime } from '../src/coordinator.js';
+import { buildVoiceTurnHint } from '../src/orchestrator/router-tools.js';
 import type { LiveAsrWebSocketLike } from '../src/xiaoai/asr-engine.js';
 import {
   circularAzimuthDiffDeg,
@@ -155,7 +157,7 @@ function makeDummyTarget() {
   return { id: 'lx06', userHost: 'root@192.0.2.104' };
 }
 
-test('createGeminiLiveCallSession sends verified Gemini 4 Live setup (voice Fola) and parses audio, transcripts, and tool calls', async () => {
+test('createGeminiLiveCallSession sends verified Gemini 4 Live setup (voice zh-cn-techagent-1) and parses audio, transcripts, and tool calls', async () => {
   const sentFrames: Record<string, unknown>[] = [];
   let wsInstance!: LiveAsrWebSocketLike & {
     triggerOpen: () => void;
@@ -222,7 +224,7 @@ test('createGeminiLiveCallSession sends verified Gemini 4 Live setup (voice Fola
     ((setup.generationConfig as Record<string, unknown>).speechConfig as {
       voiceConfig: { prebuiltVoiceConfig: { voiceName: string } };
     }).voiceConfig.prebuiltVoiceConfig.voiceName,
-    'Fola',
+    'zh-cn-techagent-1',
   );
   assert.deepEqual((setup.realtimeInputConfig as Record<string, unknown>).automaticActivityDetection, { disabled: true });
   assert.deepEqual(setup.proactivity, { proactiveAudio: true });
@@ -1428,7 +1430,11 @@ test('XiaoaiChannelAdapter Live call pauses music on wake and stops music + hard
         endSilenceMs: 40,
         verifyBufferMs: 60,
       },
-      liveCallSessionFactory: () => {
+      liveCallSessionFactory: (params) => {
+        assert.equal(params.voiceName, 'zh-cn-techagent-1');
+        assert.match(params.systemPrompt, /绝对诚实铁律/);
+        assert.match(params.systemPrompt, /摄像头物理遮挡/);
+        assert.match(params.systemPrompt, /run_friday_command/);
         const s = new MockLiveCallSession();
         createdSessions.push(s);
         return s;
@@ -1478,6 +1484,28 @@ test('XiaoaiChannelAdapter Live call pauses music on wake and stops music + hard
     assert.equal(sshCalls.some((c) => c.includes('/bin/shut_led 1')), true);
   } finally {
     await coordinator.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('formatRouterLocalTime, buildVoiceTurnHint, and agent prompts include time truth, XiaoAI truth, and loop/hygiene guards', async () => {
+  const formatted = formatRouterLocalTime(new Date(2026, 11, 7, 11, 23, 45).getTime());
+  assert.match(formatted, /^2026-12-07 11:23:45 \(周. 上午, UTC[+-]\d{2}:\d{2}\)$/);
+
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-prompt-truth-'));
+  try {
+    const voiceHint = buildVoiceTurnHint(home, 'xiaoai');
+    assert.match(voiceHint.voiceModeConstraint ?? '', /严禁照念 greetedToday/);
+
+    const routerPrompts = buildAgentSystemPrompts({ home, role: 'router', native: true });
+    assert.match(routerPrompts.systemPrompt, /CHAT\.localTime/);
+    assert.match(routerPrompts.systemPrompt, /8-mic array over host SSH/);
+    assert.match(routerPrompts.systemPrompt, /ptz->snapshot->analyze\) at 3–4 attempts/);
+    assert.match(routerPrompts.systemPrompt, /NEVER claim you queued background work/);
+
+    const workerPrompts = buildAgentSystemPrompts({ home, role: 'worker', native: true, profile: 'coding' });
+    assert.match(workerPrompts.systemPrompt, /git status --short/);
+  } finally {
     await rm(home, { recursive: true, force: true });
   }
 });

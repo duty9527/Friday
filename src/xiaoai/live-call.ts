@@ -14,7 +14,7 @@ import type { XiaoaiSshTarget } from './ssh.js';
 import { isXiaoaiSilenceCommand, stripTrailingPunctuation } from './utterance-utils.js';
 
 export const DEFAULT_GEMINI_LIVE_CALL_MODEL = 'gemini-4-live';
-export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'Fola';
+export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'zh-cn-techagent-1';
 const LIVE_CALL_INPUT_SAMPLE_RATE = 16_000;
 const MAX_PRE_SETUP_AUDIO_QUEUE = 150;
 

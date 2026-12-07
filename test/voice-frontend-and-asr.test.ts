@@ -2281,7 +2281,7 @@ test('audio-frontend: beamformHexArray spatial nulling suppresses loud 205deg in
   assert.ok(suppressionDb >= 12, `Expected >=12 dB spatial nulling at 205deg, got ${suppressionDb.toFixed(2)} dB`);
 });
 
-test('XiaoaiSpeakerManager: verifyWakeSlice tightens bare wake floor to 0.24/0.26 for kws, 0.24/0.28 for asr-rescue, and fails closed on <0.45s', async () => {
+test('XiaoaiSpeakerManager: verifyWakeSlice tightens bare wake floor to 0.24/0.26 for kws, 0.28/0.32 for asr-rescue, and fails closed on <0.45s', async () => {
   const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-spk-source-floor-'));
   try {
     let score = 0.18;
@@ -2312,10 +2312,14 @@ test('XiaoaiSpeakerManager: verifyWakeSlice tightens bare wake floor to 0.24/0.2
 
     score = 0.265;
     assert.equal(manager.verifyWakeSlice(longWakeClip, SPEAKER_SAMPLE_RATE, '星期五', { source: 'kws' }).matched, true);
+    assert.equal(manager.verifyWakeSlice(bareWake, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, false);
+    assert.equal(manager.verifyWakeSlice(longRescueClip, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, false);
+
+    score = 0.29;
     assert.equal(manager.verifyWakeSlice(bareWake, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, true);
     assert.equal(manager.verifyWakeSlice(longRescueClip, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, false);
 
-    score = 0.30;
+    score = 0.33;
     assert.equal(manager.verifyWakeSlice(longRescueClip, SPEAKER_SAMPLE_RATE, '星期五', { source: 'asr-rescue' }).matched, true);
 
     score = 0.14;

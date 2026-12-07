@@ -21,8 +21,12 @@ import {
   listPersonRefs,
   loadGreeterState,
   localDateKey,
+  normalizePresenceHosts,
+  probePersonPresence,
+  reconcilePersonPresence,
   resizeJpegForRef,
   saveGreeterState,
+  scanLanNeighbors,
   speakViaXiaoai,
 } from '../plugins/camera/greeter.mjs';
 import {
@@ -440,11 +444,15 @@ async function main() {
       if (vision.matched.length > 0 && vision.greeting) {
         const today = localDateKey(nowDate);
         for (const m of vision.matched) {
+          const prev = state.people[m.id];
           state.people[m.id] = {
             lastSeenAt: nowMs,
             lastGreetedAt: nowMs,
             lastGreetedDate: today,
             armed: false,
+            ...(prev?.presenceState ? { presenceState: prev.presenceState } : {}),
+            ...(prev?.lastOnlineAt ? { lastOnlineAt: prev.lastOnlineAt } : {}),
+            ...(prev?.offlineSinceAt ? { offlineSinceAt: prev.offlineSinceAt } : {}),
           };
         }
         const [xiaoaiResult, cs80Result] = await Promise.all([
@@ -542,6 +550,44 @@ async function main() {
     })();
   }, 8_000);
   lumaTimer.unref?.();
+
+  // Loop C: periodic LAN presence probe for per-person phone away/return re-arm
+  let presenceBusy = false;
+  async function runPresenceProbe() {
+    if (stopping || presenceBusy || greeterBusy || !cfg.greeter?.enabled) return;
+    const trackedPeople = (cfg.greeter.people ?? []).filter(
+      p => p.enabled && normalizePresenceHosts(p.presenceHosts).length > 0,
+    );
+    if (trackedPeople.length === 0) return;
+
+    presenceBusy = true;
+    try {
+      const neighbors = await scanLanNeighbors();
+      /** @type {Record<string, boolean>} */
+      const onlineByPersonId = {};
+      for (const person of trackedPeople) {
+        const probe = await probePersonPresence(person.presenceHosts ?? [], neighbors);
+        onlineByPersonId[person.id] = probe.online;
+      }
+      if (greeterBusy) return;
+      const state = loadGreeterState(paths.pluginDataDir);
+      const { changed, rearmedIds } = reconcilePersonPresence(cfg.greeter, state, onlineByPersonId, Date.now());
+      if (changed) {
+        saveGreeterState(paths.pluginDataDir, state);
+      }
+      if (rearmedIds.length > 0) {
+        console.log(`[camera-greeter] presence re-armed: ${rearmedIds.join(', ')}`);
+      }
+    } catch (err) {
+      console.warn('[camera-greeter] presence probe error:', sanitizeCameraError(err, cfg.cameras));
+    } finally {
+      presenceBusy = false;
+    }
+  }
+  const presenceTimer = setInterval(() => {
+    void runPresenceProbe();
+  }, 45_000);
+  presenceTimer.unref?.();
 
   // Periodic maintenance: ensure date directories, check config reload, run disk quota
   const tickTimer = setInterval(() => {

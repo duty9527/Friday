@@ -24,6 +24,7 @@ import {
   writeJsonAtomic,
 } from '../_shared/config-store.mjs';
 import {
+  escapeXml,
   getDeviceInfo,
   getPresets,
   getPtzStatus,
@@ -53,15 +54,18 @@ import {
   DEFAULT_GREETER_CONFIG,
   deletePersonRef,
   expressViaCs80,
+  formatLocalTimestamp,
   identifyAndComposeGreeting,
   listPersonRefs,
   loadGreeterState,
   localDateKey,
   normalizeGreeterConfig,
   normalizeGreeterPerson,
+  normalizePresenceHosts,
   resizeJpegForRef,
   saveGreeterState,
   savePersonRef,
+  scanLanNeighbors,
   speakViaXiaoai,
 } from './greeter.mjs';
 
@@ -335,15 +339,31 @@ function buildGreeterView(cfg, paths, secret, nowSec, nowMs) {
       ),
     }));
     refCounts[person.id] = refs.length;
-    const ps = state.people[person.id] ?? { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+    const ps = state.people[person.id] ?? {
+      lastSeenAt: 0,
+      lastGreetedAt: 0,
+      lastGreetedDate: '',
+      armed: true,
+      presenceState: 'unknown',
+      lastOnlineAt: 0,
+      offlineSinceAt: 0,
+    };
     return {
       ...person,
+      presenceHosts: person.presenceHosts ?? [],
       refs,
       greetedToday: ps.lastGreetedDate === today,
       lastSeenAt: ps.lastSeenAt || null,
+      lastSeenAtLocal: formatLocalTimestamp(ps.lastSeenAt),
       lastGreetedAt: ps.lastGreetedAt || null,
+      lastGreetedAtLocal: formatLocalTimestamp(ps.lastGreetedAt),
       lastGreetedDate: ps.lastGreetedDate || '',
       armed: ps.armed,
+      presenceState: ps.presenceState ?? 'unknown',
+      lastOnlineAt: ps.lastOnlineAt || null,
+      lastOnlineAtLocal: formatLocalTimestamp(ps.lastOnlineAt),
+      offlineSinceAt: ps.offlineSinceAt || null,
+      offlineSinceAtLocal: formatLocalTimestamp(ps.offlineSinceAt),
     };
   });
 
@@ -356,7 +376,9 @@ function buildGreeterView(cfg, paths, secret, nowSec, nowMs) {
   return {
     config: gCfg,
     lastMotionAt: state.lastMotionAt || null,
+    lastMotionAtLocal: formatLocalTimestamp(state.lastMotionAt),
     lastCheckAt: state.lastCheckAt || null,
+    lastCheckAtLocal: formatLocalTimestamp(state.lastCheckAt),
     lastEvent: state.lastEvent,
     eligibleNow: eligible,
     people,
@@ -802,6 +824,57 @@ function compactTimestamp(d = new Date()) {
 }
 
 /**
+ * Parse an explicit boolean switch argument across accepted keys.
+ * Returns `undefined` when absent, `null` when present but invalid, or a boolean.
+ * @param {Record<string, unknown> | undefined} args
+ * @param {string[]} keys
+ * @returns {boolean | null | undefined}
+ */
+function parseExplicitBooleanArg(args, keys) {
+  if (!args || typeof args !== 'object') return undefined;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(args, key) || args[key] === undefined || args[key] === null) {
+      continue;
+    }
+    const raw = args[key];
+    if (typeof raw === 'boolean') return raw;
+    if (typeof raw === 'number') {
+      if (raw === 1) return true;
+      if (raw === 0) return false;
+      return null;
+    }
+    if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase();
+      if (['true', 'on', 'enable', 'enabled', 'yes', '1'].includes(s)) return true;
+      if (['false', 'off', 'disable', 'disabled', 'no', '0'].includes(s)) return false;
+      return null;
+    }
+    return null;
+  }
+  return undefined;
+}
+
+/** @typedef {{ cameraId: string; token: string; deviceName: string; name: string }} PresetName */
+
+/** @param {string} path */
+function loadPresetNames(path) {
+  const names = readJsonSafe(path, /** @type {PresetName[]} */ ([]));
+  return Array.isArray(names) ? names : [];
+}
+
+/**
+ * @param {string} cameraId
+ * @param {Awaited<ReturnType<typeof getPresets>>} presets
+ * @param {PresetName[]} names
+ */
+function applyPresetNames(cameraId, presets, names) {
+  return presets.map(preset => {
+    const alias = names.find(n => n?.cameraId === cameraId && n.token === preset.token && n.deviceName === preset.name);
+    return alias && typeof alias.name === 'string' ? { ...preset, name: alias.name } : preset;
+  });
+}
+
+/**
  * Execute a camera plugin action (Friday in-process entrypoint).
  * @param {string} action
  * @param {Record<string, unknown>} [args]
@@ -817,6 +890,11 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
 
   const cfg = loadCameraConfig(paths);
   const onvifOpts = { fetchFn, timeoutMs: 5000 };
+  const presetNamesPath = join(paths.pluginDataDir, 'preset-names.json');
+  /** @param {CameraEntry} camera */
+  const listPresets = async camera => applyPresetNames(
+    camera.id, await getPresets(camera, 'profile_1', onvifOpts), loadPresetNames(presetNamesPath),
+  );
 
   try {
     if (action === 'config') {
@@ -919,7 +997,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         if (online) {
           onvifTime = await getSystemTime(selectedCam, onvifOpts).catch(() => null);
           ptzStatus = await getPtzStatus(selectedCam, 'profile_1', onvifOpts).catch(() => null);
-          presets = await getPresets(selectedCam, 'profile_1', onvifOpts).catch(() => []);
+          presets = await listPresets(selectedCam).catch(() => []);
         }
       }
       if (selectedCam) {
@@ -1061,28 +1139,61 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
     }
 
     if (action === 'presets') {
-      const op = String(args?.op ?? 'list').trim().toLowerCase();
+      const requestedOp = args?.op ?? args?.action;
+      const name = String(args?.name ?? '').trim();
+      const presetToken = String(args?.presetToken ?? args?.token ?? '').trim();
+      if (requestedOp == null && (name || presetToken)) {
+        return failure('缺少预置位操作', '请明确传入 op=set（保存）或 op=goto（跳转）');
+      }
+      const op = String(requestedOp ?? 'list').trim().toLowerCase();
       if (op === 'list') {
-        const presets = await getPresets(cam, 'profile_1', onvifOpts);
+        const presets = await listPresets(cam);
         return success('云台预置位', `共读取到 ${presets.length} 个预置位`, { presets });
       }
       if (op === 'goto') {
-        const token = String(args?.presetToken ?? args?.token ?? '').trim();
-        if (!token) return failure('缺少预置位编号', '请传入 presetToken');
+        let token = presetToken;
+        if (!token) {
+          if (!name) return failure('缺少预置位参数', '请传入 presetToken 或 name');
+          const presets = await listPresets(cam);
+          const matches = presets.filter(p => p.name === name);
+          if (matches.length === 0) return failure('未找到预置位', `没有名为「${name}」的预置位`);
+          if (matches.length > 1) {
+            return failure('预置位名称重复', `有多个名为「${name}」的预置位，请改用 presetToken：${matches.map(p => p.token).join('、')}`);
+          }
+          token = matches[0].token;
+        }
         await gotoPreset(cam, token, 'profile_1', onvifOpts);
-        return success('已转至预置位', `${cam.name} 正在转至预置位 ${token}`, { presetToken: token });
+        return success('已下发预置位跳转', `${cam.name} 正在转至预置位 ${token}`, { presetToken: token });
       }
-      if (op === 'save') {
-        const name = String(args?.name ?? '').trim() || `preset_${Date.now()}`;
-        const token = args?.presetToken ? String(args.presetToken).trim() : undefined;
-        const saved = await setPreset(cam, name, token, 'profile_1', onvifOpts);
-        const presets = await getPresets(cam, 'profile_1', onvifOpts).catch(() => []);
-        return success('预置位已保存', `已保存预置位 "${saved.presetName}" (token=${saved.presetToken})`, {
-          saved,
-          presets,
+      if (op === 'set' || op === 'save') {
+        if (op === 'set' && !name) return failure('缺少预置位名称', '请传入 name');
+        const presetName = name || `preset_${nowMs}`;
+        return await withFileLock(presetNamesPath, async () => {
+          const saved = await setPreset(cam, presetName, presetToken || undefined, 'profile_1', onvifOpts);
+          if (!saved.presetToken) return failure('未确认预置位保存', '摄像头未返回预置位编号，请先查询列表确认结果');
+          const presets = await getPresets(cam, 'profile_1', onvifOpts).catch(() => []);
+          const devicePreset = presets.find(p => p.token === saved.presetToken);
+          if (!devicePreset) {
+            return failure('未确认预置位保存', `摄像头已受理，但未读回编号 ${saved.presetToken}；请先查询列表`, { saved });
+          }
+          const deviceName = devicePreset.name;
+          const renamed = deviceName !== presetName;
+          // Some firmware truncates the percent-encoded name to 32 bytes, possibly mid-escape.
+          if (renamed && deviceName !== escapeXml(presetName)
+              && !(deviceName.includes('%') && encodeURIComponent(presetName).startsWith(deviceName))) {
+            return failure('未确认预置位名称', `编号 ${saved.presetToken} 读回名称「${deviceName}」，与请求不一致`, { saved, presets });
+          }
+          const previous = loadPresetNames(presetNamesPath);
+          const names = previous.filter(n => n?.cameraId !== cam.id || n.token !== saved.presetToken);
+          if (renamed) names.push({ cameraId: cam.id, token: saved.presetToken, deviceName, name: presetName });
+          if (renamed || names.length !== previous.length) writeJsonAtomic(presetNamesPath, names);
+          return success('预置位已保存', `已保存预置位 "${presetName}" (token=${saved.presetToken})`, {
+            saved,
+            presets: applyPresetNames(cam.id, presets, names),
+          });
         });
       }
-      return failure('未知预置位操作', `不支持 op=${op}`);
+      return failure('未知预置位操作', `不支持 op=${op}，请使用 list / set / goto`);
     }
 
     if (action === 'recordings') {
@@ -1173,7 +1284,13 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
     }
 
     if (action === 'privacy') {
-      const enabled = args?.enabled === undefined ? true : Boolean(args.enabled);
+      const enabled = parseExplicitBooleanArg(args, ['enabled', 'privacy', 'mode', 'state']);
+      if (enabled === undefined || enabled === null) {
+        return failure(
+          '缺少开关参数',
+          '请明确传入 enabled: true（开启物理隐私遮蔽）或 enabled: false（关闭遮蔽并恢复画面）。',
+        );
+      }
       const features = await setPrivacyMask(cam, enabled, { fetchFn, timeoutMs: 5000 });
       return success(
         enabled ? '已开启隐私遮蔽' : '已恢复监控画面',
@@ -1183,7 +1300,13 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
     }
 
     if (action === 'track') {
-      const enabled = args?.enabled === undefined ? true : Boolean(args.enabled);
+      const enabled = parseExplicitBooleanArg(args, ['enabled', 'autoTrack', 'track', 'mode', 'state']);
+      if (enabled === undefined || enabled === null) {
+        return failure(
+          '缺少开关参数',
+          '请明确传入 enabled: true（开启自动跟人）或 enabled: false（关闭自动跟人）。',
+        );
+      }
       const peopleOnly = args?.peopleOnly === undefined ? true : Boolean(args.peopleOnly);
       const features = await setAutoTrack(cam, { enabled, peopleOnly }, { fetchFn, timeoutMs: 5000 });
       return success(
@@ -1277,7 +1400,18 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         );
         const updated = await withFileLock(paths.configPath, async () => {
           const current = loadCameraConfig(paths);
-          const nextPerson = normalizeGreeterPerson(personPayload);
+          const targetId = String(personPayload?.id ?? '').trim().toLowerCase();
+          const existing = current.greeter.people.find(p => p.id === targetId);
+          const mergedPayload = {
+            ...(existing ?? {}),
+            ...personPayload,
+            ...(personPayload.presenceHosts !== undefined
+              ? { presenceHosts: normalizePresenceHosts(personPayload.presenceHosts) }
+              : existing?.presenceHosts
+                ? { presenceHosts: existing.presenceHosts }
+                : {}),
+          };
+          const nextPerson = normalizeGreeterPerson(mergedPayload);
           const idx = current.greeter.people.findIndex(p => p.id === nextPerson.id);
           if (idx >= 0) current.greeter.people[idx] = nextPerson;
           else current.greeter.people.push(nextPerson);
@@ -1287,6 +1421,20 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         return success('人物档案已保存', `已更新人物「${String(personPayload.name || personPayload.id)}」`, {
           greeter: buildGreeterView(updated, paths, secret, nowSec, nowMs),
         });
+      }
+
+      if (op === 'scan-lan') {
+        const neighbors = await scanLanNeighbors({ execFileFn: deps.execFileFn });
+        return success(
+          '局域网设备列表',
+          neighbors.length > 0
+            ? `发现 ${neighbors.length} 台局域网活跃/缓存设备`
+            : '当前未扫描到局域网邻居记录',
+          {
+            neighbors,
+            greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+          },
+        );
       }
 
       if (op === 'remove-person') {
@@ -1332,11 +1480,29 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         const personId = String(args?.personId ?? '').trim().toLowerCase();
         const st = loadGreeterState(paths.pluginDataDir);
         if (personId) {
-          st.people[personId] = { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+          const prev = st.people[personId];
+          st.people[personId] = {
+            lastSeenAt: 0,
+            lastGreetedAt: 0,
+            lastGreetedDate: '',
+            armed: true,
+            ...(prev?.presenceState ? { presenceState: prev.presenceState } : {}),
+            ...(prev?.lastOnlineAt ? { lastOnlineAt: prev.lastOnlineAt } : {}),
+            ...(prev?.offlineSinceAt ? { offlineSinceAt: prev.offlineSinceAt } : {}),
+          };
         } else {
           st.lastMotionAt = 0;
           for (const p of cfg.greeter.people) {
-            st.people[p.id] = { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+            const prev = st.people[p.id];
+            st.people[p.id] = {
+              lastSeenAt: 0,
+              lastGreetedAt: 0,
+              lastGreetedDate: '',
+              armed: true,
+              ...(prev?.presenceState ? { presenceState: prev.presenceState } : {}),
+              ...(prev?.lastOnlineAt ? { lastOnlineAt: prev.lastOnlineAt } : {}),
+              ...(prev?.offlineSinceAt ? { offlineSinceAt: prev.offlineSinceAt } : {}),
+            };
           }
         }
         saveGreeterState(paths.pluginDataDir, st);
@@ -1398,11 +1564,15 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         if (vision.matched.length > 0) {
           st.lastMotionAt = nowMs;
           for (const m of vision.matched) {
+            const prev = st.people[m.id];
             st.people[m.id] = {
               lastSeenAt: nowMs,
-              lastGreetedAt: dryRun ? (st.people[m.id]?.lastGreetedAt ?? 0) : nowMs,
-              lastGreetedDate: dryRun ? (st.people[m.id]?.lastGreetedDate ?? '') : today,
-              armed: dryRun ? (st.people[m.id]?.armed ?? true) : false,
+              lastGreetedAt: dryRun ? (prev?.lastGreetedAt ?? 0) : nowMs,
+              lastGreetedDate: dryRun ? (prev?.lastGreetedDate ?? '') : today,
+              armed: dryRun ? (prev?.armed ?? true) : false,
+              ...(prev?.presenceState ? { presenceState: prev.presenceState } : {}),
+              ...(prev?.lastOnlineAt ? { lastOnlineAt: prev.lastOnlineAt } : {}),
+              ...(prev?.offlineSinceAt ? { offlineSinceAt: prev.offlineSinceAt } : {}),
             };
           }
         }

@@ -277,7 +277,7 @@ export function buildVoiceTurnHint(
     : '1句话报核心结论并询问切换到文字端，或按要求调用 switch_channel（若用户已要求或你承诺结果发微信/Telegram，必须在调用 start_work 前同回合先调 switch_channel 绑定目标通道）';
   return {
     voiceModeConstraint:
-      `当前直连语音音箱TTS外放：(1) 普通回复与任务派发确认必须极致简短口语（<=25字）；(2) 期待用户继续说话/确认/追问时结尾必须加 [[LISTEN]]，严禁同时使用 [[END]]；本轮彻底结束时才以“。”结尾并加 [[END]]（控制标记必须紧贴写成双层方括号 [[END]] 或 [[LISTEN]]，严禁写成单括号 [END] 或带空格 [ [END] ]）；(3) 长篇内容或复杂报告严禁在音箱朗读，${switchClause}；${pluginClause}`,
+      `当前直连语音音箱TTS外放：(1) 普通回复与任务派发确认必须极致简短口语（<=25字）；(2) 即使做故障排查或状态问答，也只用1-2句纯中文口语讲清核心原因与结论（严禁照念 greetedToday、awayResetMinutes、lastMotionAt 等英文字段名或大段书面报告），细节可留文字端；(3) 期待用户继续说话/确认/追问时结尾必须加 [[LISTEN]]，严禁同时使用 [[END]]；本轮彻底结束时才以“。”结尾并加 [[END]]（控制标记必须紧贴写成双层方括号 [[END]] 或 [[LISTEN]]，严禁写成单括号 [END] 或带空格 [ [END] ]）；(4) 长篇内容或复杂报告严禁在音箱朗读，${switchClause}；${pluginClause}`,
   };
 }
 

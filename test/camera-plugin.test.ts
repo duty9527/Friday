@@ -38,6 +38,7 @@ import {
   armPeopleOnGlobalAbsence,
   composeGreetingViaFlash,
   computeEligiblePeople,
+  formatLocalTimestamp,
   GREETER_DECISION_MODEL,
   identifyAndComposeGreeting,
   isValidSpokenGreeting,
@@ -45,6 +46,9 @@ import {
   localDateKey,
   normalizeGreeterConfig,
   parseGreeterVisionJson,
+  parseIpNeighOutput,
+  probePersonPresence,
+  reconcilePersonPresence,
 } from '../plugins/camera/greeter.mjs';
 
 function makeTempDir(prefix: string): string {
@@ -354,6 +358,88 @@ test('camera plugin config redaction, dashboard URLs, snapshot & AI analyze', as
   }
 });
 
+test('camera presets dispatch ONVIF operations and preserve names truncated by firmware', async () => {
+  const home = makeTempDir('friday-cam-presets-');
+  const cameraId = 'living-room';
+  const name = '鱼缸居中';
+  const truncatedName = '%E9%B1%BC%E7%BC%B8%E5%B1%85%E4%B';
+  const slots = new Map<string, string>();
+  let calls: string[] = [];
+  try {
+    const deps = {
+      homeDir: home,
+      fetch: (async (url, init) => {
+        if (!String(url).endsWith('/onvif/service')) return new Response('not found', { status: 404 });
+        const body = String(init?.body);
+        const op = /<s:Body><(\w+)/.exec(body)?.[1];
+        assert.ok(op);
+        calls.push(op);
+        assert.match(body, /<ProfileToken>profile_1<\/ProfileToken>/);
+        const token = /<PresetToken>([^<]+)<\/PresetToken>/.exec(body)?.[1];
+        if (op === 'SetPreset') {
+          const wireName = /<PresetName>([^<]+)<\/PresetName>/.exec(body)?.[1];
+          assert.ok(wireName);
+          if (wireName === name) assert.equal(token, '8');
+          if (wireName === '书架') assert.equal(token, undefined);
+          const savedToken = token ?? '9';
+          slots.set(savedToken, wireName === name ? truncatedName : wireName);
+          return new Response(`<tptz:SetPresetResponse><tptz:PresetToken>${savedToken}</tptz:PresetToken></tptz:SetPresetResponse>`);
+        }
+        if (op === 'GotoPreset') {
+          assert.equal(token, '8');
+          return new Response('<tptz:GotoPresetResponse/>');
+        }
+        assert.equal(op, 'GetPresets');
+        const xml = [...slots].map(([t, n]) => `<tptz:Preset token="${t}"><tt:Name>${n}</tt:Name></tptz:Preset>`).join('');
+        return new Response(`<tptz:GetPresetsResponse>${xml}</tptz:GetPresetsResponse>`);
+      }) satisfies typeof fetch,
+    };
+    const config = await runCamera('config', { op: 'upsert-camera', camera: { id: cameraId, host: '192.0.2.56' } }, deps);
+    assert.equal(config.ok, true);
+    const presets = async (args: Record<string, unknown>, expectedCalls: string[]) => {
+      calls = [];
+      const result = await runCamera('presets', { cameraId, ...args }, deps);
+      assert.deepEqual(calls, expectedCalls, result.message);
+      return result;
+    };
+
+    const first = await presets({}, ['GetPresets']);
+    assert.deepEqual(first.data, { presets: [] });
+    assert.match((await presets({ token: 8, name }, [])).message ?? '', /op=set/);
+    assert.equal((await presets({ op: 'set' }, [])).ok, false);
+    assert.equal((await presets({ op: 'goto' }, [])).ok, false);
+    assert.equal((await presets({ op: 'invalid' }, [])).ok, false);
+
+    const saved = await presets({ op: 'set', token: 8, name }, ['SetPreset', 'GetPresets']);
+    assert.equal(saved.ok, true);
+    assert.deepEqual((saved.data as any).saved, { presetToken: '8', presetName: name });
+    assert.equal(slots.get('8'), truncatedName);
+    const listed = await presets({ op: 'list' }, ['GetPresets']);
+    assert.deepEqual(listed.data, { presets: [{ token: '8', name, x: null, y: null }] });
+    const byName = await presets({ op: 'goto', name }, ['GetPresets', 'GotoPreset']);
+    assert.deepEqual(byName.data, { presetToken: '8' });
+    const byToken = await presets({ op: 'goto', presetToken: '8' }, ['GotoPreset']);
+    assert.deepEqual(byToken.data, { presetToken: '8' });
+
+    slots.set('2', name);
+    const ambiguous = await presets({ op: 'goto', name }, ['GetPresets']);
+    assert.equal(ambiguous.ok, false);
+    assert.match(ambiguous.message ?? '', /多个/);
+    slots.delete('2');
+    slots.set('8', '新名字');
+    assert.equal((await presets({ op: 'goto', name }, ['GetPresets'])).ok, false);
+    assert.deepEqual((await presets({}, ['GetPresets'])).data, {
+      presets: [{ token: '8', name: '新名字', x: null, y: null }],
+    });
+
+    const legacy = await presets({ action: 'save', name: '书架' }, ['SetPreset', 'GetPresets']);
+    assert.equal(legacy.ok, true);
+    assert.deepEqual((legacy.data as any).saved, { presetToken: '9', presetName: '书架' });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('TP-LINK SLP encoding, features get/set, and plugin privacy/track/features actions', async () => {
   const encoded = encodeSlpPassword('We9621895_dummy');
   assert.ok(encoded.length >= 15);
@@ -431,6 +517,21 @@ test('TP-LINK SLP encoding, features get/set, and plugin privacy/track/features 
     const pRes = await runCamera('privacy', { enabled: true }, deps);
     assert.equal(pRes.ok, true);
     assert.equal((pRes.data as any).features.privacy, true);
+
+    // Missing or unrecognized args must fail closed instead of silently enabling privacy mask
+    const pMissing = await runCamera('privacy', {}, deps);
+    assert.equal(pMissing.ok, false);
+    assert.match(pMissing.message ?? '', /enabled/);
+    const pBad = await runCamera('privacy', { mode: 'maybe' }, deps);
+    assert.equal(pBad.ok, false);
+
+    // Explicit alias mode='off' or privacy=false must turn privacy mask off
+    const pModeOff = await runCamera('privacy', { mode: 'off' }, deps);
+    assert.equal(pModeOff.ok, true);
+    assert.equal((pModeOff.data as any).features.privacy, false);
+
+    const tMissing = await runCamera('track', {}, deps);
+    assert.equal(tMissing.ok, false);
 
     const tRes = await runCamera('track', { enabled: false }, deps);
     assert.equal(tRes.ok, true);
@@ -545,7 +646,7 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
       return new Response('not found', { status: 404 });
     };
 
-    const nowMs = new Date(2026, 11, 6, 9, 30).getTime();
+    const nowMs = Date.now();
     const deps = {
       homeDir: home,
       fetch: mockFetch,
@@ -746,5 +847,106 @@ test('greeter Flash greeting strips thought parts, enforces low thinking + 1024 
     });
     assert.equal(fbRes.greetingModel, 'fallback-template');
     assert.equal(fbRes.greeting, '老板，回来啦');
+  }
+});
+
+test('greeter per-person LAN phone presence, away/return re-arm, scan-lan, and local timestamps', async () => {
+  const neighbors = parseIpNeighOutput([
+    '192.168.31.182 dev enp1s0 lladdr 94:62:6D:2D:FC:DD REACHABLE',
+    '192.168.31.229 dev enp1s0 lladdr 1a:65:b5:d3:4f:ec STALE',
+    '192.168.31.99 dev enp1s0 FAILED',
+  ].join('\n'));
+  assert.deepEqual(neighbors, [
+    { ip: '192.168.31.182', mac: '94:62:6d:2d:fc:dd', state: 'REACHABLE', dev: 'enp1s0' },
+    { ip: '192.168.31.229', mac: '1a:65:b5:d3:4f:ec', state: 'STALE', dev: 'enp1s0' },
+  ]);
+
+  const probeHit = await probePersonPresence(['94:62:6d:2d:fc:dd'], neighbors, {
+    udpNudgeFn: async () => {},
+    execFileFn: (async () => { throw new Error('ping blocked'); }) as any,
+    scanNeighborsFn: async () => neighbors,
+  });
+  assert.deepEqual(probeHit, { online: true, matchedHost: '94:62:6d:2d:fc:dd' });
+
+  const cfg = normalizeGreeterConfig({
+    awayResetMinutes: 120,
+    people: [
+      { id: 'boss', name: '老板', role: 'owner', enabled: true, presenceHosts: ['192.168.31.182'] },
+      { id: 'guodandan', name: '郭蛋蛋', role: 'member', enabled: true, presenceHosts: ['192.168.31.229'] },
+    ],
+  });
+  const baseMs = new Date(2026, 11, 7, 9, 0, 0).getTime();
+  const today = localDateKey(new Date(baseMs));
+  const state: any = {
+    lastMotionAt: baseMs,
+    lastCheckAt: baseMs,
+    lastEvent: null,
+    people: {
+      boss: { lastSeenAt: baseMs, lastGreetedAt: baseMs, lastGreetedDate: today, armed: false, presenceState: 'online', lastOnlineAt: baseMs, offlineSinceAt: 0 },
+      guodandan: { lastSeenAt: baseMs, lastGreetedAt: baseMs, lastGreetedDate: today, armed: false, presenceState: 'online', lastOnlineAt: baseMs, offlineSinceAt: 0 },
+    },
+  };
+
+  // Boss leaves home while guodandan remains online at home
+  const t1 = baseMs + 5 * 60_000;
+  const r1 = reconcilePersonPresence(cfg, state, { boss: false, guodandan: true }, t1);
+  assert.equal(r1.changed, true);
+  assert.deepEqual(r1.rearmedIds, []);
+  assert.equal(state.people.boss.presenceState, 'offline');
+  assert.equal(state.people.boss.offlineSinceAt, t1);
+  assert.equal(state.people.boss.armed, false);
+
+  // Brief 10-minute reconnect does NOT re-arm
+  const tShort = t1 + 10 * 60_000;
+  const rShort = reconcilePersonPresence(cfg, state, { boss: true, guodandan: true }, tShort);
+  assert.equal(rShort.rearmedIds.length, 0);
+  assert.equal(state.people.boss.armed, false);
+
+  // Leaves again and returns after >= 120 minutes -> boss re-arms independently while guodandan stays false
+  const tAwayStart = tShort + 60_000;
+  reconcilePersonPresence(cfg, state, { boss: false, guodandan: true }, tAwayStart);
+  const tReturn = tAwayStart + 125 * 60_000;
+  const rReturn = reconcilePersonPresence(cfg, state, { boss: true, guodandan: true }, tReturn);
+  assert.deepEqual(rReturn.rearmedIds, ['boss']);
+  assert.equal(state.people.boss.armed, true);
+  assert.equal(state.people.guodandan.armed, false);
+  // Even if the living room is empty (globalAway), guodandan's phone is still online so only boss is eligible;
+  // and when the living room is busy (lastMotionAt = 2m ago), boss is still eligible via phone return.
+  assert.deepEqual(computeEligiblePeople(cfg, state, { boss: 1, guodandan: 1 }, new Date(tReturn)).map(p => [p.id, p.reason]), [['boss', 'away_return']]);
+  state.lastMotionAt = tReturn - 2 * 60_000;
+  const eligible = computeEligiblePeople(cfg, state, { boss: 1, guodandan: 1 }, new Date(tReturn));
+  assert.deepEqual(eligible.map(p => [p.id, p.reason]), [['boss', 'away_return']]);
+
+  // Plugin upsert-person preserves presenceHosts on partial toggle, scan-lan returns entries, and view has *Local fields
+  const home = makeTempDir('friday-cam-presence-plug-');
+  try {
+    const deps = {
+      homeDir: home,
+      execFileFn: (async () => ({
+        stdout: '192.168.31.182 dev enp1s0 lladdr 94:62:6d:2d:fc:dd REACHABLE\n',
+        stderr: '',
+      })) as any,
+    };
+    await runCamera('config', { op: 'upsert-camera', camera: { id: 'living-room', host: '192.0.2.56', password: 'dummy' } }, deps);
+    await runCamera('greeter', {
+      op: 'upsert-person',
+      person: { id: 'boss', name: '老板', role: 'owner', enabled: true, presenceHosts: ['192.168.31.182', '94:62:6d:2d:fc:dd'] },
+    }, deps);
+    const toggled = await runCamera('greeter', {
+      op: 'upsert-person',
+      person: { id: 'boss', enabled: true },
+    }, deps);
+    assert.equal(toggled.ok, true);
+    const bossView = (toggled.data as any).greeter.people.find((p: any) => p.id === 'boss');
+    assert.deepEqual(bossView.presenceHosts, ['192.168.31.182', '94:62:6d:2d:fc:dd']);
+    assert.equal(formatLocalTimestamp(0), null);
+    assert.equal((toggled.data as any).greeter.lastCheckAtLocal, null);
+
+    const scanRes = await runCamera('greeter', { op: 'scan-lan' }, deps);
+    assert.equal(scanRes.ok, true);
+    assert.equal((scanRes.data as any).neighbors.length, 1);
+    assert.equal((scanRes.data as any).neighbors[0].ip, '192.168.31.182');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

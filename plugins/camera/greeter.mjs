@@ -1,4 +1,6 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createSocket } from 'node:dgram';
+import { isIP } from 'node:net';
 import {
   chmodSync,
   existsSync,
@@ -10,6 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import {
   clampInt,
   ensurePrivateDir,
@@ -31,7 +34,7 @@ const DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1bet
 const FALLBACK_VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-4-hydrogen'];
 
 /**
- * @typedef {{ id: string; name: string; role: 'owner' | 'member'; enabled: boolean }} GreeterPerson
+ * @typedef {{ id: string; name: string; role: 'owner' | 'member'; enabled: boolean; presenceHosts?: string[] }} GreeterPerson
  * @typedef {{
  *   enabled: boolean;
  *   cameraId: string;
@@ -44,7 +47,15 @@ const FALLBACK_VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-
  *   cs80Enabled: boolean;
  *   people: GreeterPerson[];
  * }} GreeterConfig
- * @typedef {{ lastSeenAt: number; lastGreetedAt: number; lastGreetedDate: string; armed: boolean }} PersonGreeterState
+ * @typedef {{
+ *   lastSeenAt: number;
+ *   lastGreetedAt: number;
+ *   lastGreetedDate: string;
+ *   armed: boolean;
+ *   presenceState?: 'online' | 'offline' | 'unknown';
+ *   lastOnlineAt?: number;
+ *   offlineSinceAt?: number;
+ * }} PersonGreeterState
  * @typedef {{
  *   lastMotionAt: number;
  *   lastCheckAt: number;
@@ -91,6 +102,41 @@ export function normalizeHm(raw, fallback) {
   return `${String(h).padStart(2, '0')}:${String(mi).padStart(2, '0')}`;
 }
 
+const MAC_ADDR_RE = /^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
+
+/**
+ * Normalize optional phone IP/MAC bindings (`presenceHosts`) for a greeter person.
+ * @param {unknown} raw
+ * @returns {string[]}
+ */
+export function normalizePresenceHosts(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\s,，;；]+/)
+      : [];
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const s = String(item ?? '').trim();
+    if (!s) continue;
+    let normalized = '';
+    if (isIP(s) === 4) {
+      normalized = s;
+    } else if (MAC_ADDR_RE.test(s)) {
+      normalized = s.replace(/-/g, ':').toLowerCase();
+    } else {
+      continue;
+    }
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 /**
  * @param {unknown} raw
  * @returns {GreeterPerson}
@@ -104,7 +150,14 @@ export function normalizeGreeterPerson(raw) {
   const name = String(obj.name ?? id).trim().slice(0, 32) || id;
   const role = obj.role === 'owner' ? 'owner' : 'member';
   const enabled = obj.enabled !== false;
-  return { id, name, role, enabled };
+  const presenceHosts = normalizePresenceHosts(obj.presenceHosts);
+  return {
+    id,
+    name,
+    role,
+    enabled,
+    ...(presenceHosts.length > 0 ? { presenceHosts } : {}),
+  };
 }
 
 /**
@@ -150,6 +203,20 @@ export function normalizeGreeterConfig(raw) {
     cs80Enabled: obj.cs80Enabled !== undefined ? Boolean(obj.cs80Enabled) : DEFAULT_GREETER_CONFIG.cs80Enabled,
     people,
   };
+}
+
+/**
+ * Format local `YYYY-MM-DD HH:mm:ss` timestamp string (or null if empty).
+ * @param {number | null | undefined} ms
+ * @returns {string | null}
+ */
+export function formatLocalTimestamp(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = v => String(v).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 /**
@@ -199,11 +266,17 @@ export function loadGreeterState(pluginDataDir) {
   if (raw?.people && typeof raw.people === 'object') {
     for (const [id, st] of Object.entries(raw.people)) {
       if (!PERSON_ID_RE.test(id) || !st || typeof st !== 'object') continue;
+      const presenceState = st.presenceState === 'online' || st.presenceState === 'offline'
+        ? st.presenceState
+        : 'unknown';
       people[id] = {
         lastSeenAt: Number.isFinite(Number(st.lastSeenAt)) ? Number(st.lastSeenAt) : 0,
         lastGreetedAt: Number.isFinite(Number(st.lastGreetedAt)) ? Number(st.lastGreetedAt) : 0,
         lastGreetedDate: typeof st.lastGreetedDate === 'string' ? st.lastGreetedDate : '',
         armed: st.armed !== undefined ? Boolean(st.armed) : true,
+        presenceState,
+        lastOnlineAt: Number.isFinite(Number(st.lastOnlineAt)) ? Number(st.lastOnlineAt) : 0,
+        offlineSinceAt: Number.isFinite(Number(st.offlineSinceAt)) ? Number(st.offlineSinceAt) : 0,
       };
     }
   }
@@ -240,8 +313,21 @@ export function armPeopleOnGlobalAbsence(greeterCfg, state, nowMs = Date.now()) 
   }
   for (const p of greeterCfg.people) {
     if (!p.enabled) continue;
-    const prev = state.people[p.id] ?? { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
+    const prev = state.people[p.id] ?? {
+      lastSeenAt: 0,
+      lastGreetedAt: 0,
+      lastGreetedDate: '',
+      armed: true,
+      presenceState: 'unknown',
+      lastOnlineAt: 0,
+      offlineSinceAt: 0,
+    };
+    const hasPresenceHosts = normalizePresenceHosts(p.presenceHosts).length > 0;
+    if (hasPresenceHosts && prev.presenceState === 'online') {
+      continue;
+    }
     state.people[p.id] = {
+      ...prev,
       lastSeenAt: prev.lastSeenAt,
       lastGreetedAt: prev.lastGreetedAt,
       lastGreetedDate: prev.lastGreetedDate,
@@ -249,6 +335,206 @@ export function armPeopleOnGlobalAbsence(greeterCfg, state, nowMs = Date.now()) 
     };
   }
   return true;
+}
+
+const execFileAsync = promisify(execFile);
+const ONLINE_NEIGH_STATES = new Set(['REACHABLE', 'DELAY', 'PROBE']);
+
+/**
+ * Parse `ip neigh show` stdout lines into structured IPv4 LAN neighbor entries.
+ * @param {string} stdout
+ * @returns {Array<{ ip: string; mac: string; state: string; dev: string }>}
+ */
+export function parseIpNeighOutput(stdout) {
+  /** @type {Array<{ ip: string; mac: string; state: string; dev: string }>} */
+  const entries = [];
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tokens = line.split(/\s+/);
+    const ip = tokens[0] ?? '';
+    if (isIP(ip) !== 4) continue;
+    let mac = '';
+    let dev = '';
+    for (let i = 1; i < tokens.length - 1; i++) {
+      if (tokens[i] === 'lladdr' && MAC_ADDR_RE.test(tokens[i + 1] ?? '')) {
+        mac = tokens[i + 1].replace(/-/g, ':').toLowerCase();
+      } else if (tokens[i] === 'dev') {
+        dev = tokens[i + 1] ?? '';
+      }
+    }
+    const state = (tokens[tokens.length - 1] ?? '').toUpperCase();
+    if (state === 'FAILED' || state === 'INCOMPLETE') continue;
+    entries.push({ ip, mac, state, dev });
+  }
+  return entries;
+}
+
+/**
+ * Read current LAN IPv4 neighbor cache via `ip -4 neigh show`.
+ * @param {{ execFileFn?: typeof execFileAsync }} [deps]
+ * @returns {Promise<Array<{ ip: string; mac: string; state: string; dev: string }>>}
+ */
+export async function scanLanNeighbors(deps = {}) {
+  const runExec = deps.execFileFn ?? execFileAsync;
+  try {
+    const { stdout } = await runExec('ip', ['-4', 'neigh', 'show'], { timeout: 3000 });
+    return parseIpNeighOutput(String(stdout ?? ''));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Send an unprivileged UDP nudge + 1s ICMP ping to refresh kernel ARP/neighbor reachability.
+ * @param {string} ip
+ * @param {{ execFileFn?: typeof execFileAsync; udpNudgeFn?: (ip: string) => Promise<void> }} [deps]
+ * @returns {Promise<boolean>}
+ */
+async function probeIpv4Reachable(ip, deps = {}) {
+  const nudge = deps.udpNudgeFn ?? (async targetIp => {
+    await new Promise(resolveNudge => {
+      const sock = createSocket('udp4');
+      const timer = setTimeout(() => {
+        try { sock.close(); } catch { /* ignore */ }
+        resolveNudge();
+      }, 200);
+      sock.send(Buffer.alloc(1), 5353, targetIp, () => {
+        clearTimeout(timer);
+        try { sock.close(); } catch { /* ignore */ }
+        resolveNudge();
+      });
+    });
+  });
+  await nudge(ip).catch(() => {});
+
+  const runExec = deps.execFileFn ?? execFileAsync;
+  try {
+    await runExec('ping', ['-c', '1', '-W', '1', ip], { timeout: 1800 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Probe whether any bound IP/MAC in `presenceHosts` is currently online on the LAN.
+ * @param {string[]} presenceHosts
+ * @param {Array<{ ip: string; mac: string; state: string; dev: string }>} neighbors
+ * @param {{ execFileFn?: typeof execFileAsync; udpNudgeFn?: (ip: string) => Promise<void>; scanNeighborsFn?: () => Promise<Array<{ ip: string; mac: string; state: string; dev: string }>> }} [deps]
+ * @returns {Promise<{ online: boolean; matchedHost?: string }>}
+ */
+export async function probePersonPresence(presenceHosts, neighbors, deps = {}) {
+  const hosts = normalizePresenceHosts(presenceHosts);
+  if (hosts.length === 0) return { online: false };
+
+  /** @type {Array<{ host: string; ip: string }>} */
+  const targets = [];
+  for (const host of hosts) {
+    if (isIP(host) === 4) {
+      targets.push({ host, ip: host });
+    } else {
+      const matched = neighbors.find(n => n.mac === host);
+      if (matched?.ip) targets.push({ host, ip: matched.ip });
+    }
+  }
+  if (targets.length === 0) return { online: false };
+
+  for (const target of targets) {
+    const pingOk = await probeIpv4Reachable(target.ip, deps);
+    if (pingOk) return { online: true, matchedHost: target.host };
+  }
+
+  const freshNeighbors = deps.scanNeighborsFn
+    ? await deps.scanNeighborsFn()
+    : await scanLanNeighbors(deps);
+  for (const target of targets) {
+    const entry = freshNeighbors.find(
+      n => n.ip === target.ip || (n.mac && n.mac === target.host),
+    );
+    if (entry && ONLINE_NEIGH_STATES.has(entry.state)) {
+      return { online: true, matchedHost: target.host };
+    }
+  }
+  return { online: false };
+}
+
+/**
+ * Reconcile per-person LAN presence into `state.people`.
+ * When a bound phone stays offline for >= `awayResetMinutes` and later comes back online,
+ * re-arm only that person without waiting for the whole living room to become empty.
+ * @param {GreeterConfig} greeterCfg
+ * @param {GreeterState} state
+ * @param {Record<string, boolean>} onlineByPersonId
+ * @param {number} [nowMs]
+ * @returns {{ changed: boolean; rearmedIds: string[] }}
+ */
+export function reconcilePersonPresence(greeterCfg, state, onlineByPersonId, nowMs = Date.now()) {
+  const awayMs = Math.max(5, Number(greeterCfg.awayResetMinutes ?? 120)) * 60_000;
+  let changed = false;
+  /** @type {string[]} */
+  const rearmedIds = [];
+
+  for (const person of greeterCfg.people) {
+    if (!person.enabled) continue;
+    const hosts = normalizePresenceHosts(person.presenceHosts);
+    if (hosts.length === 0) continue;
+    if (!(person.id in onlineByPersonId)) continue;
+
+    const isOnline = Boolean(onlineByPersonId[person.id]);
+    const prev = state.people[person.id] ?? {
+      lastSeenAt: 0,
+      lastGreetedAt: 0,
+      lastGreetedDate: '',
+      armed: true,
+      presenceState: 'unknown',
+      lastOnlineAt: 0,
+      offlineSinceAt: 0,
+    };
+
+    if (isOnline) {
+      const wasAwayLongEnough = prev.offlineSinceAt && prev.offlineSinceAt > 0
+        ? nowMs - prev.offlineSinceAt >= awayMs
+        : false;
+      const nextArmed = wasAwayLongEnough ? true : prev.armed;
+      if (wasAwayLongEnough && !prev.armed) {
+        rearmedIds.push(person.id);
+      }
+      if (
+        prev.presenceState !== 'online'
+        || prev.offlineSinceAt !== 0
+        || prev.armed !== nextArmed
+        || nowMs - (prev.lastOnlineAt ?? 0) >= 60_000
+      ) {
+        changed = true;
+      }
+      state.people[person.id] = {
+        ...prev,
+        armed: nextArmed,
+        presenceState: 'online',
+        lastOnlineAt: nowMs,
+        offlineSinceAt: 0,
+      };
+    } else {
+      const hasKnownBaseline = prev.presenceState === 'online'
+        || (prev.lastOnlineAt ?? 0) > 0
+        || prev.lastSeenAt > 0
+        || prev.lastGreetedAt > 0;
+      const nextOfflineSince = (prev.offlineSinceAt ?? 0) > 0
+        ? prev.offlineSinceAt
+        : (hasKnownBaseline ? nowMs : 0);
+      if (prev.presenceState !== 'offline' || prev.offlineSinceAt !== nextOfflineSince) {
+        changed = true;
+      }
+      state.people[person.id] = {
+        ...prev,
+        presenceState: 'offline',
+        offlineSinceAt: nextOfflineSince,
+      };
+    }
+  }
+
+  return { changed, rearmedIds };
 }
 
 /**
@@ -274,9 +560,11 @@ export function computeEligiblePeople(greeterCfg, state, refCounts, nowDate = ne
     if ((refCounts[p.id] ?? 0) <= 0) continue;
     const ps = state.people[p.id] ?? { lastSeenAt: 0, lastGreetedAt: 0, lastGreetedDate: '', armed: true };
     const firstToday = ps.lastGreetedDate !== today;
+    const hasPresenceHosts = normalizePresenceHosts(p.presenceHosts).length > 0;
+    const allowGlobalAway = !(hasPresenceHosts && ps.presenceState === 'online');
     if (firstToday) {
       eligible.push({ ...p, reason: 'first_today' });
-    } else if (globalAway) {
+    } else if (globalAway && allowGlobalAway) {
       eligible.push({ ...p, reason: 'away_return' });
     } else if (ps.armed) {
       eligible.push({ ...p, reason: ps.lastGreetedDate === today ? 'away_return' : 'armed' });

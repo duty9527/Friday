@@ -111,6 +111,22 @@ export {
   type RouterTurnScope,
 };
 
+const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+/** Formats a human-readable local timestamp with weekday, day-period, and UTC offset for Router `CHAT` payloads. */
+export function formatRouterLocalTime(nowMs = Date.now()): string {
+  const d = new Date(nowMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const h = d.getHours();
+  const period = h < 5 ? '凌晨' : h < 12 ? '上午' : h < 14 ? '中午' : h < 18 ? '下午' : '晚上';
+  const weekday = WEEKDAY_ZH[d.getDay()] ?? '';
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const absMin = Math.abs(offsetMin);
+  const tz = `UTC${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(h)}:${pad(d.getMinutes())}:${pad(d.getSeconds())} (${weekday} ${period}, ${tz})`;
+}
+
 export interface FastpathTurnInput {
   channelId: string;
   senderId: string;
@@ -1058,6 +1074,7 @@ export class Coordinator {
                 activeRouter = memberRouter;
                 payload = JSON.stringify({
                   kind: 'CHAT',
+                  localTime: formatRouterLocalTime(),
                   message: promptMessage,
                   deliveryChannel,
                   ...buildVoiceTurnHint(this.home, deliveryChannel, MEMBER_ALLOWED_PLUGINS),
@@ -1114,6 +1131,7 @@ export class Coordinator {
                 const promptWorks = compactRouterChatWorks(knownWorks, deliveryChannel === 'xiaoai' ? 2 : 3);
                 payload = JSON.stringify({
                   kind: 'CHAT',
+                  localTime: formatRouterLocalTime(),
                   message: promptMessage,
                   deliveryChannel,
                   ...buildVoiceTurnHint(this.home, deliveryChannel),

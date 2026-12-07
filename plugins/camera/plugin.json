@@ -6,7 +6,7 @@
   "platforms": [
     "linux"
   ],
-  "promptHint": "本地监控摄像头：抓拍、AI看图、云台/预置位、隐私遮蔽、自动跟人、迎宾认人打招呼（老板/郭蛋蛋）、196本地4K录像与校时。",
+  "promptHint": "本地监控摄像头：抓拍、AI看图、云台转向/预置位（仅转向无光学变焦，presets: args.op=list|set|goto，set 传 name，可选 presetToken；goto 传 presetToken 或 name）、隐私遮蔽（privacy 必填 enabled: true|false）、自动跟人（track 必填 enabled: true|false）、迎宾认人打招呼（支持手机局域网在离家探测与多人物档案）、196本地4K录像与校时。",
   "description": "接入局域网 ONVIF/RTSP 摄像头（如 TP-LINK TL-IPC48AW），通过 196 本地 go2rtc 代理与 7×24 原片录像服务实现数据完全本地闭环：支持同源实时预览、高清抓拍（自动暂存供微信/Telegram 发图）、按需 AI 视觉分析、云台与预置位控制、物理隐私遮蔽与人形自动追踪、多人物视觉迎宾打招呼（老板/郭蛋蛋）、4K 原片时间轴回放/下载/锁定归档、无损片段导出与 ONVIF 本地校时。",
   "entry": "index.mjs",
   "actions": [
@@ -63,7 +63,7 @@
     {
       "name": "ptz",
       "label": "云台方向控制",
-      "description": "通过本地 ONVIF 控制云台转动（direction: left|right|up|down|stop，speed: 0.1~1.0，durationMs: 100~2000）。",
+      "description": "通过本地 ONVIF 控制云台转向（direction: left|right|up|down|stop，speed: 0.1~1.0，durationMs: 100~2000）。注意：本设备仅支持云台转动和预置位，不支持光学变焦/拉近特写（zoom 恒为 0）。",
       "defaultArgs": {
         "direction": "stop"
       }
@@ -71,7 +71,7 @@
     {
       "name": "presets",
       "label": "云台预置位管理",
-      "description": "通过 ONVIF 列出（op=list）、跳转（op=goto, presetToken）或保存当前位置为预置位（op=save, name）。",
+      "description": "通过 ONVIF 管理指定摄像头的预置位（cameraId 可选）。op=list 列出，不传操作和预置位参数时默认列出；op=set 保存当前位置，须传 name，可带 presetToken 指定要更新的槽位，不传则由设备分配（固定槽位的设备请传编号）。如果固件截断编码后的名称，F.R.I.D.A.Y. 会保留完整名称用于列表和跳转；op=goto 跳转，传 presetToken 或精确且唯一的 name，两者都传时编号优先。兼容 op=save、args.action 作为 op 别名、token 作为 presetToken 别名。",
       "defaultArgs": {
         "op": "list"
       }
@@ -79,7 +79,7 @@
     {
       "name": "privacy",
       "label": "物理隐私遮蔽",
-      "description": "通过本地 SLP 控制摄像头物理藏镜/恢复（enabled: true 开启隐私遮蔽，false 恢复画面）。",
+      "description": "通过本地 SLP 控制摄像头物理藏镜/恢复（必须明确传入 enabled: true 开启隐私遮蔽，或 enabled: false 关闭遮蔽恢复画面）。",
       "defaultArgs": {
         "enabled": true
       }
@@ -87,7 +87,7 @@
     {
       "name": "track",
       "label": "人形自动追踪",
-      "description": "通过本地 SLP 开关摄像头端侧人形自动跟拍（enabled: true|false，peopleOnly: true 仅追人形）。",
+      "description": "通过本地 SLP 开关摄像头端侧人形自动跟拍（必须明确传入 enabled: true|false，peopleOnly: true 仅追人形）。",
       "defaultArgs": {
         "enabled": true,
         "peopleOnly": true
@@ -104,7 +104,7 @@
     {
       "name": "greeter",
       "label": "多人物迎宾认人",
-      "description": "管理认人迎宾配置、参考照录入与打招呼（op=status|config|upsert-person|remove-person|enroll-current|delete-ref|rearm|test；支持老板、郭蛋蛋等多人物档案，联动小爱音箱与 CS80 副屏）。",
+      "description": "管理认人迎宾配置、参考照录入与打招呼（op=status|config|upsert-person|remove-person|enroll-current|delete-ref|rearm|test|scan-lan；支持为每位成员绑定 presenceHosts 手机局域网 IP/MAC 以独立判定离家重连并自动 re-arm，联动小爱音箱与 CS80 副屏）。",
       "defaultArgs": {
         "op": "status"
       }
