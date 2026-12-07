@@ -47,6 +47,7 @@ export const SENSITIVE_EXPOSED_LABELS = Object.freeze([
 export const MALE_SHIRTLESS_LABEL = 'MALE_BREAST_EXPOSED';
 
 export const PRIVACY_GUARD_MODEL_URLS = Object.freeze([
+  'https://hf-mirror.com/zhangsongbo365/nudenet_onnx/resolve/main/320n.onnx',
   'https://raw.githubusercontent.com/notAI-tech/NudeNet/v3/nudenet/320n.onnx',
   'https://huggingface.co/zhangsongbo365/nudenet_onnx/resolve/main/320n.onnx',
 ]);
@@ -440,7 +441,7 @@ export async function ensurePrivacyGuardModel(pluginDataDir, deps = {}) {
   for (const url of urls) {
     const tmpPath = join(modelsDir, `.tmp-320n-${process.pid}-${Date.now()}.onnx`);
     try {
-      const res = await fetchFn(url, { signal: AbortSignal.timeout(45_000) });
+      const res = await fetchFn(url, { signal: AbortSignal.timeout(120_000) });
       if (!res.ok) {
         errors.push(`${url} -> HTTP ${res.status}`);
         continue;
