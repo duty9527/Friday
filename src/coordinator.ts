@@ -59,14 +59,19 @@ import {
   type AddTimerOptions,
 } from './orchestrator/timer-scheduler.js';
 import {
+  DEFAULT_RESUME_EXTEND_MS,
+  MIN_AUTO_EXTEND_LIMIT_MS,
   SourceChangedError,
   accrueTaskRun,
   dedupeAttachments,
   detectProviderFailureBreaker,
+  evaluateTaskBudgetTick,
   parseWorkerQuestion,
+  recordRunProgress,
   resolveExcludedFailures,
   resolveMessageAttachments,
   resolveTaskAttachments,
+  resolveWorkerTimeBudget,
   taskStatusNeedsNotice,
   unsettled,
   type ChatWork,
@@ -658,11 +663,12 @@ export class Coordinator {
     const turn = this.currentTurn;
     const originMessageId = (turn?.chatContext || turn?.activeReportTask?.originMessageId) ? context.message.id : undefined;
     const attachments = extra?.attachments ?? resolveMessageAttachments(this.store, context.message);
+    const budget = resolveWorkerTimeBudget(extra?.profile);
     const task = await this.submit(
       buildToolRequestId(turn, context.message.id, callId, 'work'),
       instruction,
       paths,
-      600_000,
+      budget.initialMs,
       {
         originMessageId,
         origin: context.deliveryOrigin ?? context.message.origin,
@@ -1842,9 +1848,11 @@ export class Coordinator {
                   this.store.operation(unknown);
                   return unknown;
                 });
+              recordRunProgress(run);
               run.reads.set(op.id, promise);
               void promise.then(result => {
                 accrueTaskRun(this.store, run);
+                recordRunProgress(run);
                 run.reads.delete(op.id);
                 if (this.valid(run)) run.completions.push(result);
               });
@@ -1860,6 +1868,7 @@ export class Coordinator {
         model: task.workerModel,
         ...(restoreCheckpoint ? { restore: restoreCheckpoint } : {}),
         nativeTool: event => {
+          recordRunProgress(run);
           const id = `${task.id}:${event.id}`;
           if (event.phase === 'start') {
             if (!this.valid(run)) throw new Error('Task is no longer active');
@@ -1883,6 +1892,9 @@ export class Coordinator {
           }
         },
         onEvent: event => {
+          if (event.kind !== 'retry_start' && event.kind !== 'retry_end') {
+            recordRunProgress(run);
+          }
           if (event.kind === 'tool_start' && (event.toolName === 'bash' || event.toolName === 'run_command') && event.id) {
             const matched = classifyBashCommandCs80Scene(extractBashCmd(event.data));
             if (matched) {
@@ -2141,6 +2153,7 @@ export class Coordinator {
           continue;
         }
 
+        run.deliveringReport = true;
         const taskOps = this.store.operations(task.id);
         const succeededOps = taskOps.filter(op => op.status === 'succeeded').length;
         const failedOps = taskOps.filter(op => op.status === 'failed' || op.status === 'unknown').length;
@@ -2314,6 +2327,7 @@ export class Coordinator {
           return;
         }
         if (delivered === undefined) {
+          run.deliveringReport = false;
           persistPartialReport(report);
           const pendingAttachments = run.pendingFollowupAttachments?.splice(0) ?? [];
           input = { kind: 'FOLLOWUP', ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}) };
@@ -2358,10 +2372,12 @@ export class Coordinator {
       throw new Error('Follow-ups require a queued or running task; submit a new task for terminal/paused results');
     }
     const added = this.store.addEvent(requestId, id, text);
-    if (added && task.limitMs >= 60_000 && task.limitMs < 1_200_000) {
+    const followupCapMs = resolveWorkerTimeBudget(task.profile).maxAutoLimitMs;
+    if (added && task.limitMs >= MIN_AUTO_EXTEND_LIMIT_MS && task.limitMs < followupCapMs) {
       const latest = this.store.get(id);
-      if (['queued', 'running'].includes(latest.status)) {
-        latest.limitMs = Math.min(1_200_000, latest.limitMs + 300_000);
+      const latestCapMs = resolveWorkerTimeBudget(latest.profile).maxAutoLimitMs;
+      if (['queued', 'running'].includes(latest.status) && latest.limitMs < latestCapMs) {
+        latest.limitMs = Math.min(latestCapMs, latest.limitMs + 300_000);
         this.store.save(latest);
       }
     }
@@ -2403,7 +2419,7 @@ export class Coordinator {
     return this.store.get(id);
   }
 
-  resume(id: string, extendMs = 600_000): Task {
+  resume(id: string, extendMs = DEFAULT_RESUME_EXTEND_MS): Task {
     if (this.closing) throw new Error('Service is shutting down');
     this.subconscious.arouse('Resume activity');
     const task = this.store.get(id);
@@ -2474,7 +2490,10 @@ export class Coordinator {
       replyText = undefined;
     }
     const current = this.store.get(run.id);
-    if (status === 'completed' && current.activeMs >= current.limitMs) {
+    const preserveFinishedReport = status === 'completed'
+      && report !== undefined
+      && current.limitMs >= MIN_AUTO_EXTEND_LIMIT_MS;
+    if (status === 'completed' && current.activeMs >= current.limitMs && !preserveFinishedReport) {
       status = 'paused';
       reason = '交付前已达到活跃执行时限；工作暂停';
       report = undefined;
@@ -2591,6 +2610,9 @@ export class Coordinator {
     const router = agent === this.router;
     if (!router) {
       accrueTaskRun(this.store, run);
+      const now = performance.now();
+      run.activeCallStartedAt = now;
+      run.lastProgressAt = now;
       run.activeCalls++;
     }
     const event = JSON.parse(input) as { kind?: string; report?: string };
@@ -2686,6 +2708,9 @@ export class Coordinator {
         run.trace = undefined;
         accrueTaskRun(this.store, run);
         run.activeCalls--;
+        if (run.activeCalls <= 0) {
+          run.activeCallStartedAt = undefined;
+        }
       }
     }
   }
@@ -2698,10 +2723,32 @@ export class Coordinator {
         this.stop(run.id, '检测到时钟或心跳缺口，无法证明活跃用时；工作暂停', 'paused');
         continue;
       }
-      const task = this.store.get(run.id);
-      if (task.status === 'running' && task.activeMs + (run.pendingActiveMs ?? 0) >= task.limitMs) {
+      const stallOverride = this.subconsciousRuntime?.workerStallTimeoutMs;
+      const budgetDecision = evaluateTaskBudgetTick(
+        this.store,
+        run,
+        performance.now(),
+        stallOverride !== undefined ? { stallTimeoutMs: stallOverride } : undefined,
+      );
+      if (budgetDecision.action === 'extended') {
+        this.store.notice(
+          run.id,
+          'budget_extended',
+          `检测到任务仍在持续推进，已自动续期至 ${Math.round(budgetDecision.nextLimitMs / 60_000)} 分钟（第 ${budgetDecision.extensions} 次自动续期，上限 ${Math.round(budgetDecision.maxAutoLimitMs / 60_000)} 分钟）`,
+        );
+      } else if (budgetDecision.action === 'pause_stall') {
         accrueTaskRun(this.store, run, true);
-        this.stop(task.id, '已达到活跃执行时限；工作暂停。需要继续时请重新提供输入', 'paused');
+        const stallLabel = budgetDecision.stallTimeoutMs >= 60_000
+          ? `${Math.round(budgetDecision.stallTimeoutMs / 60_000)} 分钟`
+          : `${Math.max(1, Math.round(budgetDecision.stallTimeoutMs / 1000))} 秒`;
+        this.stop(
+          run.id,
+          `任务长时间无进展（超过 ${stallLabel} 无新输出或工具活动）；工作暂停，可查看执行轨迹后决定是否续跑`,
+          'paused',
+        );
+      } else if (budgetDecision.action === 'pause_limit') {
+        accrueTaskRun(this.store, run, true);
+        this.stop(run.id, '已达到活跃执行时限；工作暂停。需要继续时请重新提供输入', 'paused');
       }
     }
     this.timers.tick();

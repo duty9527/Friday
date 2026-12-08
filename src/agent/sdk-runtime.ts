@@ -45,7 +45,7 @@ export interface AgentTool {
   execute(input: string, callId?: string): Promise<string>;
 }
 export interface AgentObservation {
-  kind: 'text_delta' | 'turn_start' | 'turn_end' | 'tool_start' | 'tool_end' | 'compaction_start' | 'compaction_end' | 'retry_start' | 'retry_end';
+  kind: 'activity' | 'text_delta' | 'turn_start' | 'turn_end' | 'tool_start' | 'tool_end' | 'compaction_start' | 'compaction_end' | 'retry_start' | 'retry_end';
   id?: string;
   parentId?: string;
   text?: string;
@@ -522,10 +522,21 @@ export class SdkAgent implements AgentPort {
               }
             : undefined,
         });
-      } else if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta') {
-        onEvent({ kind: 'text_delta', id: turn, text: event.assistantMessageEvent.delta });
+      } else if (event.type === 'message_update') {
+        if (event.assistantMessageEvent.type === 'text_delta') {
+          onEvent({ kind: 'text_delta', id: turn, text: event.assistantMessageEvent.delta });
+        } else if (
+          event.assistantMessageEvent.type === 'thinking_start'
+          || event.assistantMessageEvent.type === 'thinking_delta'
+          || event.assistantMessageEvent.type === 'toolcall_start'
+          || event.assistantMessageEvent.type === 'toolcall_delta'
+        ) {
+          onEvent({ kind: 'activity', id: turn });
+        }
       } else if (event.type === 'tool_execution_start') {
         onEvent({ kind: 'tool_start', id: event.toolCallId, parentId: turn, toolName: event.toolName, data: event.args });
+      } else if (event.type === 'tool_execution_update') {
+        onEvent({ kind: 'activity', id: event.toolCallId, parentId: turn, toolName: event.toolName });
       } else if (event.type === 'tool_execution_end') {
         onEvent({ kind: 'tool_end', id: event.toolCallId, parentId: turn, toolName: event.toolName, data: event.result, error: event.isError });
       } else if (event.type === 'compaction_start') {

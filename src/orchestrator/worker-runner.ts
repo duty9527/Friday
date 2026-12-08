@@ -21,6 +21,11 @@ export interface Run {
   lastWall: number;
   pendingActiveMs?: number;
   lastPersistedAt?: number;
+  activeCallStartedAt?: number;
+  lastProgressAt?: number;
+  progressCount?: number;
+  autoExtensions?: number;
+  deliveringReport?: boolean;
   trace?: PromptTrace;
   replyId?: string;
   wakeFollowup?: () => void;
@@ -63,6 +68,121 @@ export const unsettled = (op: Operation): boolean =>
 export const CLOCK_DRIFT_MAX_MS = 1_500;
 export const HEARTBEAT_STALL_MAX_MS = 15_000;
 export const TASK_ACTIVE_PERSIST_INTERVAL_MS = 2_500;
+export const MIN_AUTO_EXTEND_LIMIT_MS = 60_000;
+export const DEFAULT_RESUME_EXTEND_MS = 900_000;
+export const DEFAULT_WORKER_STALL_TIMEOUT_MS = 300_000;
+
+export interface WorkerTimeBudgetPolicy {
+  initialMs: number;
+  maxAutoLimitMs: number;
+  autoExtendStepMs: number;
+  stallTimeoutMs: number;
+}
+
+export type TaskBudgetDecision =
+  | { action: 'ok' }
+  | { action: 'extended'; nextLimitMs: number; maxAutoLimitMs: number; extensions: number }
+  | { action: 'pause_stall'; idleMs: number; stallTimeoutMs: number }
+  | { action: 'pause_limit' };
+
+/**
+ * Resolves tiered initial budget, automatic extension step/ceiling, and stall threshold
+ * according to Worker profile.
+ */
+export function resolveWorkerTimeBudget(profile?: WorkerProfile): WorkerTimeBudgetPolicy {
+  switch (profile) {
+    case 'coding':
+      return {
+        initialMs: 1_200_000,
+        maxAutoLimitMs: 2_700_000,
+        autoExtendStepMs: 600_000,
+        stallTimeoutMs: DEFAULT_WORKER_STALL_TIMEOUT_MS,
+      };
+    case 'research':
+    case 'review':
+      return {
+        initialMs: 900_000,
+        maxAutoLimitMs: 1_800_000,
+        autoExtendStepMs: 600_000,
+        stallTimeoutMs: DEFAULT_WORKER_STALL_TIMEOUT_MS,
+      };
+    case 'general':
+    default:
+      return {
+        initialMs: 600_000,
+        maxAutoLimitMs: 1_200_000,
+        autoExtendStepMs: 600_000,
+        stallTimeoutMs: DEFAULT_WORKER_STALL_TIMEOUT_MS,
+      };
+  }
+}
+
+/** Records forward progress for stall detection and progress-aware budget extension. */
+export function recordRunProgress(run: Run, now = performance.now()): void {
+  run.lastProgressAt = now;
+  run.progressCount = (run.progressCount ?? 0) + 1;
+}
+
+/**
+ * Evaluates a running Worker task's stall watchdog and active-time budget on each tick.
+ * Actively progressing tasks auto-extend up to their profile's hard cap; stalled tasks pause early.
+ */
+export function evaluateTaskBudgetTick(
+  store: Store,
+  run: Run,
+  now = performance.now(),
+  overrides?: { stallTimeoutMs?: number; minAutoExtendLimitMs?: number },
+): TaskBudgetDecision {
+  const task = store.get(run.id);
+  if (task.status !== 'running') return { action: 'ok' };
+
+  const policy = resolveWorkerTimeBudget(task.profile);
+  const minAutoLimit = overrides?.minAutoExtendLimitMs ?? MIN_AUTO_EXTEND_LIMIT_MS;
+  const stallTimeoutMs = overrides?.stallTimeoutMs ?? policy.stallTimeoutMs;
+  const isStandardTask = task.limitMs >= minAutoLimit;
+  const isActivelyWorking = run.activeCalls > 0 || run.reads.size > 0;
+
+  if (run.deliveringReport && isStandardTask) {
+    return { action: 'ok' };
+  }
+
+  if (isActivelyWorking && (isStandardTask || overrides?.stallTimeoutMs !== undefined)) {
+    const anchor = run.lastProgressAt ?? run.activeCallStartedAt ?? run.lastTick;
+    const idleMs = now - anchor;
+    if (idleMs >= stallTimeoutMs) {
+      return { action: 'pause_stall', idleMs, stallTimeoutMs };
+    }
+  }
+
+  const effectiveActiveMs = task.activeMs + (run.pendingActiveMs ?? 0);
+  if (effectiveActiveMs >= task.limitMs) {
+    const hasRecentProgress = (run.progressCount ?? 0) > 0
+      && run.lastProgressAt !== undefined
+      && (now - run.lastProgressAt) < stallTimeoutMs;
+    if (isStandardTask && task.limitMs < policy.maxAutoLimitMs && hasRecentProgress) {
+      accrueTaskRun(store, run, true);
+      const latest = store.get(run.id);
+      const nextLimitMs = Math.min(
+        policy.maxAutoLimitMs,
+        Math.max(latest.limitMs, Math.ceil(latest.activeMs)) + policy.autoExtendStepMs,
+      );
+      if (nextLimitMs > latest.limitMs) {
+        latest.limitMs = nextLimitMs;
+        store.save(latest);
+        run.autoExtensions = (run.autoExtensions ?? 0) + 1;
+        return {
+          action: 'extended',
+          nextLimitMs,
+          maxAutoLimitMs: policy.maxAutoLimitMs,
+          extensions: run.autoExtensions,
+        };
+      }
+    }
+    return { action: 'pause_limit' };
+  }
+
+  return { action: 'ok' };
+}
 
 export const taskStatusNeedsNotice = (status: TaskStatus): boolean =>
   ['paused', 'cancelled', 'failed'].includes(status);

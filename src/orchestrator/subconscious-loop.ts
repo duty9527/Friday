@@ -63,6 +63,7 @@ export interface SubconsciousRuntime {
   distillIdleMs?: number;
   distillCheckIntervalMs?: number;
   pluginAutoRefresh?: boolean;
+  workerStallTimeoutMs?: number;
 }
 
 export function isRunningUnderNodeTest(): boolean {

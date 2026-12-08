@@ -28,6 +28,7 @@ import {
   type BoundedCounterMap,
   type ChatRun,
 } from './chat-coalescer.js';
+import { DEFAULT_RESUME_EXTEND_MS } from './worker-runner.js';
 import {
   CHAT_MIN_RECURRING_LLM_INTERVAL_MS,
   CHAT_MIN_RECURRING_PLUGIN_INTERVAL_MS,
@@ -1135,7 +1136,7 @@ export function createRouterTools(
       if (turn?.chatContext || turn?.activeReportTask?.originMessageId) {
         host.store.conversation.link(context.message.id, selected.id);
       }
-      const task = host.resume(selected.id, integer(args.extendMs, 600_000, 100, 86_400_000));
+      const task = host.resume(selected.id, integer(args.extendMs, DEFAULT_RESUME_EXTEND_MS, 100, 86_400_000));
       context.revisions.set(task.id, task.revision);
       return JSON.stringify({ taskId: task.id, state: task.status, limitMs: task.limitMs, reason: task.reason });
     },

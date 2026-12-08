@@ -667,6 +667,7 @@ export class AgyAgentPort implements AgentPort {
     if (!turn) return;
 
     if (parsed.event === 'step_update' && parsed.step_update) {
+      this.emitSafe({ kind: 'activity' });
       const step = parsed.step_update;
       const stepIdx = typeof step.step_index === 'number' ? step.step_index : 0;
 

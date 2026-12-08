@@ -6,6 +6,7 @@ import lockfile from 'proper-lockfile';
 import { privateHome } from './files.js';
 import { realFactory, offlineFactory } from './agent.js';
 import { Coordinator } from './coordinator.js';
+import { DEFAULT_RESUME_EXTEND_MS } from './orchestrator/worker-runner.js';
 import { buildExecutionTraceBundle } from './execution-trace.js';
 import { buildMindmapSnapshot } from './mindmap-flow.js';
 import { listPluginViews, runPlugin } from './plugin.js';
@@ -274,7 +275,7 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
           }
           case 'followup': return coordinator.followup(text(command.taskId, 'taskId', 128), text(command.requestId, 'requestId', 128), text(command.text, 'text'));
           case 'stop': return coordinator.stop(text(command.taskId, 'taskId', 128));
-          case 'resume': return coordinator.resume(text(command.taskId, 'taskId', 128), integer(command.limitMs, 600_000, 100, 86_400_000));
+          case 'resume': return coordinator.resume(text(command.taskId, 'taskId', 128), integer(command.limitMs, DEFAULT_RESUME_EXTEND_MS, 100, 86_400_000));
           case 'timer-list': return store.listTimers();
           case 'timer-add': return coordinator.addTimer(
             text(command.name ?? (command.once || command.delayMs !== undefined ? '定时提醒' : '定时任务'), 'name', 120),
