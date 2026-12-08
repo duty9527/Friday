@@ -12,7 +12,13 @@ import { Coordinator } from '../src/coordinator.js';
 import { Executor } from '../src/executor.js';
 import { snapshot } from '../src/files.js';
 import { Store, type Operation } from '../src/store.js';
-import { nativeShellOperations, NativeCommandInterrupted, NativeCommandTimeoutError } from '../src/native-shell.js';
+import {
+  DEFAULT_NATIVE_COMMAND_TIMEOUT_SEC,
+  nativeShellOperations,
+  NativeCommandInterrupted,
+  NativeCommandSignalError,
+  NativeCommandTimeoutError,
+} from '../src/native-shell.js';
 
 // Local model fixture requests real SDK tools; no external provider or user filesystem is used.
 test('native SDK Worker searches, reads, writes, edits and runs foreground Bash in the actual cwd', { timeout: 20000 }, async () => {
@@ -189,13 +195,32 @@ test('recovery marks an unfinished native operation unknown even when its task w
 });
 
 
-test('native shell distinguishes explicit exit 255 from actual signal termination and timeout', async () => {
+test('native shell distinguishes explicit exit 255, signal termination, host abort, default timeout, and lingering stdio pipes', async () => {
+  assert.equal(DEFAULT_NATIVE_COMMAND_TIMEOUT_SEC, 180);
   const shell = nativeShellOperations();
   const settings = { onData: () => {}, env: { PATH: process.env.PATH } };
   assert.deepEqual(await shell.exec('exit 255', process.cwd(), settings), { exitCode: 255 });
   assert.deepEqual(await shell.exec('exit 1', process.cwd(), settings), { exitCode: 1 });
-  await assert.rejects(shell.exec('kill -TERM $$', process.cwd(), settings), NativeCommandInterrupted);
+  await assert.rejects(shell.exec('kill -TERM $$', process.cwd(), settings), NativeCommandSignalError);
   await assert.rejects(shell.exec('sleep 5', process.cwd(), { ...settings, timeout: 0.02 }), NativeCommandTimeoutError);
+
+  const ac = new AbortController();
+  const abortTimer = setTimeout(() => ac.abort(), 30);
+  await assert.rejects(shell.exec('sleep 5', process.cwd(), { ...settings, signal: ac.signal }), NativeCommandInterrupted);
+  clearTimeout(abortTimer);
+
+  const defaultTimeoutShell = nativeShellOperations({ defaultTimeoutSec: 0.05 });
+  await assert.rejects(defaultTimeoutShell.exec('sleep 5', process.cwd(), settings), NativeCommandTimeoutError);
+
+  const drainChunks: string[] = [];
+  const quickDrainShell = nativeShellOperations({ drainTimeoutMs: 120 });
+  const drainCmd = `${JSON.stringify(process.execPath)} -e 'require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{}, 400)"], { detached: true, stdio: ["ignore", 1, 2] }).unref()'`;
+  const drainResult = await quickDrainShell.exec(drainCmd, process.cwd(), {
+    ...settings,
+    onData: chunk => drainChunks.push(chunk.toString()),
+  });
+  assert.deepEqual(drainResult, { exitCode: 0 });
+  assert.match(drainChunks.join(''), /closed lingering stdio pipes/);
 });
 
 test('Coordinator lazy-starts Executor when nativeTools=true without idle child process', async () => {

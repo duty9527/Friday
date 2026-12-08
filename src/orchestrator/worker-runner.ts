@@ -65,8 +65,8 @@ export class SourceChangedError extends Error {}
 export const unsettled = (op: Operation): boolean =>
   ['requested', 'started', 'cancel_requested', 'unknown'].includes(op.status);
 
-export const CLOCK_DRIFT_MAX_MS = 1_500;
-export const HEARTBEAT_STALL_MAX_MS = 15_000;
+export const CLOCK_DRIFT_MAX_MS = 30_000;
+export const HEARTBEAT_STALL_MAX_MS = 60_000;
 export const TASK_ACTIVE_PERSIST_INTERVAL_MS = 2_500;
 export const MIN_AUTO_EXTEND_LIMIT_MS = 60_000;
 export const DEFAULT_RESUME_EXTEND_MS = 900_000;

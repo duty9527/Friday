@@ -36,11 +36,11 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-test('1. Clock drift vs event loop stall: 1600ms-5000ms stall without drift does not abort, 2000ms drift or >15s freeze triggers gap', async t => {
-  assert.equal(CHAT_CLOCK_DRIFT_MAX_MS, 1_500);
-  assert.equal(CHAT_HEARTBEAT_STALL_MAX_MS, 15_000);
-  assert.equal(WORKER_CLOCK_DRIFT_MAX_MS, 1_500);
-  assert.equal(WORKER_HEARTBEAT_STALL_MAX_MS, 15_000);
+test('1. Clock drift vs event loop stall: NTP step (5s) and 20s stall do not abort, >30s drift or >60s freeze triggers gap', async t => {
+  assert.equal(CHAT_CLOCK_DRIFT_MAX_MS, 30_000);
+  assert.equal(CHAT_HEARTBEAT_STALL_MAX_MS, 60_000);
+  assert.equal(WORKER_CLOCK_DRIFT_MAX_MS, 30_000);
+  assert.equal(WORKER_HEARTBEAT_STALL_MAX_MS, 60_000);
 
   let monoNow = 10_000;
   let wallNow = 1_700_000_000_000;
@@ -68,27 +68,33 @@ test('1. Clock drift vs event loop stall: 1600ms-5000ms stall without drift does
     mergeVersion: 0,
   };
 
-  // 3200ms synchronous event loop stall (within 1500..15000ms) with 0ms wall-clock drift -> accrues cleanly
-  monoNow += 3_200;
-  wallNow += 3_200;
+  // 20000ms synchronous event loop stall (within 60000ms) with 0ms wall-clock drift -> accrues cleanly
+  monoNow += 20_000;
+  wallNow += 20_000;
   accrueChatRun(chatRun);
   assert.equal(chatRun.controller.signal.aborted, false);
-  assert.equal(chatRun.clock!.activeMs, 3_200);
+  assert.equal(chatRun.clock!.activeMs, 20_000);
 
-  // 2000ms wall-clock jump (drift > 1500ms) -> aborts Router
+  // 5000ms NTP wall-clock step (within 30000ms tolerance) -> does NOT abort Router
+  monoNow += 200;
+  wallNow += 5_200;
+  accrueChatRun(chatRun);
+  assert.equal(chatRun.controller.signal.aborted, false);
+
+  // 32000ms wall-clock jump (drift > 30000ms) -> aborts Router
   monoNow += 400;
-  wallNow += 2_400;
+  wallNow += 32_400;
   accrueChatRun(chatRun);
   assert.equal(chatRun.controller.signal.aborted, true);
 
-  // Extreme >15s freeze even without wall-clock drift -> aborts Router
+  // Extreme >60s freeze even without wall-clock drift -> aborts Router
   const chatRunFreeze: ChatRun = {
     ...chatRun,
     controller: new AbortController(),
     clock: { lastTick: monoNow, lastWall: wallNow, activeMs: 0 },
   };
-  monoNow += 15_500;
-  wallNow += 15_500;
+  monoNow += 61_000;
+  wallNow += 61_000;
   accrueChatRun(chatRunFreeze);
   assert.equal(chatRunFreeze.controller.signal.aborted, true);
 
@@ -103,7 +109,7 @@ test('1. Clock drift vs event loop stall: 1600ms-5000ms stall without drift does
       fingerprint: 'fp1',
       prompt: 'test',
       files: [],
-      limitMs: 60_000,
+      limitMs: 600_000,
       activeMs: 0,
       status: 'running',
       revision: 0,
@@ -124,16 +130,22 @@ test('1. Clock drift vs event loop stall: 1600ms-5000ms stall without drift does
       lastWall: wallNow,
     };
 
-    // 4500ms synchronous block with matching wall clock -> accrues cleanly
-    monoNow += 4_500;
-    wallNow += 4_500;
+    // 20000ms synchronous block with matching wall clock -> accrues cleanly
+    monoNow += 20_000;
+    wallNow += 20_000;
     assert.equal(accrueTaskRun(store, run), true);
     assert.equal(run.clockUncertain, false);
-    assert.equal(store.get('t1').activeMs, 4_500);
+    assert.equal(store.get('t1').activeMs, 20_000);
 
-    // 2000ms wall-clock drift -> pauses / marks clockUncertain
+    // 5000ms NTP jump -> accrues cleanly without marking clockUncertain
     monoNow += 200;
-    wallNow += 2_200;
+    wallNow += 5_200;
+    assert.equal(accrueTaskRun(store, run), true);
+    assert.equal(run.clockUncertain, false);
+
+    // 32000ms wall-clock drift -> pauses / marks clockUncertain
+    monoNow += 200;
+    wallNow += 32_200;
     assert.equal(accrueTaskRun(store, run), false);
     assert.equal(run.clockUncertain, true);
   } finally {
