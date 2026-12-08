@@ -112,6 +112,7 @@ export async function handleAppleVoiceFastpath(request, context, runAction) {
   }
 
   if (intent.kind === 'play_sound') {
+    context?.emitAck?.(`好的，开始让${intent.target}响铃。`);
     const res = await runAction('play-sound', { device: intent.target }, context);
     return {
       handled: true,

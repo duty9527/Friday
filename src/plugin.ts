@@ -45,6 +45,7 @@ export interface PluginExecutionContext {
   env: Record<string, string | undefined>;
   signal: AbortSignal;
   getDecisionCredentials?: () => { apiKey: string; baseUrl?: string } | undefined;
+  emitAck?: (text: string) => void;
   callPlugin: (
     targetPlugin: string,
     action?: string,
@@ -458,6 +459,7 @@ function buildInProcessContext(
   contextOptions: {
     allowedPlugins?: ReadonlySet<string>;
     callDepth?: number;
+    emitAck?: (text: string) => void;
   } = {},
 ): PluginExecutionContext {
   const allowedPlugins = contextOptions.allowedPlugins;
@@ -468,6 +470,7 @@ function buildInProcessContext(
     dataDir: pluginDataDir,
     env: buildPluginEnv(homeDir, pluginDataDir),
     signal,
+    ...(contextOptions.emitAck ? { emitAck: contextOptions.emitAck } : {}),
     ...(manifest && isTrustedBuiltinVisionPlugin(manifest)
       ? { getDecisionCredentials: () => readHostDecisionCredentials(homeDir) }
       : {}),
@@ -795,10 +798,25 @@ export async function tryPluginVoiceFastpath(
     timeoutMs?: number;
     signal?: AbortSignal;
     allowedPlugins?: ReadonlySet<string> | readonly string[];
+    onAck?: (text: string) => void;
   },
 ): Promise<VoiceFastpathResult | undefined> {
   const resolvedHome = resolveFridayHome(homeDir);
   const timeoutMs = options?.timeoutMs ?? 10_000;
+  let ackSent = false;
+  const emitAck = options?.onAck
+    ? (ackText: string) => {
+        if (ackSent) return;
+        const clean = typeof ackText === 'string' ? ackText.trim() : '';
+        if (!clean) return;
+        ackSent = true;
+        try {
+          options.onAck!(clean);
+        } catch {
+          // Never fail plugin fastpath on ack emission error
+        }
+      }
+    : undefined;
   const effectiveAllowed = resolveEffectiveAllowedPlugins(
     request.allowedPlugins,
     options?.allowedPlugins,
@@ -823,6 +841,7 @@ export async function tryPluginVoiceFastpath(
           buildInProcessContext(resolvedHome, pluginDataDir, signal, timeoutMs, manifest, {
             ...(effectiveAllowed ? { allowedPlugins: effectiveAllowed } : {}),
             callDepth: 0,
+            ...(emitAck ? { emitAck } : {}),
           }),
         ),
       );

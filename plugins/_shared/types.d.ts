@@ -23,6 +23,7 @@ export interface PluginExecutionContext {
   env?: Record<string, string | undefined>;
   signal?: AbortSignal;
   getDecisionCredentials?: () => { apiKey: string; baseUrl?: string } | undefined;
+  emitAck?: (text: string) => void;
   callPlugin?: (
     targetPlugin: string,
     action?: string,

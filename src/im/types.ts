@@ -151,7 +151,10 @@ export interface ImGatewayContext {
   markTrustedWechatInbound(inbound: ImInboundMessage): void;
   markTrustedTelegramInbound?(inbound: ImInboundMessage, mentionExempt: boolean): void;
   scheduleChannelPoll(channelId: string, delayMs: number): void;
-  runVoiceFastpath(request: VoiceFastpathRequest): Promise<VoiceFastpathResult | undefined>;
+  runVoiceFastpath(
+    request: VoiceFastpathRequest,
+    options?: { onAck?: (text: string) => void },
+  ): Promise<VoiceFastpathResult | undefined>;
 }
 
 export interface ImChannelAdapter {

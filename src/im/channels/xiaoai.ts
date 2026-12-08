@@ -104,6 +104,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   private readonly fastpathSessions = new BoundedMap<string, FastpathSessionEntry>(128);
   private readonly fastpathExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly outboundChains = new Map<string, Promise<void>>();
+  private readonly pendingActionAcks = new Map<string, Promise<void>>();
   private readonly prewarmedTargets = new Set<string>();
   private readonly healthMeasureWatches = new Map<string, { sessionId: string; stop: () => void }>();
   private readonly announcedMeasureSessions = new BoundedMap<string, number>(64);
@@ -207,6 +208,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     this.fastpathExpiryTimers.clear();
     this.fastpathSessions.clear();
     this.outboundChains.clear();
+    this.pendingActionAcks.clear();
     this.prewarmedTargets.clear();
     await closeXiaoaiSshConnections().catch(() => {});
   }
@@ -248,7 +250,60 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     return entered;
   }
 
+  private resolveTargetKey(channel: ImChannelConfig, targetId?: string): { targetId: string; key: string } {
+    const sshTarget = resolveSshTarget(channel, targetId);
+    const resolvedTargetId = sshTarget?.id
+      ?? (targetId && targetId !== 'default' ? targetId.trim() : undefined)
+      ?? channel.defaultTarget?.trim()
+      ?? 'default';
+    return { targetId: resolvedTargetId, key: `${channel.id}:${resolvedTargetId}` };
+  }
+
+  enqueueActionAck(channelId: string, targetId: string | undefined, ackText: string): boolean {
+    if (this.ctx.isClosing()) return false;
+    let channel: ImChannelConfig;
+    try {
+      channel = this.ctx.coordinator.store.getImChannel(channelId);
+    } catch {
+      return false;
+    }
+    if (!channel.enabled || channel.platform !== 'xiaoai') return false;
+    const { targetId: resolvedTargetId, key } = this.resolveTargetKey(channel, targetId);
+    if (this.activeLiveCalls.has(key)) return false;
+    const cleanText = stripXiaoaiDialogDirective(ackText).text.trim();
+    if (!cleanText) return false;
+
+    const prev = this.pendingActionAcks.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        if (this.ctx.isClosing()) return;
+        try {
+          await sendXiaoaiSpeech(channel, cleanText, {
+            target: resolvedTargetId,
+            waitForCompletion: true,
+            ...this.deps,
+            shutdownSignal: this.ctx.shutdownSignal,
+          });
+        } catch {
+          // Non-fatal: pre-action ack failure must never block actual action execution or final response.
+        }
+      })
+      .finally(() => {
+        if (this.pendingActionAcks.get(key) === next) {
+          this.pendingActionAcks.delete(key);
+        }
+      });
+    this.pendingActionAcks.set(key, next);
+    return true;
+  }
+
   async send(channel: ImChannelConfig, text: string, options?: ImSendOptions): Promise<void> {
+    const { key } = this.resolveTargetKey(channel, options?.target);
+    const pendingAck = this.pendingActionAcks.get(key);
+    if (pendingAck) {
+      await pendingAck.catch(() => {});
+    }
     await sendXiaoaiSpeech(channel, text, {
       target: options?.target,
       replyToMessageId: options?.replyToMessageId,
@@ -1110,7 +1165,11 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     const startedAt = Date.now();
     let result: VoiceFastpathResult | undefined;
     try {
-      result = await this.ctx.runVoiceFastpath(request);
+      result = await this.ctx.runVoiceFastpath(request, {
+        onAck: ackText => {
+          this.enqueueActionAck(channel.id, targetId, ackText);
+        },
+      });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       console.warn(`[xiaoai-fastpath] ${channel.id}/${targetId}: ${msg}`);
@@ -1938,8 +1997,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       speakerLine,
       '回复要求：',
       '1. 始终严格使用标准自然的简体中文普通话口语回答，保持亲切轻快的年轻女声语感，语速平稳适中、吐字清晰，不要急促也不要带外语腔；无论听起来像什么语言、短句或含英文单词，都绝对禁止切换到英语、西班牙语等其他语种回复；通常 1 到 3 句话，不念 Markdown 符号、代码块、网址或多余客套。',
-      '2. 凡涉及控制智能家居（灯、空调、鱼缸灯、电视、体脂秤、牙刷、九号电动车、音乐播放、摄像头物理遮挡/云台/抓拍/迎宾等）、读写长期记忆、设置提醒、查天气、查状态或任何“为什么失败/没打招呼/去排查一下/看日志”的问题，都必须先调用 `run_friday_command` 工具并把用户的完整要求传入 `command`；操控电视（如影视仓、历史记录、按确认键）时务必在 `command` 中保留「电视」上下文，不要简化成模糊的「播放《……》」。',
-      '3. 绝对诚实铁律：未调用 `run_friday_command` 并收到明确返回前，严禁宣称操作已关闭/已切换/已执行，严禁编造“网络延迟/系统同步延迟”等借口，也严禁嘴上承诺“我立刻去核查日志”却不调用工具；若听到的内容像误识别或没听清，先用简短半句话确认再执行。当工具返回较长排查报告时，只用 1 到 2 句大白话总结核心原因与结论，严禁照念英文字段名（如 greetedToday、awayResetMinutes、lastMotionAt 等）或代码路径。',
+      '2. 凡涉及控制智能家居（灯、空调、鱼缸灯、电视、体脂秤、牙刷、九号电动车、音乐播放、摄像头物理遮挡/云台/抓拍/迎宾等）、读写长期记忆、设置提醒、查天气、查状态或任何“为什么失败/没打招呼/去排查一下/看日志”的问题，都必须先调用 `run_friday_command` 工具并把用户的完整要求传入 `command`；操控电视（如影视仓、历史记录、按确认键）时务必在 `command` 中保留「电视」上下文，不要简化成模糊的「播放《……》」。若本次操作属于设备控制、写入或耗时操作（如开关电视、灯、空调、鱼缸灯、拍照/转摄像头、找手机响铃、设提醒等），调用 `run_friday_command` 的同时先自然简短地口头应一声正在处理（如“好的，开始关闭电视”），绝对不要提前宣称已经完成；纯只读快速查询（如查电量、查温度、查状态）则等工具返回后直接报结果。',
+      '3. 绝对诚实铁律：未调用 `run_friday_command` 并收到明确返回前，严禁宣称操作已关闭/已切换/已执行，严禁编造“网络延迟/系统同步延迟”等借口，也严禁嘴上承诺“我立刻去核查日志”却不调用工具；工具返回后再简洁口头播报最终结果（如“电视已经关机”）；若听到的内容像误识别或没听清，先用简短半句话确认再执行。当工具返回较长排查报告时，只用 1 到 2 句大白话总结核心原因与结论，严禁照念英文字段名（如 greetedToday、awayResetMinutes、lastMotionAt 等）或代码路径。',
       '4. 进入通话的语音已通过本地声纹核验；若没听清或声音偏糊，请直接用简短中文回复一句“没听清，再说一遍”，切勿长时间静默不回；仅当明确是纯电视对白或旁人无关闲聊时才简短忽略，严禁切换外语追问。',
       '5. 当用户明确表示退下、挂断、结束通话、没事了、不用了、再见，或只说一句简短确认已说完时，简短告别后立即调用 `end_voice_call` 工具。',
       contextBlock,

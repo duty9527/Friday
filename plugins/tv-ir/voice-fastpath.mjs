@@ -615,6 +615,7 @@ export async function handleTvIrVoiceFastpath(request, context = {}, actionExecu
   // 4. Direct TV power on/off ("打开电视" / "关闭电视"): prefer tv-agent power when available, fallback to IR.
   const powerIntent = parseTvPowerPhrase(cleaned);
   if (powerIntent) {
+    safeContext.emitAck?.(powerIntent.state === 'on' ? '好的，开始打开电视。' : '好的，开始关闭电视。');
     const agentAttempt = await tryTvAgentPower(powerIntent.state, safeContext);
     if (agentAttempt.used) {
       const res = agentAttempt.result;

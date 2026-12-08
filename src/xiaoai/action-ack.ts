@@ -1,0 +1,170 @@
+const READ_ONLY_ACTIONS = new Set([
+  'status',
+  'list',
+  'dashboard',
+  'devices',
+  'keys',
+  'get',
+  'query',
+  'info',
+  'check',
+  'history',
+  'sessions',
+  'summary',
+  'trips',
+  'tracks',
+  'playlists',
+  'queue',
+  'state',
+  'monitor-status',
+  'measure-status',
+  'mesh',
+  'geek',
+  'features',
+  'noon',
+  'settle',
+  'remind',
+  'telemetry',
+  'patrol',
+  'scan-lan',
+]);
+
+const MUSIC_SILENT_ACTIONS = new Set(['resume', 'next', 'prev', 'volume', 'loop']);
+const CONFIG_READ_ONLY_KEYS = new Set(['action', 'dryRun', 'live', 'refresh', 'verbose']);
+
+function sanitizeSpokenAck(raw: string): string | undefined {
+  let cleaned = raw
+    .replace(/\[\[\s*(?:END|LISTEN|GOAL_MET:[^\]]*)\s*\]\]/gi, '')
+    .replace(/\[\s*(?:END|LISTEN)\s*\]/gi, '')
+    .replace(/[*`#~_>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length > 36) {
+    cleaned = cleaned.slice(0, 36).trim();
+  }
+  if (!/[。！？!?]$/.test(cleaned)) {
+    cleaned += '。';
+  }
+  return cleaned;
+}
+
+/**
+ * Determines whether a plugin invocation warrants a pre-action spoken confirmation on XiaoAI.
+ * Pure read-only fast queries and non-intrusive playback controls skip the pre-ack.
+ */
+export function shouldEmitVoiceActionAck(
+  plugin: string,
+  action: string,
+  args?: Record<string, unknown>,
+): boolean {
+  const p = plugin.trim().toLowerCase();
+  const a = action.trim().toLowerCase();
+  if (!p || !a) return false;
+
+  if (p === 'camera' && a === 'presets') {
+    const op = String(args?.op ?? args?.action ?? 'list').trim().toLowerCase();
+    return op !== 'list';
+  }
+  if (p === 'music' && MUSIC_SILENT_ACTIONS.has(a)) {
+    return false;
+  }
+  if (p === 'health-scale' && a === 'measure-start') {
+    return false;
+  }
+  if (p === 'laifen' && a === 'monitor-start') {
+    return false;
+  }
+  if (a === 'config') {
+    const keys = Object.keys(args ?? {}).filter(k => args?.[k] !== undefined && !CONFIG_READ_ONLY_KEYS.has(k));
+    return keys.length > 0;
+  }
+  if (READ_ONLY_ACTIONS.has(a)) {
+    return false;
+  }
+  return true;
+}
+
+function buildDefaultVoiceActionAck(
+  plugin: string,
+  action: string,
+  args?: Record<string, unknown>,
+): string {
+  const p = plugin.trim().toLowerCase();
+  const a = action.trim().toLowerCase();
+
+  if (p === 'tv-agent') {
+    if (a === 'power') {
+      const state = String(args?.state ?? '').trim().toLowerCase();
+      if (state === 'off') return '好的，开始关闭电视。';
+      if (state === 'on') return '好的，开始打开电视。';
+      return '好的，开始切换电视电源。';
+    }
+    if (a === 'volume') return '好的，正在调节电视音量。';
+    if (a === 'launch' || a === 'open') return '好的，开始打开电视应用。';
+    if (a === 'cast') return '好的，开始投屏到电视。';
+    return '好的，开始操作电视。';
+  }
+
+  if (p === 'tv-ir') {
+    if (a === 'press' && String(args?.key ?? '').trim().toLowerCase() === 'power') {
+      return '好的，开始开关电视。';
+    }
+    return '好的，开始遥控电视。';
+  }
+
+  if (p === 'miot') {
+    if (a === 'cook') return '好的，开始操作空气炸锅。';
+    if (a === 'scene') return '好的，开始执行场景。';
+    if (a === 'set' || a === 'action' || a === 'command') {
+      if (args?.power === false || args?.on === false) return '好的，开始关闭设备。';
+      if (args?.power === true || args?.on === true) return '好的，开始打开设备。';
+      return '好的，开始控制设备。';
+    }
+    return '好的，开始控制米家设备。';
+  }
+
+  if (p === 'netlea') {
+    if (args?.power === false || a === 'off') return '好的，开始关闭鱼缸灯。';
+    if (args?.power === true || a === 'on') return '好的，开始打开鱼缸灯。';
+    return '好的，正在调节鱼缸灯。';
+  }
+
+  if (p === 'camera') {
+    if (a === 'snapshot' || a === 'analyze') return '好的，马上拍一张看看。';
+    if (['ptz', 'move', 'preset', 'goto', 'presets'].includes(a)) return '好的，开始转动摄像头。';
+    if (a === 'privacy') return '好的，正在切换摄像头隐私遮挡。';
+    return '好的，开始操作摄像头。';
+  }
+
+  if (p === 'apple-devices') {
+    if (a === 'play-sound') return '好的，马上让设备响铃。';
+    if (a === 'locate') return '好的，正在定位设备。';
+  }
+
+  if (p === 'music') {
+    return '好的，开始为你处理音乐。';
+  }
+
+  return '好的，开始处理。';
+}
+
+/**
+ * Resolves the spoken pre-action confirmation text for a plugin call on XiaoAI,
+ * or returns `undefined` if the action should run silently until completion.
+ */
+export function resolveVoiceActionAckText(
+  plugin: string,
+  action: string,
+  args?: Record<string, unknown>,
+  customAck?: string,
+): string | undefined {
+  if (!shouldEmitVoiceActionAck(plugin, action, args)) {
+    return undefined;
+  }
+  if (typeof customAck === 'string' && customAck.trim()) {
+    const sanitized = sanitizeSpokenAck(customAck);
+    if (sanitized) return sanitized;
+  }
+  return buildDefaultVoiceActionAck(plugin, action, args);
+}

@@ -159,8 +159,9 @@ export class ImGateway {
         this.trustedTelegramRequests.set(inbound, mentionExempt);
       },
       scheduleChannelPoll: (channelId, delayMs) => this.scheduleChannelPoll(channelId, delayMs),
-      runVoiceFastpath: (request) => tryPluginVoiceFastpath(this.homeDir, request, {
+      runVoiceFastpath: (request, options) => tryPluginVoiceFastpath(this.homeDir, request, {
         signal: this.shutdownController.signal,
+        ...(options?.onAck ? { onAck: options.onAck } : {}),
       }),
     };
 
@@ -181,6 +182,15 @@ export class ImGateway {
 
   get xiaoaiDeps(): XiaoaiDeps | undefined {
     return this.xiaoaiAdapter.deps;
+  }
+
+  emitXiaoaiActionAck(origin: MessageOrigin | undefined, ackText: string): boolean {
+    if (origin?.channel !== 'xiaoai' || !origin.channelId) return false;
+    return this.xiaoaiAdapter.enqueueActionAck(
+      origin.channelId,
+      origin.conversationId ?? origin.senderId,
+      ackText,
+    );
   }
 
   set xiaoaiDeps(deps: XiaoaiDeps | undefined) {

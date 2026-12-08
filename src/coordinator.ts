@@ -523,6 +523,7 @@ export class Coordinator {
       removeTimer: id => this.removeTimer(id),
       resolveChannelOrigin: (channelSpec, deliverTarget) =>
         resolveStoreChannelOrigin(this.store, channelSpec, deliverTarget),
+      emitVoiceActionAck: (origin, ackText) => this.im.emitXiaoaiActionAck(origin, ackText),
     };
   }
 

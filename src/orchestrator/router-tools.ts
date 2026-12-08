@@ -38,6 +38,7 @@ import {
   type AddTimerOptions,
 } from './timer-scheduler.js';
 import { dedupeAttachments, resolveMessageAttachments, resolveTaskAttachments, type Run } from './worker-runner.js';
+import { resolveVoiceActionAckText } from '../xiaoai/action-ack.js';
 
 export const WORKER_PROFILES = new Set<WorkerProfile>(['general', 'coding', 'research', 'review']);
 export const MODEL_TIERS = new Set<ModelTier>(['fast', 'balanced', 'strong']);
@@ -77,6 +78,7 @@ export interface RouterTurnScope {
   reportTurnDispatched: boolean;
   reportTurnSentFile: boolean;
   reportTurnSavedMemory: boolean;
+  voiceAckEmitted?: boolean;
 }
 
 export function createRouterTurnScope(init?: Partial<RouterTurnScope>): RouterTurnScope {
@@ -223,7 +225,7 @@ export function parseStringArray(value: unknown, label: string, maxItems = 16, m
 export function buildRunPluginDescription(home: string, allowedPlugins?: ReadonlySet<string>): string {
   const MAX_DESC_LEN = 960;
   const TARGET_LEN = 920;
-  const prefix = 'List or run local Node script plugins. Input JSON {action?: "list"|"run", plugin?, pluginAction?, args?}. ';
+  const prefix = 'List or run local Node script plugins. Input JSON {action?: "list"|"run", plugin?, pluginAction?, args?, ack?}. ';
   const plugins = listPluginViews(home)
     .filter(p => p.enabled !== false && (!allowedPlugins || allowedPlugins.has(p.name)));
   if (!plugins.length) {
@@ -378,6 +380,7 @@ export interface RouterToolsHost {
   completeTimer?: (id: string, summary?: string) => import('../store.js').Timer;
   removeTimer: (id: string) => boolean;
   resolveChannelOrigin: (channelSpec: string, deliverTarget?: string) => MessageOrigin | undefined;
+  emitVoiceActionAck?: (origin: MessageOrigin | undefined, ackText: string) => boolean;
 }
 
 const ROUTE_TOOL_KINDS: Record<string, RouteKind> = {
@@ -1223,7 +1226,7 @@ export function createRouterTools(
     description: buildRunPluginDescription(host.home, allowedPlugins),
     execute: async input => {
       if (host.isClosing()) throw new Error('Service is shutting down');
-      const args = toolInput(input, ['action', 'plugin', 'pluginAction', 'args', 'summary']);
+      const args = toolInput(input, ['action', 'plugin', 'pluginAction', 'args', 'ack', 'summary']);
       const rawAction = args.action === undefined ? undefined : text(args.action, 'action', 64).trim();
       const hasPlugin = args.plugin !== undefined;
       let mode: 'list' | 'run';
@@ -1269,6 +1272,14 @@ export function createRouterTools(
       const signal = turn?.chatContext?.attemptController?.signal
         ?? turn?.chatContext?.controller.signal
         ?? turn?.reportChatContext?.controller.signal;
+      const currentOrigin = turn?.chatContext?.deliveryOrigin ?? turn?.chatContext?.message.origin;
+      if (currentOrigin?.channel === 'xiaoai' && turn && !turn.voiceAckEmitted) {
+        const customAck = args.ack === undefined ? undefined : text(args.ack, 'ack', 80);
+        const ackText = resolveVoiceActionAckText(pluginName, subAction, pluginArgs, customAck);
+        if (ackText && host.emitVoiceActionAck?.(currentOrigin, ackText)) {
+          turn.voiceAckEmitted = true;
+        }
+      }
       const result = await runPlugin(host.home, pluginName, subAction, pluginArgs, undefined, {
         signal,
         ...(allowedPlugins ? { allowedPlugins } : {}),

@@ -586,6 +586,9 @@ async function executeSingleIntent(intent, cfg, deps, runActionFn) {
 
   if (intent.kind === 'fryer_action') {
     const op = intent.action === 'start' ? 'resume' : intent.action;
+    if (intent.action !== 'status') {
+      deps?.emitAck?.('好的，开始操作空气炸锅。');
+    }
     const res = await runActionFn('cook', {
       device: intent.device,
       op,
@@ -619,6 +622,7 @@ async function executeSingleIntent(intent, cfg, deps, runActionFn) {
   }
 
   if (intent.kind === 'cook') {
+    deps?.emitAck?.('好的，开始操作空气炸锅。');
     const res = await runActionFn('cook', {
       device: intent.device,
       op: 'start',
@@ -670,6 +674,9 @@ async function executeSingleIntent(intent, cfg, deps, runActionFn) {
         // Fall through to direct set
       }
     }
+    deps?.emitAck?.(
+      intent.on === false ? '好的，开始关闭空调。' : intent.on === true ? '好的，开始打开空调。' : '好的，正在调节空调。',
+    );
     const res = await runActionFn('set', {
       ...setTargetArgs,
       ...(intent.on !== undefined ? { on: intent.on } : {}),
@@ -708,6 +715,7 @@ async function executeSingleIntent(intent, cfg, deps, runActionFn) {
         speech: candidates.length > 0 ? '所有匹配的灯都已设为保护设备，禁止批量控制。' : '未找到可控制的蓝牙灯设备。',
       };
     }
+    deps?.emitAck?.(intent.on ? '好的，开始开灯。' : '好的，开始关灯。');
     let okCount = 0;
     let failCount = 0;
     for (const d of targets) {
@@ -763,6 +771,10 @@ async function executeSingleIntent(intent, cfg, deps, runActionFn) {
   }
 
   if (intent.kind === 'set_power') {
+    const dev = intent.device ? String(intent.device).trim() : '设备';
+    deps?.emitAck?.(
+      intent.toggle ? `好的，开始切换${dev}。` : intent.on ? `好的，开始打开${dev}。` : `好的，开始关闭${dev}。`,
+    );
     const res = await runActionFn('set', {
       device: intent.device,
       ...(intent.toggle ? { toggle: true } : { on: Boolean(intent.on) }),
@@ -949,12 +961,23 @@ export async function handleMiotVoiceFastpath(request, context = {}, runActionFn
   let followUp = false;
   let nextPendingFryer;
   let clearSessionState = false;
+  let ackEmitted = false;
+  const intentContext = typeof context?.emitAck === 'function'
+    ? {
+        ...context,
+        emitAck: text => {
+          if (ackEmitted) return;
+          ackEmitted = true;
+          context.emitAck(text);
+        },
+      }
+    : context;
   for (const intent of intents) {
     try {
       const outcome = await executeSingleIntent(
         intent,
         { protectedDevices, customAliases },
-        context,
+        intentContext,
         runActionFn,
       );
       if (!outcome.ok) allOk = false;
