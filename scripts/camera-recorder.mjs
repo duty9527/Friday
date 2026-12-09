@@ -35,9 +35,23 @@ import {
   syncCameraTime,
   unsubscribePullPoint,
 } from '../plugins/camera/onvif.mjs';
-import { enforceDiskQuota, getStorageOverview } from '../plugins/camera/recordings.mjs';
+import {
+  deleteRawRecordingSegment,
+  enforceDiskQuota,
+  getStorageOverview,
+  scanCameraRecordings,
+  setSegmentLabel,
+} from '../plugins/camera/recordings.mjs';
 import { getDeviceFeatures } from '../plugins/camera/slp.mjs';
 import { evaluatePrivacyGuard } from '../plugins/camera/privacy-guard.mjs';
+import {
+  classifyVideoSegment,
+  ensurePersonDetectorModel,
+  getPersonDetectorModelInfo,
+  parseRawRelPathLocalMs,
+  recordPersonClassifierEvent,
+  runLocalPersonDetection,
+} from '../plugins/camera/person-classifier.mjs';
 
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
 const NTP_INTERVAL_MS = 6 * 3600 * 1000;
@@ -99,6 +113,13 @@ async function main() {
   let lastNtpSyncAt = 0;
   let lastQuotaCheckAt = 0;
   let lastCleanup = null;
+  /** @type {{ pendingBackfillCount: number; scanningRelPath: string | null; lastClassifiedAt: number | null; lastScanError: string | null }} */
+  const classifierStatus = {
+    pendingBackfillCount: 0,
+    scanningRelPath: null,
+    lastClassifiedAt: null,
+    lastScanError: null,
+  };
 
   /** @type {Map<string, {
    *   cam: ReturnType<typeof loadCameraConfig>['cameras'][number];
@@ -137,6 +158,11 @@ async function main() {
         lastCleanup,
         totalBytes: overview.totalBytes,
         cameras: camStates,
+        personClassifier: {
+          enabled: Boolean(cfg.personClassifier?.enabled),
+          modelReady: getPersonDetectorModelInfo(paths.pluginDataDir).modelReady,
+          ...classifierStatus,
+        },
       });
     } catch (err) {
       console.error('[camera-recorder] status write failed:', err);
@@ -531,6 +557,7 @@ async function main() {
         }
         const events = await pullMessages(cam, activePullUrl, { timeoutSec: 8, limit: 10 });
         if (events.hasActivity) {
+          markLiveOnvifMotionHint(cam.id);
           await handleGreeterTrigger('onvif');
         }
       } catch {
@@ -609,6 +636,439 @@ async function main() {
     void runPresenceProbe();
   }, 45_000);
   presenceTimer.unref?.();
+
+  // Loop D & E: Local YOLOv8n person detection (live motion-gated + offline high-recall backfill)
+  const LIVE_CHECK_RETENTION_MS = 45 * 60_000;
+  const BACKFILL_COOLDOWN_MS = 10 * 60_000;
+  const MODEL_RETRY_BACKOFF_MS = [60_000, 300_000, 900_000];
+  let modelDownloadPromise = null;
+  let modelDownloadBackoffIdx = 0;
+  let nextModelDownloadAt = 0;
+  let yoloMutex = Promise.resolve();
+  /** @type {Map<string, number>} */
+  const backfillCooldownUntil = new Map();
+
+  /** @type {Map<string, {
+   *   prevLumaGrid: Buffer | null;
+   *   lastYoloAt: number;
+   *   lastPersonLogAt: number;
+   *   onvifMotionHint: boolean;
+   *   checks: Array<{ at: number; hasPerson: boolean; score: number; count: number; ok: boolean }>;
+   *   skippedHighMotionAt: number[];
+   * }>} */
+  const liveObservers = new Map();
+
+  /** @param {string} camId */
+  function getOrCreateLiveObserver(camId) {
+    let obs = liveObservers.get(camId);
+    if (!obs) {
+      obs = {
+        prevLumaGrid: null,
+        lastYoloAt: 0,
+        lastPersonLogAt: 0,
+        onvifMotionHint: false,
+        checks: [],
+        skippedHighMotionAt: [],
+      };
+      liveObservers.set(camId, obs);
+    }
+    return obs;
+  }
+
+  /** @param {string} camId */
+  function markLiveOnvifMotionHint(camId) {
+    getOrCreateLiveObserver(camId).onvifMotionHint = true;
+  }
+
+  /**
+   * Serialize local ONNX CPU inference so live checks and offline backfill never contend on N3450.
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function withYoloLock(fn) {
+    const run = yoloMutex.then(fn, fn);
+    yoloMutex = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  async function ensurePersonModelBackground() {
+    if (stopping || !cfg.personClassifier?.enabled) return false;
+    if (getPersonDetectorModelInfo(paths.pluginDataDir).modelReady) return true;
+    const now = Date.now();
+    if (now < nextModelDownloadAt) return false;
+    if (!modelDownloadPromise) {
+      modelDownloadPromise = ensurePersonDetectorModel(paths.pluginDataDir)
+        .then(res => {
+          modelDownloadBackoffIdx = 0;
+          nextModelDownloadAt = 0;
+          classifierStatus.lastScanError = null;
+          console.log(
+            `[camera-classifier] YOLOv8n model ready (${(res.modelSizeBytes / (1024 * 1024)).toFixed(1)} MB${res.downloaded ? `, downloaded from ${res.sourceUrl}` : ''})`,
+          );
+          return true;
+        })
+        .catch(err => {
+          const waitMs = MODEL_RETRY_BACKOFF_MS[Math.min(modelDownloadBackoffIdx, MODEL_RETRY_BACKOFF_MS.length - 1)];
+          modelDownloadBackoffIdx += 1;
+          nextModelDownloadAt = Date.now() + waitMs;
+          classifierStatus.lastScanError = sanitizeCameraError(err, cfg.cameras);
+          console.warn(`[camera-classifier] model download failed, retrying in ${Math.round(waitMs / 1000)}s: ${classifierStatus.lastScanError}`);
+          return false;
+        })
+        .finally(() => {
+          modelDownloadPromise = null;
+        });
+    }
+    return await modelDownloadPromise;
+  }
+
+  /**
+   * Evaluate live YOLO observations over [segStartMs, segEndMs] with strict empty gating.
+   * @param {ReturnType<typeof getOrCreateLiveObserver> | undefined} obs
+   * @param {number | null} segStartMs
+   * @param {number} segEndMs
+   */
+  function evaluateLiveSegmentWindow(obs, segStartMs, segEndMs) {
+    if (!obs || !segStartMs || segEndMs <= segStartMs + 30_000) {
+      return { decision: /** @type {const} */ ('inconclusive'), maxScore: 0, personCount: 0 };
+    }
+    const winStart = segStartMs - 5_000;
+    const winEnd = segEndMs + 5_000;
+    const windowChecks = obs.checks.filter(c => c.at >= winStart && c.at <= winEnd);
+    const personHits = windowChecks.filter(c => c.ok && c.hasPerson);
+    if (personHits.length > 0) {
+      let maxScore = 0;
+      let personCount = 1;
+      for (const h of personHits) {
+        if (h.score > maxScore) maxScore = h.score;
+        if (h.count > personCount) personCount = h.count;
+      }
+      return { decision: /** @type {const} */ ('person'), maxScore, personCount };
+    }
+
+    // Strict anti-false-delete gate before trusting live observations to declare a segment empty
+    const hasFailedCheck = windowChecks.some(c => !c.ok);
+    const hasSkippedMotion = obs.skippedHighMotionAt.some(at => at >= winStart && at <= winEnd);
+    if (hasFailedCheck || hasSkippedMotion) {
+      return { decision: /** @type {const} */ ('inconclusive'), maxScore: 0, personCount: 0 };
+    }
+
+    const durationMs = segEndMs - segStartMs;
+    const minChecks = Math.max(10, Math.floor(durationMs / 60_000));
+    if (windowChecks.length < minChecks) {
+      return { decision: /** @type {const} */ ('inconclusive'), maxScore: 0, personCount: 0 };
+    }
+
+    const firstAt = windowChecks[0].at;
+    const lastAt = windowChecks[windowChecks.length - 1].at;
+    if (firstAt > segStartMs + 60_000 || lastAt < segEndMs - 60_000) {
+      return { decision: /** @type {const} */ ('inconclusive'), maxScore: 0, personCount: 0 };
+    }
+
+    let maxGap = 0;
+    let maxRawScore = 0;
+    for (let i = 0; i < windowChecks.length; i += 1) {
+      if (windowChecks[i].score > maxRawScore) maxRawScore = windowChecks[i].score;
+      if (i > 0) {
+        const gap = windowChecks[i].at - windowChecks[i - 1].at;
+        if (gap > maxGap) maxGap = gap;
+      }
+    }
+    if (maxGap > 75_000) {
+      return { decision: /** @type {const} */ ('inconclusive'), maxScore: maxRawScore, personCount: 0 };
+    }
+
+    return { decision: /** @type {const} */ ('empty'), maxScore: maxRawScore, personCount: 0 };
+  }
+
+  // Loop D: Live sub-stream motion-gated + periodic fallback YOLOv8n observation
+  void (async () => {
+    while (!stopping) {
+      const pcCfg = cfg.personClassifier;
+      const intervalMs = Math.max(2, Number(pcCfg?.liveSampleIntervalSec ?? 4)) * 1000;
+      if (!pcCfg?.enabled) {
+        await new Promise(r => setTimeout(r, 5_000));
+        continue;
+      }
+
+      const modelReady = await ensurePersonModelBackground();
+      if (!modelReady || stopping) {
+        await new Promise(r => setTimeout(r, 10_000));
+        continue;
+      }
+
+      for (const cam of cfg.cameras) {
+        if (stopping) break;
+        if (!cam.enabled || !cam.record) continue;
+        if (greeterBusy) continue;
+
+        const obs = getOrCreateLiveObserver(cam.id);
+        const nowMs = Date.now();
+        let isMotion = obs.onvifMotionHint;
+        const isFallbackDue = nowMs - obs.lastYoloAt >= Math.max(10, Number(pcCfg.fallbackYoloIntervalSec ?? 30)) * 1000;
+
+        try {
+          const res = await fetch(
+            `${cfg.go2rtcUrl}/api/frame.jpeg?src=${encodeURIComponent(`${cam.id}_sub`)}`,
+            { signal: AbortSignal.timeout(4000) },
+          );
+          if (!res.ok) continue;
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.length < 256) continue;
+
+          const grid = await computeLumaGridFromJpeg(buf);
+          const diff = obs.prevLumaGrid && grid ? computeGridDiff(obs.prevLumaGrid, grid) : 0;
+          if (grid) obs.prevLumaGrid = grid;
+          if (diff >= Number(pcCfg.motionDiffThreshold ?? 3.0)) {
+            isMotion = true;
+          }
+
+          if (isMotion || isFallbackDue) {
+            obs.onvifMotionHint = false;
+            try {
+              const det = await withYoloLock(() =>
+                runLocalPersonDetection(buf, pcCfg, paths.pluginDataDir),
+              );
+              const checkAt = Date.now();
+              obs.lastYoloAt = checkAt;
+              obs.checks.push({
+                at: checkAt,
+                hasPerson: det.hasPerson,
+                score: det.hasPerson ? det.maxScore : det.maxRawScore,
+                count: det.personCount,
+                ok: true,
+              });
+              if (det.hasPerson && checkAt - obs.lastPersonLogAt >= 60_000) {
+                obs.lastPersonLogAt = checkAt;
+                console.log(
+                  `[camera-classifier:${cam.id}] live person detected (count=${det.personCount}, score=${det.maxScore.toFixed(2)}, ${det.latencyMs}ms)`,
+                );
+              }
+            } catch {
+              const errAt = Date.now();
+              obs.checks.push({ at: errAt, hasPerson: false, score: 0, count: 0, ok: false });
+              if (isMotion) obs.skippedHighMotionAt.push(errAt);
+            }
+          }
+        } catch {
+          /* ignore transient hub grab errors */
+        }
+
+        const cutoff = Date.now() - LIVE_CHECK_RETENTION_MS;
+        if (obs.checks.length > 0 && obs.checks[0].at < cutoff) {
+          obs.checks = obs.checks.filter(c => c.at >= cutoff);
+        }
+        if (obs.skippedHighMotionAt.length > 0 && obs.skippedHighMotionAt[0] < cutoff) {
+          obs.skippedHighMotionAt = obs.skippedHighMotionAt.filter(at => at >= cutoff);
+        }
+      }
+
+      await new Promise(r => setTimeout(r, intervalMs));
+    }
+  })();
+
+  // Loop E: Serialized segment finalization & oldest-first historical backfill classification
+  void (async () => {
+    await new Promise(r => setTimeout(r, 8_000));
+    while (!stopping) {
+      const pcCfg = cfg.personClassifier;
+      if (!pcCfg?.enabled) {
+        classifierStatus.pendingBackfillCount = 0;
+        classifierStatus.scanningRelPath = null;
+        await new Promise(r => setTimeout(r, 15_000));
+        continue;
+      }
+
+      const modelReady = getPersonDetectorModelInfo(paths.pluginDataDir).modelReady;
+      const nowMs = Date.now();
+
+      /** @type {Array<{ camId: string; seg: ReturnType<typeof scanCameraRecordings>['raw'][number]; liveEval: ReturnType<typeof evaluateLiveSegmentWindow> }>} */
+      const liveReady = [];
+      /** @type {Array<{ camId: string; seg: ReturnType<typeof scanCameraRecordings>['raw'][number] }>} */
+      const backfillQueue = [];
+
+      for (const cam of cfg.cameras) {
+        if (!cam.enabled) continue;
+        try {
+          const scan = scanCameraRecordings(cfg.storageDir, cam.id, { nowMs });
+          const obs = liveObservers.get(cam.id);
+          for (const seg of scan.raw) {
+            if (seg.personLabel !== 'unknown') continue;
+            if (nowMs - seg.mtimeMs <= 120_000) continue;
+            const cooldownKey = `${cam.id}/${seg.relPath}`;
+            const until = backfillCooldownUntil.get(cooldownKey) ?? 0;
+            if (until > nowMs) continue;
+
+            const segStartMs = parseRawRelPathLocalMs(seg.relPath);
+            const liveEval = evaluateLiveSegmentWindow(obs, segStartMs, seg.mtimeMs);
+            if (liveEval.decision !== 'inconclusive') {
+              liveReady.push({ camId: cam.id, seg, liveEval });
+            } else if (pcCfg.backfillEnabled && modelReady) {
+              backfillQueue.push({ camId: cam.id, seg });
+            }
+          }
+        } catch {
+          /* ignore per-camera scan error */
+        }
+      }
+
+      // Oldest unclassified backfill segments first so quota never evicts older person clips prematurely
+      backfillQueue.sort((a, b) => a.seg.mtimeMs - b.seg.mtimeMs || a.seg.relPath.localeCompare(b.seg.relPath));
+      classifierStatus.pendingBackfillCount = liveReady.length + backfillQueue.length;
+
+      let processedOne = false;
+
+      if (liveReady.length > 0) {
+        const item = liveReady[0];
+        const { camId, seg, liveEval } = item;
+        const doneAt = Date.now();
+        try {
+          let deleted = false;
+          let freedBytes = 0;
+          if (liveEval.decision === 'person') {
+            setSegmentLabel(cfg.storageDir, camId, seg.relPath, {
+              label: 'person',
+              maxScore: liveEval.maxScore,
+              personCount: liveEval.personCount,
+              classifiedAt: doneAt,
+              source: 'live',
+            });
+            console.log(
+              `[camera-classifier:${camId}] ${seg.relPath} -> person (live, score=${liveEval.maxScore.toFixed(2)})`,
+            );
+          } else {
+            if (pcCfg.deleteEmpty) {
+              const del = deleteRawRecordingSegment(cfg.storageDir, camId, seg.relPath, { nowMs: doneAt });
+              deleted = del.deleted;
+              freedBytes = del.freedBytes;
+              console.log(
+                `[camera-classifier:${camId}] ${seg.relPath} -> empty (live, maxRaw=${liveEval.maxScore.toFixed(2)}), deleted freed ${(freedBytes / (1024 * 1024)).toFixed(1)} MB`,
+              );
+            } else {
+              setSegmentLabel(cfg.storageDir, camId, seg.relPath, {
+                label: 'empty',
+                maxScore: liveEval.maxScore,
+                personCount: 0,
+                classifiedAt: doneAt,
+                source: 'live',
+              });
+              console.log(
+                `[camera-classifier:${camId}] ${seg.relPath} -> empty (live, maxRaw=${liveEval.maxScore.toFixed(2)}, kept)`,
+              );
+            }
+          }
+          recordPersonClassifierEvent(paths.pluginDataDir, {
+            relPath: seg.relPath,
+            cameraId: camId,
+            label: liveEval.decision,
+            maxScore: liveEval.maxScore,
+            personCount: liveEval.personCount,
+            deleted,
+            freedBytes,
+            source: 'live',
+            at: doneAt,
+          });
+          classifierStatus.lastClassifiedAt = doneAt;
+          classifierStatus.lastScanError = null;
+          processedOne = true;
+        } catch (err) {
+          classifierStatus.lastScanError = sanitizeCameraError(err, cfg.cameras);
+          backfillCooldownUntil.set(`${camId}/${seg.relPath}`, Date.now() + BACKFILL_COOLDOWN_MS);
+        }
+      } else if (backfillQueue.length > 0 && modelReady) {
+        const item = backfillQueue[0];
+        const { camId, seg } = item;
+        classifierStatus.scanningRelPath = `${camId}/${seg.relPath}`;
+        writeStatus();
+        try {
+          const cls = await classifyVideoSegment(seg.fullPath, pcCfg, paths.pluginDataDir, {
+            detectPersonFn: async ({ jpegBytes, config, pluginDataDir }) =>
+              withYoloLock(() => runLocalPersonDetection(jpegBytes, config, pluginDataDir)),
+          });
+          const doneAt = Date.now();
+          let deleted = false;
+          let freedBytes = 0;
+
+          if (cls.label === 'person') {
+            setSegmentLabel(cfg.storageDir, camId, seg.relPath, {
+              label: 'person',
+              maxScore: cls.maxScore,
+              personCount: cls.personCount,
+              classifiedAt: doneAt,
+              source: `backfill:${cls.reason}`,
+            });
+            recordPersonClassifierEvent(paths.pluginDataDir, {
+              relPath: seg.relPath,
+              cameraId: camId,
+              label: 'person',
+              maxScore: cls.maxScore,
+              personCount: cls.personCount,
+              deleted: false,
+              source: `backfill:${cls.reason}`,
+              at: doneAt,
+              latencyMs: cls.latencyMs,
+            });
+            console.log(
+              `[camera-classifier:${camId}] ${seg.relPath} -> person (${cls.reason}, score=${cls.maxScore.toFixed(2)}, yolo=${cls.yoloFrames}, ${cls.latencyMs}ms)`,
+            );
+          } else if (cls.label === 'empty') {
+            if (pcCfg.deleteEmpty) {
+              const del = deleteRawRecordingSegment(cfg.storageDir, camId, seg.relPath, { nowMs: doneAt });
+              deleted = del.deleted;
+              freedBytes = del.freedBytes;
+              console.log(
+                `[camera-classifier:${camId}] ${seg.relPath} -> empty (yolo=${cls.yoloFrames}, maxRaw=${cls.maxRawScore.toFixed(2)}), deleted freed ${(freedBytes / (1024 * 1024)).toFixed(1)} MB (${cls.latencyMs}ms)`,
+              );
+            } else {
+              setSegmentLabel(cfg.storageDir, camId, seg.relPath, {
+                label: 'empty',
+                maxScore: cls.maxRawScore,
+                personCount: 0,
+                classifiedAt: doneAt,
+                source: `backfill:${cls.reason}`,
+              });
+              console.log(
+                `[camera-classifier:${camId}] ${seg.relPath} -> empty (yolo=${cls.yoloFrames}, maxRaw=${cls.maxRawScore.toFixed(2)}, kept)`,
+              );
+            }
+            recordPersonClassifierEvent(paths.pluginDataDir, {
+              relPath: seg.relPath,
+              cameraId: camId,
+              label: 'empty',
+              maxScore: cls.maxRawScore,
+              personCount: 0,
+              deleted,
+              freedBytes,
+              source: `backfill:${cls.reason}`,
+              at: doneAt,
+              latencyMs: cls.latencyMs,
+            });
+          } else {
+            backfillCooldownUntil.set(`${camId}/${seg.relPath}`, doneAt + BACKFILL_COOLDOWN_MS);
+            console.warn(
+              `[camera-classifier:${camId}] ${seg.relPath} -> unknown (${cls.reason}, sampled=${cls.sampledFrames}, yolo=${cls.yoloFrames}), kept safely`,
+            );
+          }
+
+          classifierStatus.lastClassifiedAt = doneAt;
+          classifierStatus.lastScanError = null;
+          processedOne = true;
+        } catch (err) {
+          classifierStatus.lastScanError = sanitizeCameraError(err, cfg.cameras);
+          backfillCooldownUntil.set(`${camId}/${seg.relPath}`, Date.now() + BACKFILL_COOLDOWN_MS);
+          console.warn(`[camera-classifier:${camId}] backfill error on ${seg.relPath}: ${classifierStatus.lastScanError}`);
+        } finally {
+          classifierStatus.scanningRelPath = null;
+        }
+      }
+
+      if (processedOne) {
+        writeStatus();
+      }
+      await new Promise(r => setTimeout(r, processedOne ? 1_500 : 15_000));
+    }
+  })();
 
   // Periodic maintenance: ensure date directories, check config reload, run disk quota
   const tickTimer = setInterval(() => {

@@ -6,8 +6,8 @@
   "platforms": [
     "linux"
   ],
-  "promptHint": "本地监控摄像头：抓拍、AI看图、云台转向/预置位（仅转向无光学变焦，presets: args.op=list|set|goto，set 传 name，可选 presetToken；goto 传 presetToken 或 name）、隐私遮蔽（privacy 必填 enabled: true|false）、自动跟人（track 必填 enabled: true|false）、迎宾认人打招呼（支持手机局域网在离家探测与多人物档案）、196本地4K录像与校时。",
-  "description": "接入局域网 ONVIF/RTSP 摄像头（如 TP-LINK TL-IPC48AW），通过 196 本地 go2rtc 代理与 7×24 原片录像服务实现数据完全本地闭环：支持同源实时预览、高清抓拍（自动暂存供微信/Telegram 发图）、按需 AI 视觉分析、云台与预置位控制、物理隐私遮蔽与人形自动追踪、多人物视觉迎宾打招呼（老板/郭蛋蛋）、4K 原片时间轴回放/下载/锁定归档、无损片段导出与 ONVIF 本地校时。",
+  "promptHint": "本地监控摄像头：抓拍、AI看图、云台转向/预置位（仅转向无光学变焦，presets: args.op=list|set|goto，set 传 name，可选 presetToken；goto 传 presetToken 或 name）、隐私遮蔽（privacy 必填 enabled: true|false）、自动跟人（track 必填 enabled: true|false）、本地YOLOv8n录像分片人物分类与无人清理（person-classifier）、迎宾认人打招呼（支持手机局域网在离家探测与多人物档案）、196本地4K录像与校时。",
+  "description": "接入局域网 ONVIF/RTSP 摄像头（如 TP-LINK TL-IPC48AW），通过 196 本地 go2rtc 代理与 7×24 原片录像服务实现数据完全本地闭环：支持同源实时预览、高清抓拍（自动暂存供微信/Telegram 发图）、按需 AI 视觉分析、云台与预置位控制、物理隐私遮蔽与人形自动追踪、本地 YOLOv8n 录像分片人物分类与无人片段自动清理、多人物视觉迎宾打招呼（老板/郭蛋蛋）、4K 原片时间轴回放/下载/锁定归档、无损片段导出与 ONVIF 本地校时。",
   "entry": "index.mjs",
   "actions": [
     "dashboard",
@@ -20,6 +20,7 @@
     "track",
     "features",
     "privacy-guard",
+    "person-classifier",
     "greeter",
     "recordings",
     "archive",
@@ -111,6 +112,14 @@
       }
     },
     {
+      "name": "person-classifier",
+      "label": "本地人物片段分类与清理",
+      "description": "在 196 本地用 YOLOv8n ONNX 对录像分片进行有人/无人分类并按策略自动清理无人物片段：op=status|config|download|test|scan-now（高召回防误删优先，默认阈值 0.30）。",
+      "defaultArgs": {
+        "op": "status"
+      }
+    },
+    {
       "name": "greeter",
       "label": "多人物迎宾认人",
       "description": "管理认人迎宾配置、参考照录入与打招呼（op=status|config|upsert-person|remove-person|enroll-current|delete-ref|rearm|test|scan-lan；支持为每位成员绑定 presenceHosts 手机局域网 IP/MAC 以独立判定离家重连并自动 re-arm，联动小爱音箱与 CS80 副屏）。",
@@ -121,7 +130,7 @@
     {
       "name": "recordings",
       "label": "查询本地原片录像",
-      "description": "按 cameraId、bucket（raw|saved）和 date（YYYY-MM-DD）列出保存在 196 本地磁盘的 4K 原片分片及签名播放/下载链接。",
+      "description": "按 cameraId、bucket（raw|saved）、date（YYYY-MM-DD）和 personFilter（all|person|empty|unknown）列出保存在 196 本地磁盘的 4K 原片分片及签名播放/下载链接。",
       "defaultArgs": {
         "bucket": "raw"
       }

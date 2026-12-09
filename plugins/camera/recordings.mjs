@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { readJsonSafe, writeJsonAtomic } from '../_shared/config-store.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +22,29 @@ export const RAW_FILE_RE = /^\d{2}-\d{2}-\d{2}\.mp4$/;
 export const RAW_REL_RE = /^\d{4}-\d{2}-\d{2}\/\d{2}-\d{2}-\d{2}\.mp4$/;
 export const SAVED_FILE_RE = /^[A-Za-z0-9._-]{1,120}\.mp4$/;
 export const CAM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const SEGMENT_LABELS_FILENAME = '.segment-labels.json';
+
+/**
+ * @typedef {'person' | 'empty' | 'unknown'} PersonSegmentLabel
+ */
+
+/**
+ * @typedef {{
+ *   label: PersonSegmentLabel;
+ *   maxScore: number | null;
+ *   personCount: number | null;
+ *   classifiedAt: number | null;
+ *   source: string | null;
+ * }} SegmentLabelEntry
+ */
+
+/**
+ * @typedef {{
+ *   version: number;
+ *   updatedAt: number;
+ *   segments: Record<string, SegmentLabelEntry>;
+ * }} SegmentLabelsDoc
+ */
 
 /**
  * @typedef {{
@@ -33,6 +57,11 @@ export const CAM_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
  *   mtimeMs: number;
  *   recordingActive: boolean;
  *   fullPath: string;
+ *   personLabel: PersonSegmentLabel;
+ *   personScore: number | null;
+ *   personCount: number | null;
+ *   classifiedAt: number | null;
+ *   classifySource: string | null;
  * }} RecordingSegment
  */
 
@@ -60,10 +89,201 @@ function readDirEntriesSafe(dirPath) {
 }
 
 /**
+ * Format local YYYY-MM-DD string.
+ * @param {number} nowMs
+ * @returns {string}
+ */
+function localDateStrFromMs(nowMs) {
+  const d = new Date(nowMs);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Resolve `.segment-labels.json` path for a camera.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @returns {string}
+ */
+export function resolveSegmentLabelsPath(storageDir, cameraId) {
+  if (!CAM_ID_RE.test(cameraId)) {
+    throw new Error(`Invalid cameraId: ${cameraId}`);
+  }
+  return join(resolve(storageDir, cameraId), SEGMENT_LABELS_FILENAME);
+}
+
+/**
+ * Normalize a single stored segment label entry.
+ * @param {unknown} raw
+ * @returns {SegmentLabelEntry | null}
+ */
+function normalizeSegmentLabelEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = /** @type {Record<string, any>} */ (raw);
+  const label = obj.label === 'person' || obj.label === 'empty' ? obj.label : 'unknown';
+  return {
+    label,
+    maxScore: Number.isFinite(Number(obj.maxScore)) ? Number(obj.maxScore) : null,
+    personCount: Number.isFinite(Number(obj.personCount)) ? Math.max(0, Math.trunc(Number(obj.personCount))) : null,
+    classifiedAt: Number.isFinite(Number(obj.classifiedAt)) ? Number(obj.classifiedAt) : null,
+    source: typeof obj.source === 'string' && obj.source.trim() ? obj.source.trim() : null,
+  };
+}
+
+/**
+ * Load `.segment-labels.json` safely for one camera.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @returns {SegmentLabelsDoc}
+ */
+export function loadSegmentLabels(storageDir, cameraId) {
+  const labelsPath = resolveSegmentLabelsPath(storageDir, cameraId);
+  const raw = readJsonSafe(labelsPath, /** @type {Record<string, any>} */ ({}));
+  /** @type {Record<string, SegmentLabelEntry>} */
+  const segments = {};
+  if (raw?.segments && typeof raw.segments === 'object') {
+    for (const [relPath, val] of Object.entries(raw.segments)) {
+      if (!RAW_REL_RE.test(relPath)) continue;
+      const normalized = normalizeSegmentLabelEntry(val);
+      if (normalized) segments[relPath] = normalized;
+    }
+  }
+  return {
+    version: 1,
+    updatedAt: Number.isFinite(Number(raw?.updatedAt)) ? Number(raw.updatedAt) : 0,
+    segments,
+  };
+}
+
+/**
+ * Atomically save `.segment-labels.json` for one camera.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {SegmentLabelsDoc} labelsDoc
+ */
+export function saveSegmentLabels(storageDir, cameraId, labelsDoc) {
+  const labelsPath = resolveSegmentLabelsPath(storageDir, cameraId);
+  writeJsonAtomic(
+    labelsPath,
+    {
+      version: 1,
+      updatedAt: Number.isFinite(labelsDoc?.updatedAt) ? labelsDoc.updatedAt : Date.now(),
+      segments: labelsDoc?.segments ?? {},
+    },
+    { mode: 0o640 },
+  );
+}
+
+/**
+ * Set or update one segment's classification label in `.segment-labels.json`.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {string} relPath
+ * @param {SegmentLabelEntry} entry
+ * @returns {SegmentLabelsDoc}
+ */
+export function setSegmentLabel(storageDir, cameraId, relPath, entry) {
+  if (!RAW_REL_RE.test(relPath)) {
+    throw new Error(`Invalid raw recording path: ${relPath}`);
+  }
+  const normalized = normalizeSegmentLabelEntry(entry) ?? {
+    label: 'unknown',
+    maxScore: null,
+    personCount: null,
+    classifiedAt: Date.now(),
+    source: null,
+  };
+  const doc = loadSegmentLabels(storageDir, cameraId);
+  doc.segments[relPath] = normalized;
+  doc.updatedAt = Date.now();
+  saveSegmentLabels(storageDir, cameraId, doc);
+  return doc;
+}
+
+/**
+ * Remove one or more segment label entries from `.segment-labels.json`.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {string[]} relPaths
+ * @returns {boolean}
+ */
+export function removeSegmentLabels(storageDir, cameraId, relPaths) {
+  if (!Array.isArray(relPaths) || relPaths.length === 0) return false;
+  const doc = loadSegmentLabels(storageDir, cameraId);
+  let changed = false;
+  for (const relPath of relPaths) {
+    if (Object.prototype.hasOwnProperty.call(doc.segments, relPath)) {
+      delete doc.segments[relPath];
+      changed = true;
+    }
+  }
+  if (changed) {
+    doc.updatedAt = Date.now();
+    saveSegmentLabels(storageDir, cameraId, doc);
+  }
+  return changed;
+}
+
+/**
+ * Safely delete an inactive `raw/` recording segment and prune its label entry.
+ * Refuses symlinks, non-regular files, path traversal, and files modified within `activeGraceMs`.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {string} relPath
+ * @param {{ nowMs?: number; activeGraceMs?: number }} [options]
+ * @returns {{ deleted: boolean; freedBytes: number; relPath: string }}
+ */
+export function deleteRawRecordingSegment(storageDir, cameraId, relPath, options = {}) {
+  if (!CAM_ID_RE.test(cameraId)) throw new Error(`Invalid cameraId: ${cameraId}`);
+  if (!RAW_REL_RE.test(relPath)) throw new Error(`Invalid raw recording path: ${relPath}`);
+
+  const nowMs = options.nowMs ?? Date.now();
+  const activeGraceMs = options.activeGraceMs ?? 120_000;
+  const rawRoot = resolve(storageDir, cameraId, 'raw');
+  const targetPath = resolve(rawRoot, relPath);
+  if (!isInside(rawRoot, targetPath) || !existsSync(targetPath)) {
+    throw new Error(`Raw recording not found: ${relPath}`);
+  }
+
+  const st = lstatSync(targetPath);
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`Refusing non-regular raw recording file: ${relPath}`);
+  }
+  if (nowMs - st.mtimeMs <= activeGraceMs) {
+    throw new Error(`Refusing to delete active or recently modified recording: ${relPath}`);
+  }
+
+  unlinkSync(targetPath);
+  const dateDir = resolve(targetPath, '..');
+  const dirName = basename(dateDir);
+  if (dirName !== localDateStrFromMs(nowMs) && dirName !== new Date(nowMs).toISOString().slice(0, 10)) {
+    try {
+      if (readdirSync(dateDir).length === 0) {
+        rmdirSync(dateDir);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  try {
+    removeSegmentLabels(storageDir, cameraId, [relPath]);
+  } catch {
+    /* ignore label cleanup failure */
+  }
+
+  return { deleted: true, freedBytes: st.size, relPath };
+}
+
+/**
  * Scan raw/ and saved/ recordings for one camera.
  * @param {string} storageDir
  * @param {string} cameraId
- * @param {{ nowMs?: number; activeGraceMs?: number; dateFilter?: string }} [options]
+ * @param {{
+ *   nowMs?: number;
+ *   activeGraceMs?: number;
+ *   dateFilter?: string;
+ *   personFilter?: 'all' | PersonSegmentLabel;
+ * }} [options]
  * @returns {{
  *   dates: string[];
  *   raw: RecordingSegment[];
@@ -72,6 +292,12 @@ function readDirEntriesSafe(dirPath) {
  *   savedBytes: number;
  *   totalBytes: number;
  *   segmentCount: number;
+ *   personCount: number;
+ *   emptyCount: number;
+ *   unclassifiedCount: number;
+ *   personBytes: number;
+ *   emptyBytes: number;
+ *   unclassifiedBytes: number;
  * }}
  */
 export function scanCameraRecordings(storageDir, cameraId, options = {}) {
@@ -83,10 +309,16 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
   const dateFilter = typeof options.dateFilter === 'string' && DATE_DIR_RE.test(options.dateFilter)
     ? options.dateFilter
     : '';
+  const personFilter = options.personFilter === 'person'
+    || options.personFilter === 'empty'
+    || options.personFilter === 'unknown'
+    ? options.personFilter
+    : 'all';
 
   const camRoot = resolve(storageDir, cameraId);
   const rawRoot = join(camRoot, 'raw');
   const savedRoot = join(camRoot, 'saved');
+  const labelsDoc = loadSegmentLabels(storageDir, cameraId);
 
   /** @type {string[]} */
   const dates = [];
@@ -96,6 +328,12 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
   const saved = [];
   let rawBytes = 0;
   let savedBytes = 0;
+  let personCount = 0;
+  let emptyCount = 0;
+  let unclassifiedCount = 0;
+  let personBytes = 0;
+  let emptyBytes = 0;
+  let unclassifiedBytes = 0;
 
   for (const dateEntry of readDirEntriesSafe(rawRoot)) {
     if (!dateEntry.isDirectory() || dateEntry.isSymbolicLink() || !DATE_DIR_RE.test(dateEntry.name)) {
@@ -117,17 +355,38 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
       }
       hasFiles = true;
       rawBytes += st.size;
-      if (!dateFilter || dateStr === dateFilter) {
+      const relPath = `${dateStr}/${fileEntry.name}`;
+      const meta = labelsDoc.segments[relPath];
+      const personLabel = meta?.label ?? 'unknown';
+      if (personLabel === 'person') {
+        personCount += 1;
+        personBytes += st.size;
+      } else if (personLabel === 'empty') {
+        emptyCount += 1;
+        emptyBytes += st.size;
+      } else {
+        unclassifiedCount += 1;
+        unclassifiedBytes += st.size;
+      }
+
+      const matchesDate = !dateFilter || dateStr === dateFilter;
+      const matchesPerson = personFilter === 'all' || personLabel === personFilter;
+      if (matchesDate && matchesPerson) {
         raw.push({
           cameraId,
           bucket: 'raw',
-          relPath: `${dateStr}/${fileEntry.name}`,
+          relPath,
           date: dateStr,
           filename: fileEntry.name,
           sizeBytes: st.size,
           mtimeMs: st.mtimeMs,
           recordingActive: nowMs - st.mtimeMs <= activeGraceMs,
           fullPath,
+          personLabel,
+          personScore: meta?.maxScore ?? null,
+          personCount: meta?.personCount ?? null,
+          classifiedAt: meta?.classifiedAt ?? null,
+          classifySource: meta?.source ?? null,
         });
       }
     }
@@ -158,6 +417,11 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
       mtimeMs: st.mtimeMs,
       recordingActive: false,
       fullPath,
+      personLabel: 'unknown',
+      personScore: null,
+      personCount: null,
+      classifiedAt: null,
+      classifySource: null,
     });
   }
 
@@ -173,6 +437,12 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
     savedBytes,
     totalBytes: rawBytes + savedBytes,
     segmentCount: raw.length + saved.length,
+    personCount,
+    emptyCount,
+    unclassifiedCount,
+    personBytes,
+    emptyBytes,
+    unclassifiedBytes,
   };
 }
 
@@ -187,6 +457,12 @@ export function getStorageOverview(storageDir, options = {}) {
   let totalSavedBytes = 0;
   let rawCount = 0;
   let savedCount = 0;
+  let personCount = 0;
+  let emptyCount = 0;
+  let unclassifiedCount = 0;
+  let personBytes = 0;
+  let emptyBytes = 0;
+  let unclassifiedBytes = 0;
   /** @type {RecordingSegment[]} */
   const allRaw = [];
 
@@ -199,6 +475,12 @@ export function getStorageOverview(storageDir, options = {}) {
     totalSavedBytes += scan.savedBytes;
     rawCount += scan.raw.length;
     savedCount += scan.saved.length;
+    personCount += scan.personCount;
+    emptyCount += scan.emptyCount;
+    unclassifiedCount += scan.unclassifiedCount;
+    personBytes += scan.personBytes;
+    emptyBytes += scan.emptyBytes;
+    unclassifiedBytes += scan.unclassifiedBytes;
     allRaw.push(...scan.raw);
   }
 
@@ -223,6 +505,12 @@ export function getStorageOverview(storageDir, options = {}) {
     totalBytes: totalRawBytes + totalSavedBytes,
     rawCount,
     savedCount,
+    personCount,
+    emptyCount,
+    unclassifiedCount,
+    personBytes,
+    emptyBytes,
+    unclassifiedBytes,
     allRaw,
     fsFreeBytes,
     fsTotalBytes,
@@ -230,7 +518,19 @@ export function getStorageOverview(storageDir, options = {}) {
 }
 
 /**
- * Enforce disk quota by deleting oldest raw segments (never saved/) while skipping active files.
+ * Quota eviction priority: empty (0) -> unknown (1) -> person (2).
+ * @param {PersonSegmentLabel} label
+ * @returns {number}
+ */
+function quotaTierRank(label) {
+  if (label === 'empty') return 0;
+  if (label === 'unknown') return 1;
+  return 2;
+}
+
+/**
+ * Enforce disk quota by deleting raw segments (empty -> unknown -> person, oldest first per tier),
+ * never deleting saved/ or active files, and pruning stale `.segment-labels.json` entries.
  * @param {string} storageDir
  * @param {{
  *   maxStorageGb?: number;
@@ -251,17 +551,34 @@ export function enforceDiskQuota(storageDir, options = {}) {
   let currentTotal = overview.totalBytes;
   let currentFree = overview.fsFreeBytes;
 
-  // Oldest first by relPath (YYYY-MM-DD/HH-MM-SS.mp4), then mtimeMs
+  // Evict empty segments first, then unknown, then person (oldest first within each tier)
   const candidates = overview.allRaw
     .filter(seg => nowMs - seg.mtimeMs > activeGraceMs)
-    .sort((a, b) => a.mtimeMs - b.mtimeMs || a.relPath.localeCompare(b.relPath));
+    .sort((a, b) =>
+      (quotaTierRank(a.personLabel) - quotaTierRank(b.personLabel))
+      || (a.mtimeMs - b.mtimeMs)
+      || a.relPath.localeCompare(b.relPath),
+    );
 
   let deletedCount = 0;
   let freedBytes = 0;
   /** @type {string[]} */
   const deletedPaths = [];
   /** @type {Set<string>} */
+  const deletedKeySet = new Set();
+  /** @type {Set<string>} */
   const touchedDateDirs = new Set();
+  /** @type {Map<string, Set<string>>} */
+  const remainingByCam = new Map();
+
+  for (const seg of overview.allRaw) {
+    let set = remainingByCam.get(seg.cameraId);
+    if (!set) {
+      set = new Set();
+      remainingByCam.set(seg.cameraId, set);
+    }
+    set.add(seg.relPath);
+  }
 
   for (const seg of candidates) {
     const overQuota = currentTotal > maxBytes;
@@ -277,16 +594,48 @@ export function enforceDiskQuota(storageDir, options = {}) {
       currentTotal = Math.max(0, currentTotal - seg.sizeBytes);
       if (currentFree !== null) currentFree += seg.sizeBytes;
       deletedPaths.push(`${seg.cameraId}/raw/${seg.relPath}`);
+      deletedKeySet.add(`${seg.cameraId}\0${seg.relPath}`);
+      remainingByCam.get(seg.cameraId)?.delete(seg.relPath);
       touchedDateDirs.add(resolve(seg.fullPath, '..'));
     } catch {
       /* ignore file already removed */
     }
   }
 
+  // Prune deleted and stale entries from each camera's `.segment-labels.json`
+  const root = resolve(storageDir);
+  for (const camEntry of readDirEntriesSafe(root)) {
+    if (!camEntry.isDirectory() || camEntry.isSymbolicLink() || !CAM_ID_RE.test(camEntry.name)) {
+      continue;
+    }
+    const camId = camEntry.name;
+    try {
+      const labelsPath = resolveSegmentLabelsPath(root, camId);
+      if (!existsSync(labelsPath)) continue;
+      const doc = loadSegmentLabels(root, camId);
+      const validSet = remainingByCam.get(camId) ?? new Set();
+      let changed = false;
+      for (const relPath of Object.keys(doc.segments)) {
+        if (deletedKeySet.has(`${camId}\0${relPath}`) || !validSet.has(relPath)) {
+          delete doc.segments[relPath];
+          changed = true;
+        }
+      }
+      if (changed) {
+        doc.updatedAt = nowMs;
+        saveSegmentLabels(root, camId, doc);
+      }
+    } catch {
+      /* ignore label prune failures */
+    }
+  }
+
   // Remove empty date folders that are not today's date
-  const todayStr = new Date(nowMs).toISOString().slice(0, 10);
+  const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
+  const todayLocal = localDateStrFromMs(nowMs);
   for (const dirPath of touchedDateDirs) {
-    if (basename(dirPath) === todayStr) continue;
+    const dirName = basename(dirPath);
+    if (dirName === todayUtc || dirName === todayLocal) continue;
     try {
       if (readdirSync(dirPath).length === 0) {
         rmdirSync(dirPath);

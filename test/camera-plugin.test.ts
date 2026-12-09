@@ -27,9 +27,13 @@ import {
 } from '../plugins/camera/onvif.mjs';
 import {
   archiveRecording,
+  deleteRawRecordingSegment,
   deleteSavedRecording,
   enforceDiskQuota,
+  loadSegmentLabels,
+  saveSegmentLabels,
   scanCameraRecordings,
+  setSegmentLabel,
 } from '../plugins/camera/recordings.mjs';
 import {
   encodeSlpPassword,
@@ -61,6 +65,13 @@ import {
   normalizePrivacyGuardConfig,
   parseNudeNetOutput,
 } from '../plugins/camera/privacy-guard.mjs';
+import {
+  classifyVideoSegment,
+  ensurePersonDetectorModel,
+  normalizePersonClassifierConfig,
+  parseRawRelPathLocalMs,
+  parseYoloPersonOutput,
+} from '../plugins/camera/person-classifier.mjs';
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1268,5 +1279,290 @@ test('NudeNet local privacy guard: allows male shirtless, blocks sensitive expos
     assert.equal((cfgPg.data as any).privacyGuard.config.allowMaleShirtless, true);
   } finally {
     rmSync(guardHome, { recursive: true, force: true });
+  }
+});
+
+test('YOLOv8n person classifier: tensor parsing, high-recall boundary recheck, tiered quota, and plugin actions', async () => {
+  // 1. parseYoloPersonOutput handles [1, 84, N] and [1, N, 84], ignores non-person classes, runs NMS
+  const anchors = 3;
+  const stride = 84;
+  const cfTensor = new Float32Array(stride * anchors);
+  const setCf = (aIdx: number, box: [number, number, number, number], clsIdx: number, score: number) => {
+    cfTensor[0 * anchors + aIdx] = box[0];
+    cfTensor[1 * anchors + aIdx] = box[1];
+    cfTensor[2 * anchors + aIdx] = box[2];
+    cfTensor[3 * anchors + aIdx] = box[3];
+    cfTensor[(4 + clsIdx) * anchors + aIdx] = score;
+  };
+  setCf(0, [320, 320, 120, 220], 0, 0.72); // person
+  setCf(1, [324, 318, 118, 218], 0, 0.55); // duplicate person -> suppressed by NMS
+  setCf(2, [100, 100, 80, 80], 2, 0.95);   // car (class 2) -> ignored
+
+  const parsedCf = parseYoloPersonOutput(cfTensor, [1, 84, anchors], { threshold: 0.3 });
+  assert.equal(parsedCf.hasPerson, true);
+  assert.equal(parsedCf.personCount, 1);
+  assert.ok(Math.abs(parsedCf.maxScore - 0.72) < 1e-4);
+
+  const afTensor = new Float32Array(anchors * stride);
+  const setAf = (aIdx: number, box: [number, number, number, number], clsIdx: number, score: number) => {
+    afTensor[aIdx * stride + 0] = box[0];
+    afTensor[aIdx * stride + 1] = box[1];
+    afTensor[aIdx * stride + 2] = box[2];
+    afTensor[aIdx * stride + 3] = box[3];
+    afTensor[aIdx * stride + 4 + clsIdx] = score;
+  };
+  setAf(0, [100, 200, 60, 150], 0, 0.35);
+  setAf(1, [500, 220, 70, 160], 0, 0.61);
+  setAf(2, [300, 300, 50, 50], 0, 0.24); // below 0.30
+
+  const parsedAf = parseYoloPersonOutput(afTensor, [1, anchors, 84], { threshold: 0.3 });
+  assert.equal(parsedAf.hasPerson, true);
+  assert.equal(parsedAf.personCount, 2);
+  assert.ok(Math.abs(parsedAf.maxRawScore - 0.61) < 1e-4);
+
+  const parsedHighThresh = parseYoloPersonOutput(afTensor, [1, anchors, 84], { threshold: 0.8 });
+  assert.equal(parsedHighThresh.hasPerson, false);
+  assert.ok(Math.abs(parsedHighThresh.maxRawScore - 0.61) < 1e-4);
+
+  // 2. normalizePersonClassifierConfig & parseRawRelPathLocalMs
+  const defCfg = normalizePersonClassifierConfig({});
+  assert.equal(defCfg.enabled, true);
+  assert.equal(defCfg.threshold, 0.3);
+  assert.equal(defCfg.deleteEmpty, true);
+  assert.equal(defCfg.backfillEnabled, true);
+  assert.equal(normalizePersonClassifierConfig({ threshold: 0.01 }).threshold, 0.15);
+  assert.equal(normalizePersonClassifierConfig({ threshold: 1.9 }).threshold, 0.9);
+  assert.equal(normalizePersonClassifierConfig({ liveSampleIntervalSec: 0 }).liveSampleIntervalSec, 2);
+  assert.ok(Number.isFinite(parseRawRelPathLocalMs('2026-12-08/14-20-00.mp4')));
+  assert.equal(parseRawRelPathLocalMs('bad-path.mp4'), null);
+
+  // 3. classifyVideoSegment: early exit on hit, borderline ±5s recheck, empty, fail-safe unknown
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(300, 0x33), 0xff, 0xd9]);
+  const zeroGrid = Buffer.alloc(32 * 18, 100);
+  const pluginDataDir = makeTempDir('friday-cam-pc-data-');
+  try {
+    // 3a. Stationary scene (diff=0) caught by fallback YOLO check at 65s
+    let hitCalls = 0;
+    const hitRes = await classifyVideoSegment('/tmp/unused-hit.mp4', { threshold: 0.3, backfillSampleIntervalSec: 20 }, pluginDataDir, {
+      probeDurationFn: async () => 120,
+      extractFrameFn: async () => fakeJpeg,
+      computeLumaGridFn: async () => zeroGrid,
+      detectPersonFn: async () => {
+        // Return hit on 2nd YOLO call
+        hitCalls += 1;
+        return hitCalls >= 2
+          ? { hasPerson: true, personCount: 1, maxScore: 0.66, maxRawScore: 0.66 }
+          : { hasPerson: false, personCount: 0, maxScore: 0, maxRawScore: 0.05 };
+      },
+    });
+    assert.equal(hitRes.label, 'person');
+    assert.equal(hitRes.reason, 'detected');
+    assert.equal(hitRes.yoloFrames, 2);
+
+    // 3b. Borderline score (0.22 < 0.30) triggers ±5s recheck which catches person at +5s (0.44)
+    const seenOffsets: number[] = [];
+    const borderlineRes = await classifyVideoSegment('/tmp/unused-border.mp4', { threshold: 0.3, backfillSampleIntervalSec: 20 }, pluginDataDir, {
+      probeDurationFn: async () => 60,
+      extractFrameFn: async (_p, sec) => {
+        seenOffsets.push(sec);
+        return fakeJpeg;
+      },
+      computeLumaGridFn: async () => zeroGrid,
+      detectPersonFn: async () => {
+        const lastSec = seenOffsets[seenOffsets.length - 1] ?? 0;
+        if (lastSec === 3) return { hasPerson: false, personCount: 0, maxScore: 0, maxRawScore: 0.22 };
+        if (lastSec === 8) return { hasPerson: true, personCount: 1, maxScore: 0.44, maxRawScore: 0.44 };
+        return { hasPerson: false, personCount: 0, maxScore: 0, maxRawScore: 0.04 };
+      },
+    });
+    assert.equal(borderlineRes.label, 'person');
+    assert.equal(borderlineRes.reason, 'boundary_recheck');
+    assert.ok(seenOffsets.includes(8));
+
+    // 3c. Clean empty segment
+    const emptyRes = await classifyVideoSegment('/tmp/unused-empty.mp4', { threshold: 0.3, backfillSampleIntervalSec: 20 }, pluginDataDir, {
+      probeDurationFn: async () => 120,
+      extractFrameFn: async () => fakeJpeg,
+      computeLumaGridFn: async () => zeroGrid,
+      detectPersonFn: async () => ({ hasPerson: false, personCount: 0, maxScore: 0, maxRawScore: 0.08 }),
+    });
+    assert.equal(emptyRes.label, 'empty');
+    assert.equal(emptyRes.reason, 'no_person_detected');
+
+    // 3d. Inference failure -> fail-safe unknown (never empty)
+    const errRes = await classifyVideoSegment('/tmp/unused-err.mp4', { threshold: 0.3, backfillSampleIntervalSec: 20 }, pluginDataDir, {
+      probeDurationFn: async () => 120,
+      extractFrameFn: async () => fakeJpeg,
+      computeLumaGridFn: async () => zeroGrid,
+      detectPersonFn: async () => {
+        throw new Error('ORT failed');
+      },
+    });
+    assert.equal(errRes.label, 'unknown');
+    assert.equal(errRes.reason, 'inference_error');
+
+    // 3e. Insufficient frame extraction coverage -> fail-safe unknown
+    let countExtract = 0;
+    const lowCovRes = await classifyVideoSegment('/tmp/unused-cov.mp4', { threshold: 0.3, backfillSampleIntervalSec: 20 }, pluginDataDir, {
+      probeDurationFn: async () => 120,
+      extractFrameFn: async () => {
+        countExtract += 1;
+        return countExtract <= 2 ? fakeJpeg : null;
+      },
+      computeLumaGridFn: async () => zeroGrid,
+      detectPersonFn: async () => ({ hasPerson: false, personCount: 0, maxScore: 0, maxRawScore: 0.05 }),
+    });
+    assert.equal(lowCovRes.label, 'unknown');
+    assert.equal(lowCovRes.reason, 'insufficient_coverage');
+  } finally {
+    rmSync(pluginDataDir, { recursive: true, force: true });
+  }
+
+  // 4. Tiered enforceDiskQuota (empty -> unknown -> person) + deleteRawRecordingSegment safety + plugin actions
+  const home = makeTempDir('friday-cam-pc-e2e-');
+  const storageDir = join(home, 'recordings');
+  try {
+    const camId = 'living-room';
+    const rawOldDir = join(storageDir, camId, 'raw', '2026-12-07');
+    const rawNewDir = join(storageDir, camId, 'raw', '2026-12-08');
+    const savedDir = join(storageDir, camId, 'saved');
+    mkdirSync(rawOldDir, { recursive: true });
+    mkdirSync(rawNewDir, { recursive: true });
+    mkdirSync(savedDir, { recursive: true });
+
+    const nowMs = Date.UTC(2026, 11, 8, 12, 0, 0);
+    const oldSec = Math.floor((nowMs - 3600_000) / 1000);
+    const newerOldSec = Math.floor((nowMs - 1800_000) / 1000);
+    const activeSec = Math.floor((nowMs - 10_000) / 1000);
+
+    // Create 4 files of 600MB each? No, use maxStorageGb=1 and 600MB? Still big for disk; use 1MB?
+    // maxStorageGb clamps >= 1GB, OR lowDisk via statfsFn triggers eviction cleanly with small files!
+    const segPersonOld = join(rawOldDir, '01-00-00.mp4');
+    const segUnknownMid = join(rawOldDir, '02-00-00.mp4');
+    const segEmptyNewer = join(rawNewDir, '03-00-00.mp4');
+    const segActive = join(rawNewDir, '11-50-00.mp4');
+    const segSaved = join(savedDir, '20261207-010000-keep.mp4');
+
+    writeFileSync(segPersonOld, Buffer.alloc(1024 * 1024, 0x01));
+    writeFileSync(segUnknownMid, Buffer.alloc(1024 * 1024, 0x02));
+    writeFileSync(segEmptyNewer, Buffer.alloc(1024 * 1024, 0x03));
+    writeFileSync(segActive, Buffer.alloc(1024 * 1024, 0x04));
+    writeFileSync(segSaved, Buffer.alloc(1024 * 1024, 0x05));
+
+    utimesSync(segPersonOld, oldSec, oldSec);
+    utimesSync(segUnknownMid, newerOldSec, newerOldSec);
+    utimesSync(segEmptyNewer, newerOldSec, newerOldSec);
+    utimesSync(segActive, activeSec, activeSec);
+    utimesSync(segSaved, oldSec, oldSec);
+
+    setSegmentLabel(storageDir, camId, '2026-12-07/01-00-00.mp4', {
+      label: 'person', maxScore: 0.88, personCount: 1, classifiedAt: nowMs - 1000, source: 'live',
+    });
+    setSegmentLabel(storageDir, camId, '2026-12-08/03-00-00.mp4', {
+      label: 'empty', maxScore: 0.05, personCount: 0, classifiedAt: nowMs - 1000, source: 'live',
+    });
+    // Also inject a stale label entry that should be pruned by enforceDiskQuota
+    const preDoc = loadSegmentLabels(storageDir, camId);
+    preDoc.segments['2026-12-01/00-00-00.mp4'] = {
+      label: 'person', maxScore: 0.5, personCount: 1, classifiedAt: nowMs - 9000, source: 'live',
+    };
+    saveSegmentLabels(storageDir, camId, preDoc);
+
+    // Active segment cannot be deleted by deleteRawRecordingSegment
+    assert.throws(
+      () => deleteRawRecordingSegment(storageDir, camId, '2026-12-08/11-50-00.mp4', { nowMs }),
+      /active or recently modified/,
+    );
+
+    // lowDisk forces deleting 2 segments (1MB each to reach 10GB free from 10GB - 1.5MB)
+    const minFree10G = 10 * 1024 * 1024 * 1024;
+    const quotaRes = enforceDiskQuota(storageDir, {
+      maxStorageGb: 75,
+      minFreeGb: 10,
+      nowMs,
+      statfsFn: () => ({ bsize: 1024 * 1024, blocks: 20_000, bavail: Math.floor((minFree10G - 1.5 * 1024 * 1024) / (1024 * 1024)) }),
+    });
+    assert.equal(quotaRes.deletedCount, 2);
+    // Empty (even though newer) is deleted first, then unknown, while oldest person & saved remain!
+    assert.deepEqual(quotaRes.deletedPaths, [
+      'living-room/raw/2026-12-08/03-00-00.mp4',
+      'living-room/raw/2026-12-07/02-00-00.mp4',
+    ]);
+    assert.equal(existsSync(segPersonOld), true);
+    assert.equal(existsSync(segSaved), true);
+    assert.equal(existsSync(segActive), true);
+
+    const postDoc = loadSegmentLabels(storageDir, camId);
+    assert.equal(Boolean(postDoc.segments['2026-12-01/00-00-00.mp4']), false);
+    assert.equal(Boolean(postDoc.segments['2026-12-08/03-00-00.mp4']), false);
+    assert.equal(postDoc.segments['2026-12-07/01-00-00.mp4']?.label, 'person');
+
+    // 5. Plugin actions: config, download, test, scan-now, recordings personFilter, dashboard
+    const segScanEmpty = join(rawOldDir, '04-00-00.mp4');
+    writeFileSync(segScanEmpty, Buffer.alloc(4096, 0x06));
+    utimesSync(segScanEmpty, oldSec, oldSec);
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('yolov8n.onnx')) {
+        return new Response(Buffer.alloc(5_100_000, 0xaa), { status: 200 });
+      }
+      if (url.includes('/api/streams')) {
+        return new Response(JSON.stringify({ 'living-room_sub': {} }), { status: 200 });
+      }
+      if (url.includes('/api/frame.jpeg')) {
+        return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const deps = {
+      homeDir: home,
+      fetch: mockFetch,
+      nowFn: () => nowMs,
+      probeDurationFn: async () => 120,
+      extractFrameFn: async () => fakeJpeg,
+      computeLumaGridFn: async () => zeroGrid,
+      detectPersonFn: async () => ({ hasPerson: false, personCount: 0, maxScore: 0, maxRawScore: 0.06 }),
+    };
+
+    await runCamera('config', { op: 'set', storageDir }, deps);
+    await runCamera('config', { op: 'upsert-camera', camera: { id: camId, host: '192.0.2.56', password: 'dummy' } }, deps);
+
+    const dlRes = await runCamera('person-classifier', { op: 'download' }, deps);
+    assert.equal(dlRes.ok, true);
+    assert.equal((dlRes.data as any).modelReady, true);
+
+    const cfgRes = await runCamera('person-classifier', { op: 'config', threshold: 0.32, deleteEmpty: true }, deps);
+    assert.equal(cfgRes.ok, true);
+    assert.equal((cfgRes.data as any).personClassifier.config.threshold, 0.32);
+
+    const testRes = await runCamera('person-classifier', { op: 'test' }, {
+      ...deps,
+      detectPersonFn: async () => ({ hasPerson: true, personCount: 2, maxScore: 0.85, maxRawScore: 0.85 }),
+    });
+    assert.equal(testRes.ok, true);
+    assert.equal((testRes.data as any).hasPerson, true);
+    assert.equal((testRes.data as any).personCount, 2);
+
+    const scanNowRes = await runCamera('person-classifier', { op: 'scan-now', relPath: '2026-12-07/04-00-00.mp4' }, deps);
+    assert.equal(scanNowRes.ok, true);
+    assert.equal((scanNowRes.data as any).results[0]?.label, 'empty');
+    assert.equal((scanNowRes.data as any).results[0]?.deleted, true);
+    assert.equal(existsSync(segScanEmpty), false);
+
+    const recPersonOnly = await runCamera('recordings', { bucket: 'raw', personFilter: 'person' }, deps);
+    assert.equal(recPersonOnly.ok, true);
+    assert.equal((recPersonOnly.data as any).items.length, 1);
+    assert.equal((recPersonOnly.data as any).items[0].relPath, '2026-12-07/01-00-00.mp4');
+    assert.equal((recPersonOnly.data as any).items[0].personLabel, 'person');
+
+    const dash = await runCamera('dashboard', {}, deps);
+    assert.equal(dash.ok, true);
+    assert.equal((dash.data as any).personClassifier.personCount, 1);
+    assert.equal((dash.data as any).personClassifier.deletedEmptyCount, 1);
+    assert.equal((dash.data as any).storage.personCount, 1);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

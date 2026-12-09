@@ -66,6 +66,11 @@ interface RecordingItemView {
   sizeBytes: number;
   mtimeMs: number;
   recordingActive: boolean;
+  personLabel?: 'person' | 'empty' | 'unknown';
+  personScore?: number | null;
+  personCount?: number | null;
+  classifiedAt?: number | null;
+  classifySource?: string | null;
   playUrl: string;
   downloadUrl: string;
 }
@@ -148,6 +153,44 @@ interface PrivacyGuardView {
   lastLatencyMs: number;
 }
 
+interface PersonClassifierView {
+  config: {
+    enabled: boolean;
+    threshold: number;
+    deleteEmpty: boolean;
+    motionDiffThreshold: number;
+    liveSampleIntervalSec: number;
+    fallbackYoloIntervalSec: number;
+    backfillEnabled: boolean;
+    backfillSampleIntervalSec: number;
+  };
+  modelReady: boolean;
+  modelSizeBytes: number;
+  classifiedPersonCount: number;
+  classifiedEmptyCount: number;
+  deletedEmptyCount: number;
+  freedEmptyBytes: number;
+  lastRunAt: number | null;
+  lastRunAtLocal?: string | null;
+  lastLatencyMs: number;
+  lastResult?: {
+    relPath: string;
+    cameraId: string;
+    label: 'person' | 'empty' | 'unknown';
+    maxScore: number;
+    personCount: number;
+    deleted: boolean;
+    source: string;
+    at: number;
+  } | null;
+  personCount: number;
+  emptyCount: number;
+  unclassifiedCount: number;
+  personBytes: number;
+  emptyBytes: number;
+  unclassifiedBytes: number;
+}
+
 interface GreeterView {
   config: {
     enabled: boolean;
@@ -209,6 +252,7 @@ interface CameraDashboardPayload {
   presets?: PresetItemView[];
   features?: CameraFeaturesView | null;
   privacyGuard?: PrivacyGuardView | null;
+  personClassifier?: PersonClassifierView | null;
   greeter?: GreeterView | null;
   go2rtc: {
     running: boolean;
@@ -220,6 +264,14 @@ interface CameraDashboardPayload {
     updatedAt?: number;
     lastNtpSyncAt?: number | null;
     cameras?: Record<string, { active?: boolean; source?: string; restartCount?: number; lastError?: string | null }>;
+    personClassifier?: {
+      enabled?: boolean;
+      modelReady?: boolean;
+      pendingBackfillCount?: number;
+      scanningRelPath?: string | null;
+      lastClassifiedAt?: number | null;
+      lastScanError?: string | null;
+    } | null;
   } | null;
   storage: {
     storageDir: string;
@@ -233,6 +285,12 @@ interface CameraDashboardPayload {
     fsTotalBytes: number | null;
     rawCount: number;
     savedCount: number;
+    personCount?: number;
+    emptyCount?: number;
+    unclassifiedCount?: number;
+    personBytes?: number;
+    emptyBytes?: number;
+    unclassifiedBytes?: number;
   };
   streamUrls: {
     liveSubUrl: string;
@@ -378,6 +436,7 @@ export default function CameraSurface() {
 
   // Recordings state
   const [recBucket, setRecBucket] = useState<'raw' | 'saved'>('raw');
+  const [personFilter, setPersonFilter] = useState<'all' | 'person' | 'empty' | 'unknown'>('all');
   const [recDate, setRecDate] = useState('');
   const [recItems, setRecItems] = useState<RecordingItemView[]>([]);
   const [activeRec, setActiveRec] = useState<RecordingItemView | null>(null);
@@ -418,6 +477,12 @@ export default function CameraSurface() {
   const [pgThreshold, setPgThreshold] = useState('0.5');
   const [pgAllowMaleShirtless, setPgAllowMaleShirtless] = useState(true);
   const [pgFailClosed, setPgFailClosed] = useState(true);
+
+  // Local person classifier state (YOLOv8n)
+  const [pcEnabled, setPcEnabled] = useState(true);
+  const [pcThreshold, setPcThreshold] = useState('0.3');
+  const [pcDeleteEmpty, setPcDeleteEmpty] = useState(true);
+  const [pcBackfillEnabled, setPcBackfillEnabled] = useState(true);
 
   // Greeter state
   const [grEnabled, setGrEnabled] = useState(true);
@@ -492,6 +557,12 @@ export default function CameraSurface() {
           setPgAllowMaleShirtless(Boolean(d.privacyGuard.config.allowMaleShirtless));
           setPgFailClosed(Boolean(d.privacyGuard.config.failClosed));
         }
+        if (d.personClassifier?.config) {
+          setPcEnabled(Boolean(d.personClassifier.config.enabled));
+          setPcThreshold(String(d.personClassifier.config.threshold ?? 0.3));
+          setPcDeleteEmpty(Boolean(d.personClassifier.config.deleteEmpty));
+          setPcBackfillEnabled(Boolean(d.personClassifier.config.backfillEnabled));
+        }
         if (d.greeter?.config) {
           setGrEnabled(Boolean(d.greeter.config.enabled));
           setGrQuietStart(d.greeter.config.quietStart || '23:30');
@@ -559,7 +630,7 @@ export default function CameraSurface() {
           cameraId: targetCam,
           bucket,
           ...(bucket === 'raw' && date ? { date } : {}),
-          limit: 150,
+          limit: 200,
         });
         if (!mountedRef.current) return;
         if (res.ok && res.data) {
@@ -944,6 +1015,72 @@ export default function CameraSurface() {
     }
   };
 
+  const applyPersonClassifierPayload = (pc: PersonClassifierView | undefined) => {
+    if (!pc) return;
+    setData(prev => (prev ? { ...prev, personClassifier: pc } : prev));
+    setPcEnabled(Boolean(pc.config.enabled));
+    setPcThreshold(String(pc.config.threshold ?? 0.3));
+    setPcDeleteEmpty(Boolean(pc.config.deleteEmpty));
+    setPcBackfillEnabled(Boolean(pc.config.backfillEnabled));
+  };
+
+  const handleSavePersonClassifier = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyAction('pc:config');
+    try {
+      const th = Number(pcThreshold);
+      const res = await callCamera<{ personClassifier?: PersonClassifierView }>('person-classifier', {
+        op: 'config',
+        enabled: pcEnabled,
+        threshold: Number.isFinite(th) ? th : 0.3,
+        deleteEmpty: pcDeleteEmpty,
+        backfillEnabled: pcBackfillEnabled,
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyPersonClassifierPayload(res.data?.personClassifier);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleDownloadPersonModel = async () => {
+    setBusyAction('pc:download');
+    try {
+      const res = await callCamera<{ personClassifier?: PersonClassifierView }>('person-classifier', {
+        op: 'download',
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyPersonClassifierPayload(res.data?.personClassifier);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleTestPersonClassifier = async () => {
+    const camId = data?.selectedCamera?.id;
+    if (!camId) return;
+    setBusyAction('pc:test');
+    try {
+      const res = await callCamera<{ personClassifier?: PersonClassifierView }>('person-classifier', {
+        op: 'test',
+        cameraId: camId,
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyPersonClassifierPayload(res.data?.personClassifier);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
   const applyGreeterPayload = (g: GreeterView | undefined) => {
     if (!g) return;
     setData(prev => (prev ? { ...prev, greeter: g } : prev));
@@ -1220,16 +1357,32 @@ export default function CameraSurface() {
     () => (activeRec ? formatSegmentRange(activeRec, segmentSeconds) : null),
     [activeRec, segmentSeconds],
   );
+  const filteredRecItems = useMemo(() => {
+    if (recBucket !== 'raw' || personFilter === 'all') return recItems;
+    return recItems.filter(item => (item.personLabel ?? 'unknown') === personFilter);
+  }, [personFilter, recBucket, recItems]);
+  const recFilterCounts = useMemo(() => {
+    let person = 0;
+    let empty = 0;
+    let unknown = 0;
+    for (const item of recItems) {
+      const lbl = item.personLabel ?? 'unknown';
+      if (lbl === 'person') person += 1;
+      else if (lbl === 'empty') empty += 1;
+      else unknown += 1;
+    }
+    return { all: recItems.length, person, empty, unknown };
+  }, [recItems]);
   const timelineSlots = useMemo(
     () => buildTimelineSlots(recBucket === 'raw' ? recItems : [], segmentSeconds),
     [recBucket, recItems, segmentSeconds],
   );
   const activeRecIndex = useMemo(
-    () => (activeRec ? recItems.findIndex(i => i.bucket === activeRec.bucket && i.relPath === activeRec.relPath) : -1),
-    [activeRec, recItems],
+    () => (activeRec ? filteredRecItems.findIndex(i => i.bucket === activeRec.bucket && i.relPath === activeRec.relPath) : -1),
+    [activeRec, filteredRecItems],
   );
-  const earlierRec = activeRecIndex >= 0 && activeRecIndex + 1 < recItems.length ? recItems[activeRecIndex + 1]! : null;
-  const newerRec = activeRecIndex > 0 ? recItems[activeRecIndex - 1]! : null;
+  const earlierRec = activeRecIndex >= 0 && activeRecIndex + 1 < filteredRecItems.length ? filteredRecItems[activeRecIndex + 1]! : null;
+  const newerRec = activeRecIndex > 0 ? filteredRecItems[activeRecIndex - 1]! : null;
 
   useEffect(() => {
     if (liveMode !== 'snapshot' && currentLiveSrc) {
@@ -1783,12 +1936,20 @@ export default function CameraSurface() {
                   <>
                     <span className="truncate font-medium">{activeRecMeta.title}</span>
                     <span className="shrink-0 text-muted-foreground">{activeRecMeta.subtitle}</span>
-                    {activeRec.recordingActive && (
+                    {activeRec.recordingActive ? (
                       <Badge variant="default" className="shrink-0 gap-1 px-1.5 py-0 text-[10px]">
                         <span className="size-1.5 animate-pulse rounded-full bg-current" />
                         <span>录制中</span>
                       </Badge>
-                    )}
+                    ) : activeRec.bucket === 'raw' && activeRec.personLabel === 'person' ? (
+                      <Badge variant="default" className="shrink-0 bg-emerald-600 px-1.5 py-0 text-[10px] text-white">
+                        有人{activeRec.personScore ? ` ${Math.round(activeRec.personScore * 100)}%` : ''}
+                      </Badge>
+                    ) : activeRec.bucket === 'raw' && activeRec.personLabel === 'empty' ? (
+                      <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                        无人
+                      </Badge>
+                    ) : null}
                   </>
                 ) : (
                   <span className="font-medium">196 本地 4K 原片回放</span>
@@ -2000,20 +2161,31 @@ export default function CameraSurface() {
                         }
                         const isSelected = activeRec?.relPath === slotRec.relPath && activeRec?.bucket === slotRec.bucket;
                         const range = formatSegmentRange(slotRec, segmentSeconds);
+                        const lbl = slotRec.personLabel ?? 'unknown';
+                        const lblText = slotRec.recordingActive
+                          ? '录制中'
+                          : lbl === 'person'
+                            ? '有人'
+                            : lbl === 'empty'
+                              ? '无人'
+                              : '待分类';
+                        const slotClass = isSelected
+                          ? 'bg-primary'
+                          : slotRec.recordingActive
+                            ? 'bg-rose-500/85 hover:bg-rose-500'
+                            : lbl === 'person'
+                              ? 'bg-emerald-500/75 hover:bg-emerald-500'
+                              : lbl === 'empty'
+                                ? 'bg-muted-foreground/30 hover:bg-muted-foreground/50'
+                                : 'bg-primary/45 hover:bg-primary/75';
                         return (
                           <button
                             key={idx}
                             type="button"
-                            title={`${range.title} · ${formatBytes(slotRec.sizeBytes)}${slotRec.recordingActive ? ' (录制中)' : ''}`}
-                            aria-label={range.title}
+                            title={`${range.title} · ${lblText} · ${formatBytes(slotRec.sizeBytes)}`}
+                            aria-label={`${range.title} ${lblText}`}
                             onClick={() => selectRecording(slotRec, slotRec.recordingActive)}
-                            className={`flex-1 rounded-[1px] transition-colors ${
-                              isSelected
-                                ? 'bg-primary'
-                                : slotRec.recordingActive
-                                  ? 'bg-rose-500/85 hover:bg-rose-500'
-                                  : 'bg-primary/45 hover:bg-primary/75'
-                            }`}
+                            className={`flex-1 rounded-[1px] transition-colors ${slotClass}`}
                           />
                         );
                       })}
@@ -2080,16 +2252,37 @@ export default function CameraSurface() {
                   ))}
                 </div>
               )}
+              {recBucket === 'raw' && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {([
+                    { id: 'all', label: `全部 (${recFilterCounts.all})` },
+                    { id: 'person', label: `有人 (${recFilterCounts.person})` },
+                    { id: 'empty', label: `无人 (${recFilterCounts.empty})` },
+                    { id: 'unknown', label: `待分类 (${recFilterCounts.unknown})` },
+                  ] as const).map(opt => (
+                    <Button
+                      key={opt.id}
+                      type="button"
+                      size="xs"
+                      variant={personFilter === opt.id ? 'secondary' : 'ghost'}
+                      onClick={() => setPersonFilter(opt.id)}
+                    >
+                      {opt.label}
+                    </Button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto p-2">
-              {recItems.length === 0 ? (
+              {filteredRecItems.length === 0 ? (
                 <div className="py-8 text-center text-xs text-muted-foreground">当前筛选条件下暂无录像</div>
               ) : (
                 <div className="flex flex-col gap-1">
-                  {recItems.map(item => {
+                  {filteredRecItems.map(item => {
                     const selected = activeRec?.relPath === item.relPath && activeRec?.bucket === item.bucket;
                     const range = formatSegmentRange(item, segmentSeconds);
+                    const lbl = item.personLabel ?? 'unknown';
                     return (
                       <Button
                         key={`${item.bucket}:${item.relPath}`}
@@ -2104,12 +2297,28 @@ export default function CameraSurface() {
                           <span className="flex min-w-0 flex-col">
                             <span className="flex items-center gap-1.5">
                               <span className="truncate font-medium">{range.title}</span>
-                              {item.recordingActive && (
+                              {item.recordingActive ? (
                                 <Badge variant="default" className="gap-1 px-1 py-0 text-[10px]">
                                   <span className="size-1.5 animate-pulse rounded-full bg-current" />
                                   <span>录制中·可回看</span>
                                 </Badge>
-                              )}
+                              ) : item.bucket === 'raw' && lbl === 'person' ? (
+                                <Badge
+                                  variant="default"
+                                  title={item.personScore ? `最高置信度 ${Math.round(item.personScore * 100)}%` : '检测到人物'}
+                                  className="bg-emerald-600 px-1 py-0 text-[10px] text-white"
+                                >
+                                  有人
+                                </Badge>
+                              ) : item.bucket === 'raw' && lbl === 'empty' ? (
+                                <Badge variant="secondary" className="px-1 py-0 text-[10px]">
+                                  无人
+                                </Badge>
+                              ) : item.bucket === 'raw' ? (
+                                <Badge variant="outline" className="px-1 py-0 text-[10px] text-muted-foreground">
+                                  待分类
+                                </Badge>
+                              ) : null}
                             </span>
                             <span className="truncate text-[10px] text-muted-foreground">
                               {item.filename}
@@ -2639,6 +2848,94 @@ export default function CameraSurface() {
                     </Button>
                     <Button type="submit" size="sm" loading={busyAction === 'pg:config'} disabled={Boolean(busyAction)}>
                       保存隐私门禁
+                    </Button>
+                  </div>
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card className="lg:col-span-2">
+              <CardHeader className="pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="inline-flex items-center gap-1.5 text-sm">
+                    <UserCheckIcon className="size-4 text-primary" />
+                    <span>本地人物片段分类与清理（YOLOv8n）</span>
+                  </CardTitle>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge variant={data?.personClassifier?.modelReady ? 'default' : 'destructive'} className="text-[10px]">
+                      {data?.personClassifier?.modelReady
+                        ? `模型已就绪 (${formatBytes(data.personClassifier.modelSizeBytes)})`
+                        : '未下载模型'}
+                    </Badge>
+                    <Badge variant="outline" className="text-[10px]">
+                      有人 {data?.personClassifier?.personCount ?? 0} 片 ({formatBytes(data?.personClassifier?.personBytes)})
+                    </Badge>
+                    <Badge variant="outline" className="text-[10px]">
+                      已删无人 {data?.personClassifier?.deletedEmptyCount ?? 0} 片 (省 {formatBytes(data?.personClassifier?.freedEmptyBytes)})
+                    </Badge>
+                    <Badge variant="secondary" className="text-[10px]">
+                      待补扫 {data?.recorder?.personClassifier?.pendingBackfillCount ?? data?.personClassifier?.unclassifiedCount ?? 0} 片
+                    </Badge>
+                    {Boolean(data?.personClassifier?.lastLatencyMs) && (
+                      <Badge variant="secondary" className="text-[10px]">
+                        耗时 {data?.personClassifier?.lastLatencyMs} ms
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <CardDescription className="text-xs">
+                  196 本地离线运行 YOLOv8n COCO 人形识别：高召回防误删优先（宁可误留绝不误删，异常/不确定分片一律标为待分类保留）。
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={e => void handleSavePersonClassifier(e)} className="flex flex-col gap-3">
+                  <div className="grid gap-2.5 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={pcEnabled} onCheckedChange={v => setPcEnabled(Boolean(v))} />
+                      <span>启用本地人物分类</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={pcDeleteEmpty} onCheckedChange={v => setPcDeleteEmpty(Boolean(v))} />
+                      <span>确认无人后立即自动删除</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={pcBackfillEnabled} onCheckedChange={v => setPcBackfillEnabled(Boolean(v))} />
+                      <span>后台补扫历史未分类录像</span>
+                    </label>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
+                      <Label htmlFor="pc-threshold" className="shrink-0 text-xs">人物阈值 (推荐 0.30)</Label>
+                      <Input
+                        id="pc-threshold"
+                        value={pcThreshold}
+                        onChange={e => setPcThreshold(e.target.value)}
+                        placeholder="0.3"
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={busyAction === 'pc:download'}
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void handleDownloadPersonModel()}
+                    >
+                      {data?.personClassifier?.modelReady ? '校验本地模型' : '下载本地模型 (~12MB)'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={busyAction === 'pc:test'}
+                      disabled={!selectedCam || Boolean(busyAction)}
+                      onClick={() => void handleTestPersonClassifier()}
+                    >
+                      本地检测当前画面
+                    </Button>
+                    <Button type="submit" size="sm" loading={busyAction === 'pc:config'} disabled={Boolean(busyAction)}>
+                      保存人物分类配置
                     </Button>
                   </div>
                 </form>

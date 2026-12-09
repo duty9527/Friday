@@ -38,10 +38,13 @@ import {
   archiveRecording,
   CAM_ID_RE,
   DATE_DIR_RE,
+  deleteRawRecordingSegment,
   deleteSavedRecording,
   extractClipFromRecording,
   getStorageOverview,
+  RAW_REL_RE,
   scanCameraRecordings,
+  setSegmentLabel,
 } from './recordings.mjs';
 import {
   getDeviceFeatures,
@@ -76,6 +79,16 @@ import {
   loadPrivacyGuardState,
   normalizePrivacyGuardConfig,
 } from './privacy-guard.mjs';
+import {
+  classifyVideoSegment,
+  DEFAULT_PERSON_CLASSIFIER_CONFIG,
+  ensurePersonDetectorModel,
+  getPersonDetectorModelInfo,
+  loadPersonClassifierState,
+  normalizePersonClassifierConfig,
+  recordPersonClassifierEvent,
+  runLocalPersonDetection,
+} from './person-classifier.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -90,6 +103,7 @@ export const ACTIONS = [
   'track',
   'features',
   'privacy-guard',
+  'person-classifier',
   'greeter',
   'recordings',
   'archive',
@@ -117,6 +131,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   cameras: [],
   greeter: DEFAULT_GREETER_CONFIG,
   privacyGuard: DEFAULT_PRIVACY_GUARD_CONFIG,
+  personClassifier: DEFAULT_PERSON_CLASSIFIER_CONFIG,
 });
 
 /**
@@ -284,6 +299,7 @@ export function loadCameraConfig(paths) {
     cameras,
     greeter: normalizeGreeterConfig(raw.greeter),
     privacyGuard: normalizePrivacyGuardConfig(raw.privacyGuard),
+    personClassifier: normalizePersonClassifierConfig(raw.personClassifier),
   };
 }
 
@@ -303,6 +319,7 @@ function configToPersistable(cfg) {
     cameras: cfg.cameras,
     greeter: cfg.greeter,
     privacyGuard: cfg.privacyGuard,
+    personClassifier: cfg.personClassifier,
   };
 }
 
@@ -321,6 +338,37 @@ function sanitizeConfigForView(cfg) {
     cameras: cfg.cameras.map(sanitizeCameraForView),
     greeter: cfg.greeter,
     privacyGuard: cfg.privacyGuard,
+    personClassifier: cfg.personClassifier,
+  };
+}
+
+/**
+ * @param {ReturnType<typeof loadCameraConfig>} cfg
+ * @param {import('../_shared/types.d.ts').PluginPaths} paths
+ * @param {ReturnType<typeof getStorageOverview>} [overview]
+ */
+function buildPersonClassifierView(cfg, paths, overview) {
+  const modelInfo = getPersonDetectorModelInfo(paths.pluginDataDir);
+  const st = loadPersonClassifierState(paths.pluginDataDir);
+  return {
+    config: cfg.personClassifier,
+    modelReady: modelInfo.modelReady,
+    modelSizeBytes: modelInfo.modelSizeBytes,
+    classifiedPersonCount: st.classifiedPersonCount,
+    classifiedEmptyCount: st.classifiedEmptyCount,
+    deletedEmptyCount: st.deletedEmptyCount,
+    freedEmptyBytes: st.freedEmptyBytes,
+    lastRunAt: st.lastRunAt || null,
+    lastRunAtLocal: formatLocalTimestamp(st.lastRunAt),
+    lastLatencyMs: st.lastLatencyMs,
+    lastResult: st.lastResult,
+    recentEvents: st.recentEvents,
+    personCount: overview?.personCount ?? 0,
+    emptyCount: overview?.emptyCount ?? 0,
+    unclassifiedCount: overview?.unclassifiedCount ?? 0,
+    personBytes: overview?.personBytes ?? 0,
+    emptyBytes: overview?.emptyBytes ?? 0,
+    unclassifiedBytes: overview?.unclassifiedBytes ?? 0,
   };
 }
 
@@ -842,6 +890,11 @@ function signRecordingItems(items, secret, nowSec) {
       sizeBytes: seg.sizeBytes,
       mtimeMs: seg.mtimeMs,
       recordingActive: seg.recordingActive,
+      personLabel: seg.personLabel,
+      personScore: seg.personScore,
+      personCount: seg.personCount,
+      classifiedAt: seg.classifiedAt,
+      classifySource: seg.classifySource,
       playUrl: signCameraMediaUrl(basePath, secret, scope, nowSec),
       downloadUrl: signCameraMediaUrl(basePath, secret, scope, nowSec, { download: '1' }),
     };
@@ -1012,7 +1065,21 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
             nowMs,
             dateFilter: typeof args?.date === 'string' ? args.date : undefined,
           })
-        : { dates: [], raw: [], saved: [], rawBytes: 0, savedBytes: 0, totalBytes: 0, segmentCount: 0 };
+        : {
+            dates: [],
+            raw: [],
+            saved: [],
+            rawBytes: 0,
+            savedBytes: 0,
+            totalBytes: 0,
+            segmentCount: 0,
+            personCount: 0,
+            emptyCount: 0,
+            unclassifiedCount: 0,
+            personBytes: 0,
+            emptyBytes: 0,
+            unclassifiedBytes: 0,
+          };
 
       let onvifInfo = null;
       let onvifTime = null;
@@ -1067,6 +1134,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         go2rtc,
         recorder: recorderStatus,
         privacyGuard: buildPrivacyGuardView(cfg, paths),
+        personClassifier: buildPersonClassifierView(cfg, paths, overview),
         greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
         storage: {
           storageDir: overview.storageDir,
@@ -1080,6 +1148,12 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           fsTotalBytes: overview.fsTotalBytes,
           rawCount: overview.rawCount,
           savedCount: overview.savedCount,
+          personCount: overview.personCount,
+          emptyCount: overview.emptyCount,
+          unclassifiedCount: overview.unclassifiedCount,
+          personBytes: overview.personBytes,
+          emptyBytes: overview.emptyBytes,
+          unclassifiedBytes: overview.unclassifiedBytes,
         },
         streamUrls,
         recordings: {
@@ -1088,6 +1162,181 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           saved: signRecordingItems(scan.saved.slice(0, 60), secret, nowSec),
         },
       });
+    }
+
+    if (action === 'person-classifier') {
+      const op = String(args?.op ?? 'status').trim().toLowerCase();
+      if (op === 'status') {
+        const overview = getStorageOverview(cfg.storageDir, { nowMs });
+        const pc = buildPersonClassifierView(cfg, paths, overview);
+        return success(
+          '本地人物分类器状态',
+          `${pc.config.enabled ? '已启用' : '已关闭'} · 模型${pc.modelReady ? '已就绪' : '未下载'} · 有人 ${pc.personCount} 片 / 待分类 ${pc.unclassifiedCount} 片 / 已删无人 ${pc.deletedEmptyCount} 片`,
+          { personClassifier: pc },
+        );
+      }
+      if (op === 'config') {
+        const updated = await withFileLock(paths.configPath, async () => {
+          const current = loadCameraConfig(paths);
+          current.personClassifier = normalizePersonClassifierConfig({
+            ...current.personClassifier,
+            ...(args?.enabled !== undefined ? { enabled: Boolean(args.enabled) } : {}),
+            ...(args?.threshold !== undefined ? { threshold: Number(args.threshold) } : {}),
+            ...(args?.deleteEmpty !== undefined ? { deleteEmpty: Boolean(args.deleteEmpty) } : {}),
+            ...(args?.motionDiffThreshold !== undefined ? { motionDiffThreshold: Number(args.motionDiffThreshold) } : {}),
+            ...(args?.liveSampleIntervalSec !== undefined ? { liveSampleIntervalSec: args.liveSampleIntervalSec } : {}),
+            ...(args?.fallbackYoloIntervalSec !== undefined ? { fallbackYoloIntervalSec: args.fallbackYoloIntervalSec } : {}),
+            ...(args?.backfillEnabled !== undefined ? { backfillEnabled: Boolean(args.backfillEnabled) } : {}),
+            ...(args?.backfillSampleIntervalSec !== undefined ? { backfillSampleIntervalSec: args.backfillSampleIntervalSec } : {}),
+          });
+          writeConfig(paths.configPath, configToPersistable(current));
+          return current;
+        });
+        const overview = getStorageOverview(updated.storageDir, { nowMs });
+        const pc = buildPersonClassifierView(updated, paths, overview);
+        return success(
+          '人物分类策略已更新',
+          `${pc.config.enabled ? '已启用' : '已关闭'}（阈值 ${pc.config.threshold}，无人片段${pc.config.deleteEmpty ? '自动删除' : '仅标记'}，历史补扫${pc.config.backfillEnabled ? '开启' : '关闭'}）`,
+          { personClassifier: pc },
+        );
+      }
+      if (op === 'download') {
+        const dl = await ensurePersonDetectorModel(paths.pluginDataDir, {
+          fetchFn,
+          force: Boolean(args?.force),
+        });
+        const overview = getStorageOverview(cfg.storageDir, { nowMs });
+        const pc = buildPersonClassifierView(cfg, paths, overview);
+        return success(
+          '本地人物模型已就绪',
+          `${dl.downloaded ? '已下载' : '已校验'} YOLOv8n（${(dl.modelSizeBytes / (1024 * 1024)).toFixed(1)} MB）`,
+          { ...dl, personClassifier: pc },
+        );
+      }
+      if (op === 'test') {
+        const targetCam = pickCamera(cfg, args);
+        const quality = args?.quality === 'main' ? 'main' : 'sub';
+        const { bytes } = await captureJpegBytes(targetCam, cfg, quality, fetchFn);
+        const det = await runLocalPersonDetection(bytes, cfg.personClassifier, paths.pluginDataDir, {
+          ...(typeof deps.detectPersonFn === 'function' ? { detectPersonFn: deps.detectPersonFn } : {}),
+          ...(typeof deps.spawnFn === 'function' ? { spawnFn: deps.spawnFn } : {}),
+        });
+        const overview = getStorageOverview(cfg.storageDir, { nowMs });
+        const pc = buildPersonClassifierView(cfg, paths, overview);
+        const msg = det.hasPerson
+          ? `检测到 ${det.personCount} 个人形目标（最高置信度 ${Math.round(det.maxScore * 100)}%，耗时 ${det.latencyMs}ms）`
+          : `当前画面未检测到人物（最高候选得分 ${Math.round(det.maxRawScore * 100)}%，阈值 ${Math.round(cfg.personClassifier.threshold * 100)}%，耗时 ${det.latencyMs}ms）`;
+        return success('本地人物检测测试完成', msg, {
+          cameraId: targetCam.id,
+          ...det,
+          personClassifier: pc,
+        });
+      }
+      if (op === 'scan-now') {
+        const targetCam = pickCamera(cfg, args);
+        const scan = scanCameraRecordings(cfg.storageDir, targetCam.id, { nowMs });
+        const dryRun = Boolean(args?.dryRun);
+        const requestedRel = typeof args?.relPath === 'string' ? args.relPath.trim() : '';
+        let targets;
+        if (requestedRel) {
+          if (!RAW_REL_RE.test(requestedRel)) {
+            return failure('参数无效', `非法录像路径: ${requestedRel}`);
+          }
+          const found = scan.raw.find(seg => seg.relPath === requestedRel);
+          if (!found) {
+            return failure('未找到分片', `未找到原片分片: ${requestedRel}`);
+          }
+          if (nowMs - found.mtimeMs <= 120_000) {
+            return failure('分片仍在录制或宽限期内', `分片 ${requestedRel} 尚在 120s 安全宽限期内，暂不离线分类`);
+          }
+          targets = [found];
+        } else {
+          const limit = clampInt(args?.limit, 1, 5) ?? 1;
+          targets = scan.raw
+            .filter(seg => seg.personLabel === 'unknown' && nowMs - seg.mtimeMs > 120_000)
+            .sort((a, b) => a.mtimeMs - b.mtimeMs || a.relPath.localeCompare(b.relPath))
+            .slice(0, limit);
+        }
+
+        const results = [];
+        for (const seg of targets) {
+          const cls = await classifyVideoSegment(seg.fullPath, cfg.personClassifier, paths.pluginDataDir, {
+            ...(typeof deps.detectPersonFn === 'function' ? { detectPersonFn: deps.detectPersonFn } : {}),
+            ...(typeof deps.probeDurationFn === 'function' ? { probeDurationFn: deps.probeDurationFn } : {}),
+            ...(typeof deps.extractFrameFn === 'function' ? { extractFrameFn: deps.extractFrameFn } : {}),
+            ...(typeof deps.computeLumaGridFn === 'function' ? { computeLumaGridFn: deps.computeLumaGridFn } : {}),
+            ...(typeof deps.spawnFn === 'function' ? { spawnFn: deps.spawnFn } : {}),
+            ...(Number.isFinite(deps.fallbackDurationSec) ? { fallbackDurationSec: Number(deps.fallbackDurationSec) } : {}),
+          });
+          let deleted = false;
+          let freedBytes = 0;
+          if (cls.label === 'person') {
+            setSegmentLabel(cfg.storageDir, targetCam.id, seg.relPath, {
+              label: 'person',
+              maxScore: cls.maxScore,
+              personCount: cls.personCount,
+              classifiedAt: nowMs,
+              source: `manual:${cls.reason}`,
+            });
+            recordPersonClassifierEvent(paths.pluginDataDir, {
+              relPath: seg.relPath,
+              cameraId: targetCam.id,
+              label: 'person',
+              maxScore: cls.maxScore,
+              personCount: cls.personCount,
+              deleted: false,
+              source: `manual:${cls.reason}`,
+              at: nowMs,
+              latencyMs: cls.latencyMs,
+            });
+          } else if (cls.label === 'empty') {
+            if (cfg.personClassifier.deleteEmpty && !dryRun) {
+              const del = deleteRawRecordingSegment(cfg.storageDir, targetCam.id, seg.relPath, { nowMs });
+              deleted = del.deleted;
+              freedBytes = del.freedBytes;
+            } else {
+              setSegmentLabel(cfg.storageDir, targetCam.id, seg.relPath, {
+                label: 'empty',
+                maxScore: cls.maxRawScore,
+                personCount: 0,
+                classifiedAt: nowMs,
+                source: `manual:${cls.reason}`,
+              });
+            }
+            recordPersonClassifierEvent(paths.pluginDataDir, {
+              relPath: seg.relPath,
+              cameraId: targetCam.id,
+              label: 'empty',
+              maxScore: cls.maxRawScore,
+              personCount: 0,
+              deleted,
+              freedBytes,
+              source: `manual:${cls.reason}`,
+              at: nowMs,
+              latencyMs: cls.latencyMs,
+            });
+          }
+          results.push({
+            relPath: seg.relPath,
+            ...cls,
+            deleted,
+            freedBytes,
+          });
+        }
+
+        const overview = getStorageOverview(cfg.storageDir, { nowMs });
+        const pc = buildPersonClassifierView(cfg, paths, overview);
+        const summary = results.length === 0
+          ? '当前没有待补扫的已结束分片'
+          : results.map(r => `${r.relPath}:${r.label}${r.deleted ? '(已删除)' : ''}`).join('，');
+        return success('分片人物扫描完成', summary, {
+          cameraId: targetCam.id,
+          dryRun,
+          results,
+          personClassifier: pc,
+        });
+      }
+      return failure('未知 person-classifier 操作', `不支持 op=${op}`);
     }
 
     const cam = pickCamera(cfg, args);
@@ -1326,8 +1575,12 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       const secret = ensureStreamSecretSync(paths.pluginDataDir);
       const bucket = args?.bucket === 'saved' ? 'saved' : 'raw';
       const dateFilter = typeof args?.date === 'string' && DATE_DIR_RE.test(args.date) ? args.date : undefined;
+      const personFilterRaw = String(args?.personFilter ?? 'all').trim().toLowerCase();
+      const personFilter = personFilterRaw === 'person' || personFilterRaw === 'empty' || personFilterRaw === 'unknown'
+        ? personFilterRaw
+        : 'all';
       const limit = clampInt(args?.limit, 1, 500) ?? 100;
-      const scan = scanCameraRecordings(cfg.storageDir, cam.id, { nowMs, dateFilter });
+      const scan = scanCameraRecordings(cfg.storageDir, cam.id, { nowMs, dateFilter, personFilter });
       const list = bucket === 'saved' ? scan.saved : scan.raw;
       return success(
         '录像原片列表',
@@ -1335,9 +1588,16 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         {
           cameraId: cam.id,
           bucket,
+          personFilter,
           dates: scan.dates,
           rawBytes: scan.rawBytes,
           savedBytes: scan.savedBytes,
+          personCount: scan.personCount,
+          emptyCount: scan.emptyCount,
+          unclassifiedCount: scan.unclassifiedCount,
+          personBytes: scan.personBytes,
+          emptyBytes: scan.emptyBytes,
+          unclassifiedBytes: scan.unclassifiedBytes,
           items: signRecordingItems(list.slice(0, limit), secret, nowSec),
         },
       );
