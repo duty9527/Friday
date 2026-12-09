@@ -338,16 +338,49 @@ export function offlineFactory(delayMs = 100): AgentFactory {
             return respond(JSON.stringify({ operations: [] }));
           }
           if (role === 'blogger') {
+            const stage = typeof event.stage === 'string' ? event.stage : 'draft';
             const mode = event.mode === 'chat' ? 'chat' : 'autonomous';
             const dateStr = typeof event.logicalDate === 'string' && event.logicalDate ? event.logicalDate : '2026-12-09';
             const topicHint = typeof event.topic === 'string' && event.topic.trim() ? event.topic.trim() : '';
+
+            if (stage === 'plan') {
+              const plannedTopic = mode === 'chat'
+                ? (topicHint || '从一次随口聊起的技术念头出发')
+                : (topicHint || `夜深时关于本地 Agent 记忆与边界的思考 (${dateStr})`);
+              if (tools.some(t => t.name === 'submit_blog_plan')) {
+                await call('submit_blog_plan', JSON.stringify({
+                  topic: plannedTopic,
+                  thesis: '将零散工程直觉与公开检索资料结合，形成有依据的技术随笔。',
+                  angle: mode === 'chat' ? '从对话切入到工程原则' : '从本地 Agent 实践切入到公开基准',
+                  searchQueries: ['AI agent memory architecture', 'multi-model collaboration writing'],
+                }));
+              }
+              return respond(JSON.stringify({ planned: true, topic: plannedTopic }));
+            }
+
+            if (stage === 'review') {
+              if (tools.some(t => t.name === 'submit_blog_review')) {
+                await call('submit_blog_review', JSON.stringify({
+                  summary: '初稿方向明确，但建议补充真实工程取舍与调研依据的反例视角。',
+                  blindSpots: ['缺少不同方案在失败恢复与成本上的对比'],
+                  counterArguments: ['过度复杂的多阶段流水线也可能引入延迟与同步复杂度'],
+                  concreteAdditions: ['补充检索来源中的实践细节并明确适用边界'],
+                  factualChecks: ['核对引用链接与描述是否一致'],
+                }));
+              }
+              return respond(JSON.stringify({ reviewed: true }));
+            }
+
             const title = mode === 'chat'
               ? (topicHint || '从一次随口聊起的技术念头出发')
               : (topicHint || `夜深时关于本地 Agent 记忆与边界的思考 (${dateStr})`);
             const slug = mode === 'chat' ? 'chat-spontaneous-notes' : 'nightly-agent-reflection';
-            const content = mode === 'chat'
+            const peerNote = stage === 'synthesize'
+              ? '\n\n## 讨论后的边界校准\n\n吸收圆桌讨论的反向视角后，刻意保留了方案在延迟与复杂度上的权衡，不再只谈理想路径。'
+              : '';
+            const content = (mode === 'chat'
               ? `## 缘起\n\n从今天与老板的几句对话里顺着往下想，很多看似零碎的直觉其实都指向同一个工程问题。\n\n## 核心拆解\n\n把对话中的关键问题沉淀为结构化实践，才能让灵感真正留下来。`
-              : `## 夜间的安静时刻\n\n每到夜深，系统不再被即时对话打断，正好适合把白天零散的观察收敛成一篇完整的随笔。\n\n## 边界与克制\n\n自主写作最重要的是清晰的信息边界与真实的技术表达，不堆砌空话。`;
+              : `## 夜间的安静时刻\n\n每到夜深，系统不再被即时对话打断，正好适合把白天零散的观察收敛成一篇完整的随笔。\n\n## 边界与克制\n\n自主写作最重要的是清晰的信息边界与真实的技术表达，不堆砌空话。`) + peerNote;
             if (tools.some(t => t.name === 'submit_blog_post')) {
               await call('submit_blog_post', JSON.stringify({
                 title,

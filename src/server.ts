@@ -576,6 +576,32 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
           case 'voice-enroll-cancel': return coordinator.im.cancelVoiceprintEnrollment(
             command.sessionId === undefined ? undefined : text(command.sessionId, 'sessionId', 128),
           );
+          case 'blog-status': return await coordinator.getAgentBlogStatus();
+          case 'blog-configure': {
+            const patch: Record<string, unknown> = {};
+            if (command.enabled !== undefined) patch.enabled = Boolean(command.enabled);
+            if (command.modelMode !== undefined) patch.modelMode = text(command.modelMode, 'modelMode', 32);
+            if (command.modelSelection !== undefined) patch.modelSelection = text(command.modelSelection, 'modelSelection', 32);
+            if (command.collaborationMode !== undefined) patch.collaborationMode = text(command.collaborationMode, 'collaborationMode', 32);
+            if (command.discussionRounds !== undefined) patch.discussionRounds = integer(command.discussionRounds, 1, 1, 2);
+            if (command.researchEnabled !== undefined) patch.researchEnabled = Boolean(command.researchEnabled);
+            if (command.windowStartHHMM !== undefined) patch.windowStartHHMM = text(command.windowStartHHMM, 'windowStartHHMM', 16);
+            if (command.windowEndHHMM !== undefined) patch.windowEndHHMM = text(command.windowEndHHMM, 'windowEndHHMM', 16);
+            if (command.deliverChannelId !== undefined) patch.deliverChannelId = text(command.deliverChannelId, 'deliverChannelId', 128);
+            if (command.models !== undefined) {
+              if (!Array.isArray(command.models) || !command.models.every(m => typeof m === 'string')) {
+                throw new Error('models must be a string array');
+              }
+              patch.models = command.models.map(m => text(m, 'model', 128));
+            }
+            return await coordinator.configureAgentBlog(patch);
+          }
+          case 'blog-run': return await coordinator.triggerAgentBlogAutonomous({
+            topic: command.topic === undefined ? undefined : text(command.topic, 'topic', 240),
+            model: command.model === undefined ? undefined : text(command.model, 'model', 120),
+            force: command.force === undefined ? true : Boolean(command.force),
+            notify: command.notify === undefined ? true : Boolean(command.notify),
+          });
           case 'get': {
             const task = store.get(text(command.taskId, 'taskId', 128));
             return { ...task, operations: store.operations(task.id).map(({ result: _result, ...metadata }) => metadata),

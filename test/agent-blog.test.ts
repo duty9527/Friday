@@ -20,10 +20,15 @@ import {
   syncBlogRepo,
   writeCommitAndPushPost,
 } from '../src/blog-repo.js';
+import {
+  conductBlogResearch,
+  isSafePublicHttpUrl,
+} from '../src/blog-research.js';
 import { Coordinator } from '../src/coordinator.js';
 import {
   AGENT_BLOG_STATE_META_KEY,
   evaluateNightlyBlogWindow,
+  resolveStrongestModelsPerProvider,
   selectBlogModelCandidates,
 } from '../src/orchestrator/agent-blog.js';
 import {
@@ -31,7 +36,10 @@ import {
   createRouterTurnScope,
   type RouterToolsHost,
 } from '../src/orchestrator/router-tools.js';
+import { serve } from '../src/server.js';
 import { Store } from '../src/store.js';
+import type { ModelProviderView } from '../src/view.js';
+import { startWeb } from '../src/web-server.js';
 import { until } from './helpers/async.js';
 import { withTempHome } from './helpers/tmp-home.js';
 
@@ -137,6 +145,32 @@ test('blog-repo slugifyBlogSlug, parseBlogFrontmatter, and renderAgentBlogMarkdo
   assert.equal(rendered.includes('模型瞎编的尾注'), false);
   assert.equal(
     rendered.includes('> **写作档案** · 模式：与老板对话整理 ｜ 写作时间：2026-12-09 22:45 (UTC+8) ｜ 执笔模型：Gemini 4 Neon (`google/gemini-4-neon`) ｜ 作者：F.R.I.D.A.Y.'),
+    true,
+  );
+
+  // Multi-model roundtable + research references rendering
+  const collabRendered = renderAgentBlogMarkdown({
+    title: '多模型圆桌与实证写作',
+    description: '多个前沿模型互相审稿并附带调研来源。',
+    content: '## 为什么需要讨论\n\n单模型容易盲区固化。',
+    tags: ['Agent', '协作'],
+    mode: 'autonomous',
+    modelSpec: 'google/gemini-4-neon',
+    modelName: 'Gemini 4 Neon',
+    collaborators: [
+      { spec: 'openai/gpt-6.2-sol', name: 'GPT-6.2-Sol', role: 'reviewer' },
+    ],
+    collaborationMode: 'roundtable',
+    references: [
+      { title: 'Multi-Agent Debate Paper', url: 'https://example.org/debate' },
+      { title: 'Multi-Agent Debate Paper', url: 'https://example.org/debate' },
+    ],
+    pubDateMs: pubMs,
+  });
+  assert.equal(collabRendered.includes('## 参考与调研来源'), true);
+  assert.equal(collabRendered.includes('- [Multi-Agent Debate Paper](https://example.org/debate)'), true);
+  assert.equal(
+    collabRendered.includes('模式：自主随笔 · 多模型圆桌协作 ｜ 写作时间：2026-12-09 22:45 (UTC+8) ｜ 主笔：Gemini 4 Neon (`google/gemini-4-neon`) ｜ 参与讨论：GPT-6.2-Sol (`openai/gpt-6.2-sol`) ｜ 联网调研：1 条参考来源 ｜ 作者：F.R.I.D.A.Y.'),
     true,
   );
 });
@@ -300,6 +334,8 @@ test('Coordinator chat-to-blog publishes via manage_blog and deduplicates same-d
         repoDir: join(home, 'duty-blog'),
         remoteUrl: bare.bareDir,
         branch: 'main',
+        collaborationMode: 'single',
+        researchEnabled: false,
       });
 
       let virtualNow = Date.parse('2026-12-09T06:00:00.000Z'); // 14:00 +08:00
@@ -403,6 +439,8 @@ test('Coordinator nightly autonomous run publishes post, notifies outbound, and 
         repoDir: join(home, 'duty-blog'),
         remoteUrl: bare.bareDir,
         branch: 'main',
+        collaborationMode: 'single',
+        researchEnabled: false,
       });
 
       let virtualNow = Date.parse('2026-12-10T14:40:00.000Z'); // 22:40 +08:00
@@ -541,6 +579,367 @@ test('manage_blog blocks voiceprint member role from accessing blog operations',
       );
     } finally {
       store.close();
+    }
+  });
+});
+
+
+test('resolveStrongestModelsPerProvider selects strongest per enabled non-CLI vendor and never picks Claude', () => {
+  const mkModel = (id: string, reasoning = true) => ({
+    id,
+    name: id,
+    supportsImages: true,
+    reasoning,
+    contextWindow: 128_000,
+    costInput: 1,
+    costOutput: 2,
+  });
+
+  const providers: ModelProviderView[] = [
+    {
+      id: 'google',
+      name: 'Google Gemini',
+      enabled: true,
+      configured: true,
+      authType: 'api_key',
+      supportsOAuth: false,
+      modelSource: 'sdk_catalog',
+      defaultStrong: 'gemini-2.5-pro',
+      models: [mkModel('gemini-2.5-flash', false), mkModel('gemini-2.5-pro'), mkModel('gemini-4-neon')],
+    },
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      enabled: true,
+      configured: true,
+      authType: 'oauth',
+      supportsOAuth: true,
+      modelSource: 'sdk_catalog',
+      defaultStrong: 'gpt-6.2-sol',
+      models: [mkModel('gpt-6-luna'), mkModel('gpt-6.2-sol')],
+    },
+    {
+      id: 'opencode-go',
+      name: 'OpenCode Go',
+      enabled: false,
+      configured: true,
+      authType: 'api_key',
+      supportsOAuth: false,
+      modelSource: 'sdk_catalog',
+      defaultStrong: 'kimi-k3',
+      models: [mkModel('deepseek-v4-pro')],
+    },
+    {
+      id: 'antigravity',
+      name: 'Antigravity CLI (agy)',
+      enabled: true,
+      configured: true,
+      authType: 'cli',
+      supportsOAuth: false,
+      modelSource: 'sdk_catalog',
+      defaultStrong: 'gemini-4-neon-high',
+      models: [mkModel('claude-opus-5-5-high'), mkModel('gemini-4-neon-high')],
+    },
+    {
+      id: 'anthropic-mock',
+      name: 'Anthropic Mock',
+      enabled: true,
+      configured: true,
+      authType: 'api_key',
+      supportsOAuth: false,
+      modelSource: 'sdk_catalog',
+      defaultStrong: 'claude-opus-5-5',
+      models: [mkModel('claude-opus-5-5')],
+    },
+  ];
+
+  const resolved = resolveStrongestModelsPerProvider(providers);
+  assert.deepEqual(resolved.map(r => r.spec), [
+    'google/gemini-4-neon',
+    'openai/gpt-6.2-sol',
+  ]);
+});
+
+test('conductBlogResearch extracts Gemini Google Search grounding, falls back to open sources, and blocks private URLs', async () => {
+  assert.equal(isSafePublicHttpUrl('https://example.com/article'), true);
+  assert.equal(isSafePublicHttpUrl('http://127.0.0.1:3210/api/view'), false);
+  assert.equal(isSafePublicHttpUrl('http://192.168.1.1/admin'), false);
+  assert.equal(isSafePublicHttpUrl('http://localhost:8080'), false);
+  assert.equal(isSafePublicHttpUrl('file:///etc/passwd'), false);
+
+  // 1. Gemini Grounding success path
+  const geminiDossier = await conductBlogResearch({
+    topic: 'AI Agent Memory',
+    queries: ['AI agent memory design'],
+    googleCredentials: { apiKey: 'fake-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' },
+    fetchImpl: (async () => new Response(JSON.stringify({
+      candidates: [{
+        content: { parts: [{ text: '最新研究表明三层记忆能显著降低检索噪音。' }] },
+        groundingMetadata: {
+          webSearchQueries: ['AI agent memory hierarchy 2026'],
+          groundingChunks: [
+            { web: { uri: 'https://example.org/agent-memory', title: 'Agent Memory Hierarchy' } },
+            { web: { uri: 'http://127.0.0.1/internal-leak', title: 'Internal Blocked' } },
+            { web: { uri: 'https://example.org/agent-benchmarks', title: 'Memory Benchmarks' } },
+          ],
+          groundingSupports: [
+            { segment: { text: '分层记忆使召回率提升 24%。' }, groundingChunkIndices: [0] },
+          ],
+        },
+      }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch,
+  });
+
+  assert.equal(geminiDossier.usedEngines.includes('google_search'), true);
+  assert.equal(geminiDossier.summary.includes('三层记忆'), true);
+  assert.deepEqual(geminiDossier.sources.map(s => s.url), [
+    'https://example.org/agent-memory',
+    'https://example.org/agent-benchmarks',
+  ]);
+  assert.equal(geminiDossier.sources[0]?.snippet.includes('召回率提升 24%'), true);
+
+  // 2. Fallback to Wikipedia / GitHub when Gemini endpoint fails
+  const fallbackDossier = await conductBlogResearch({
+    topic: 'Astro Framework',
+    queries: ['Astro'],
+    googleCredentials: { apiKey: 'fake-key' },
+    fetchImpl: (async (url: string | URL | Request) => {
+      const s = String(url);
+      if (s.includes('generativelanguage.googleapis.com')) {
+        return new Response('rate limited', { status: 429 });
+      }
+      if (s.includes('wikipedia.org')) {
+        return new Response(JSON.stringify([
+          'Astro',
+          ['Astro (web framework)'],
+          ['Static site generator'],
+          ['https://en.wikipedia.org/wiki/Astro_(web_framework)'],
+        ]), { status: 200 });
+      }
+      if (s.includes('api.github.com')) {
+        return new Response(JSON.stringify({
+          items: [{
+            full_name: 'withastro/astro',
+            html_url: 'https://github.com/withastro/astro',
+            description: 'The web framework for content-driven websites',
+            stargazers_count: 50000,
+          }],
+        }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch,
+  });
+
+  assert.equal(fallbackDossier.sources.some(s => s.via === 'wikipedia'), true);
+  assert.equal(fallbackDossier.sources.some(s => s.via === 'github'), true);
+});
+
+test('Coordinator roundtable + live research executes plan -> research -> draft -> review -> synthesize and credits all models', async () => {
+  const bare = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-roundtable-', async home => {
+      saveAgentBlogConfig(home, {
+        repoDir: join(home, 'duty-blog'),
+        remoteUrl: bare.bareDir,
+        branch: 'main',
+        models: ['google/gemini-4-neon', 'openai/gpt-6.2-sol'],
+        collaborationMode: 'roundtable',
+        discussionRounds: 1,
+        researchEnabled: true,
+      });
+
+      const virtualNow = Date.parse('2026-12-11T14:40:00.000Z'); // 22:40 +08:00
+      const stageLog: Array<{ stage: string; model: string }> = [];
+      let outboundCount = 0;
+
+      const baseOffline = offlineFactory(5);
+      const factory: AgentFactory = {
+        ...baseOffline,
+        async create(role, id, tools, options) {
+          if (role !== 'blogger') return baseOffline.create(role, id, tools, options);
+          const inner = await baseOffline.create(role, id, tools, options);
+          const model = options?.model ?? 'unknown';
+          return {
+            close: () => inner.close(),
+            async prompt(promptText, signal) {
+              const parsed = JSON.parse(promptText) as { stage?: string; researchDossier?: { sources?: unknown[] }; peerReviews?: unknown[] };
+              stageLog.push({ stage: parsed.stage ?? 'draft', model });
+              if (parsed.stage === 'draft' || parsed.stage === 'synthesize') {
+                assert.ok(parsed.researchDossier?.sources?.length, 'researchDossier must be passed to draft and synthesize');
+              }
+              if (parsed.stage === 'synthesize') {
+                assert.ok(parsed.peerReviews?.length, 'peerReviews must be passed to synthesize');
+              }
+              return inner.prompt(promptText, signal);
+            },
+          };
+        },
+      };
+
+      const coordinator = new Coordinator(home, factory, {
+        now: () => virtualNow,
+        random: () => 0.05,
+        agentBlogEnabled: true,
+        agentBlogCheckIntervalMs: 25,
+        researchRunner: async ({ topic, queries }) => ({
+          queries,
+          summary: `关于「${topic}」的实时调研：多模型辩论可降低幻觉率。`,
+          sources: [
+            { title: 'Multi-Agent Debate Study', url: 'https://example.org/debate-study', snippet: 'Debate reduces hallucinations', via: 'google_search' },
+            { title: 'Open Source Benchmark', url: 'https://github.com/example/bench', snippet: 'Benchmark details', via: 'github' },
+          ],
+          usedEngines: ['google_search', 'github'],
+          researchedAt: '2026-12-11T14:40:00.000Z',
+        }),
+      });
+      coordinator.subscribeOutbound(() => { outboundCount++; });
+
+      try {
+        await coordinator.ready();
+        await until(() => {
+          const st = coordinator.store.conversation.meta<{ lastPublishedDate?: string }>(AGENT_BLOG_STATE_META_KEY);
+          return st?.lastPublishedDate === '2026-12-11';
+        });
+
+        assert.deepEqual(stageLog, [
+          { stage: 'plan', model: 'google/gemini-4-neon' },
+          { stage: 'draft', model: 'google/gemini-4-neon' },
+          { stage: 'review', model: 'openai/gpt-6.2-sol' },
+          { stage: 'synthesize', model: 'google/gemini-4-neon' },
+        ]);
+        assert.equal(outboundCount >= 1, true);
+
+        const verifyDir = join(bare.rootDir, 'verify-roundtable');
+        await runGit(['clone', '--branch', 'main', bare.bareDir, verifyDir]);
+        const posts = await listBlogPosts(verifyDir);
+        const post = posts.find(p => p.category === 'Agent' && p.pubDateCN === '2026-12-11');
+        assert.ok(post);
+        const mdText = await readFile(join(verifyDir, 'src', 'content', 'blog', post.fileName), 'utf8');
+        assert.equal(mdText.includes('模式：自主随笔 · 多模型圆桌协作'), true);
+        assert.equal(mdText.includes('主笔：Gemini 4 Neon (`google/gemini-4-neon`) ｜ 参与讨论：GPT-6.2-Sol (`openai/gpt-6.2-sol`) ｜ 联网调研：2 条参考来源'), true);
+        assert.equal(mdText.includes('## 参考与调研来源'), true);
+        assert.equal(mdText.includes('https://example.org/debate-study'), true);
+        assert.equal(mdText.includes('吸收圆桌讨论的反向视角后'), true);
+
+        const notifyMsg = coordinator.store.conversation
+          .allMessages(20)
+          .find(m => m.role === 'assistant' && m.source === 'system' && m.text.includes('今晚写完了一篇新博客'));
+        assert.ok(notifyMsg);
+        assert.equal(notifyMsg.text.includes('参与讨论：GPT-6.2-Sol'), true);
+        assert.equal(notifyMsg.text.includes('联网调研：2 条来源'), true);
+      } finally {
+        await coordinator.close();
+      }
+    });
+  } finally {
+    await bare.cleanup();
+  }
+});
+
+test('Roundtable gracefully falls back to single-model credit when peer reviewer fails', async () => {
+  const bare = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-peer-fail-', async home => {
+      saveAgentBlogConfig(home, {
+        repoDir: join(home, 'duty-blog'),
+        remoteUrl: bare.bareDir,
+        branch: 'main',
+        models: ['google/gemini-4-neon', 'openai/gpt-6.2-sol'],
+        collaborationMode: 'roundtable',
+        researchEnabled: false,
+      });
+
+      const virtualNow = Date.parse('2026-12-12T14:40:00.000Z');
+      const baseOffline = offlineFactory(5);
+      const factory: AgentFactory = {
+        ...baseOffline,
+        async create(role, id, tools, options) {
+          if (role === 'blogger' && options?.model === 'openai/gpt-6.2-sol') {
+            return {
+              close() {},
+              async prompt() {
+                throw new Error('peer timeout');
+              },
+            };
+          }
+          return baseOffline.create(role, id, tools, options);
+        },
+      };
+
+      const coordinator = new Coordinator(home, factory, {
+        now: () => virtualNow,
+        random: () => 0.05,
+        agentBlogEnabled: true,
+        agentBlogCheckIntervalMs: 25,
+      });
+      try {
+        await coordinator.ready();
+        await until(() => {
+          const st = coordinator.store.conversation.meta<{ lastPublishedDate?: string }>(AGENT_BLOG_STATE_META_KEY);
+          return st?.lastPublishedDate === '2026-12-12';
+        });
+
+        const verifyDir = join(bare.rootDir, 'verify-peer-fail');
+        await runGit(['clone', '--branch', 'main', bare.bareDir, verifyDir]);
+        const posts = await listBlogPosts(verifyDir);
+        const post = posts.find(p => p.category === 'Agent' && p.pubDateCN === '2026-12-12');
+        assert.ok(post);
+        const mdText = await readFile(join(verifyDir, 'src', 'content', 'blog', post.fileName), 'utf8');
+        assert.equal(mdText.includes('执笔模型：Gemini 4 Neon (`google/gemini-4-neon`)'), true);
+        assert.equal(mdText.includes('参与讨论：'), false);
+      } finally {
+        await coordinator.close();
+      }
+    });
+  } finally {
+    await bare.cleanup();
+  }
+});
+
+test('Web REST /api/blog-status and /api/blog-configure persist config and pass CSP checks', async () => {
+  await withTempHome('friday-blog-web-', async home => {
+    const daemon = await serve({ home, mode: 'offline', offlineDelayMs: 20 });
+    const web = await startWeb({ home });
+    try {
+      const entry = new URL(web.url);
+      const base = entry.origin;
+      const token = new URLSearchParams(entry.hash.slice(1)).get('token')!;
+      const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+      const getRes = await fetch(`${base}/api/blog-status`, { headers });
+      assert.equal(getRes.status, 200);
+      const initial = await getRes.json() as {
+        config: { collaborationMode: string; discussionRounds: number; researchEnabled: boolean; modelMode: string };
+      };
+      assert.equal(initial.config.collaborationMode, 'roundtable');
+      assert.equal(initial.config.discussionRounds, 1);
+      assert.equal(initial.config.researchEnabled, true);
+      assert.equal(initial.config.modelMode, 'auto_strongest');
+
+      const postRes = await fetch(`${base}/api/blog-configure`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          modelMode: 'custom',
+          models: ['openai/gpt-6.2-sol', 'google/gemini-4-neon'],
+          collaborationMode: 'roundtable',
+          discussionRounds: 2,
+          researchEnabled: true,
+          windowStartHHMM: '22:00',
+          windowEndHHMM: '23:15',
+        }),
+      });
+      assert.equal(postRes.status, 200);
+      const updated = await postRes.json() as {
+        config: { modelMode: string; models: string[]; discussionRounds: number; windowStartHHMM: string };
+      };
+      assert.equal(updated.config.modelMode, 'custom');
+      assert.deepEqual(updated.config.models, ['openai/gpt-6.2-sol', 'google/gemini-4-neon']);
+      assert.equal(updated.config.discussionRounds, 2);
+      assert.equal(updated.config.windowStartHHMM, '22:00');
+    } finally {
+      await web.close();
+      await daemon.close();
     }
   });
 });

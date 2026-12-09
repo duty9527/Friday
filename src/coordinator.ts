@@ -41,9 +41,11 @@ import {
   type RouterToolsHost,
   type RouterTurnScope,
 } from './orchestrator/router-tools.js';
+import type { AgentBlogConfig } from './blog-repo.js';
 import {
   AgentBlogController,
   type AgentBlogRuntime,
+  type AgentBlogStatusView,
 } from './orchestrator/agent-blog.js';
 import {
   SubconsciousController,
@@ -314,6 +316,24 @@ export class Coordinator {
     return this.home;
   }
 
+  getAgentBlogStatus(): Promise<AgentBlogStatusView> {
+    return this.agentBlog.getStatusAsync();
+  }
+
+  async configureAgentBlog(patch: Partial<AgentBlogConfig>): Promise<AgentBlogStatusView> {
+    this.agentBlog.updateConfig(patch);
+    return this.agentBlog.getStatusAsync();
+  }
+
+  triggerAgentBlogAutonomous(input?: {
+    topic?: string;
+    model?: string;
+    force?: boolean;
+    notify?: boolean;
+  }): Promise<{ started: boolean; status: AgentBlogStatusView }> {
+    return this.agentBlog.triggerAutonomousBackground(input);
+  }
+
   subscribeOutbound(listener: () => void): () => void {
     this.outboundListeners.add(listener);
     return () => {
@@ -543,7 +563,7 @@ export class Coordinator {
         resolveStoreChannelOrigin(this.store, channelSpec, deliverTarget),
       emitVoiceActionAck: (origin, ackText) => this.im.emitXiaoaiActionAck(origin, ackText),
       blog: {
-        getStatus: () => this.agentBlog.getStatus(),
+        getStatus: () => this.agentBlog.getStatusAsync(),
         listPosts: (limit, sync) => this.agentBlog.listPosts(limit, sync),
         updateConfig: patch => this.agentBlog.updateConfig(patch),
         publishFromChat: input => this.agentBlog.publishFromChat(input),

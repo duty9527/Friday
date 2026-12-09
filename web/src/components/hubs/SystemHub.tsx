@@ -10,10 +10,12 @@ import type {
 } from '@friday/view.js';
 import { errorText, formatNumber } from '@friday/web/shared/format.js';
 import {
+  BookOpenIcon,
   CheckCircle2Icon,
   CoinsIcon,
   CpuIcon,
   MapPinIcon,
+  PenLineIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchCheckIcon,
@@ -48,6 +50,417 @@ interface AmapProbeResultView {
   ok: boolean;
   message: string;
   sampleAddress?: string;
+}
+
+interface AgentBlogStatusPayload {
+  enabled: boolean;
+  running: boolean;
+  activeMode?: 'autonomous' | 'chat';
+  config: {
+    enabled: boolean;
+    siteUrl: string;
+    windowStartHHMM: string;
+    windowEndHHMM: string;
+    deliverChannelId: string;
+    models: string[];
+    modelSelection: 'rotate' | 'random' | 'priority';
+    modelMode: 'auto_strongest' | 'custom';
+    collaborationMode: 'roundtable' | 'single';
+    discussionRounds: number;
+    researchEnabled: boolean;
+  };
+  state: {
+    scheduledDate?: string;
+    scheduledMinute?: number;
+    lastPublishedDate?: string;
+    lastPublishedTitle?: string;
+    lastPublishedUrl?: string;
+    lastPublishedModel?: string;
+    lastPublishedCollaborators?: Array<{ spec: string; name: string; role: 'lead' | 'reviewer' }>;
+    lastPublishedResearchCount?: number;
+    lastError?: string;
+  };
+  resolvedModels: Array<{ spec: string; displayName: string }>;
+  availableModels: Array<{
+    spec: string;
+    providerId: string;
+    providerName: string;
+    modelId: string;
+    modelName: string;
+    reasoning: boolean;
+  }>;
+}
+
+function formatMinuteOfDay(minute?: number): string {
+  if (typeof minute !== 'number' || !Number.isFinite(minute)) return '--:--';
+  const hh = String(Math.floor(minute / 60) % 24).padStart(2, '0');
+  const mm = String(Math.max(0, minute % 60)).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function AgentBlogConfigCard() {
+  const { ready, authExpired, api } = useFriday();
+  const [status, setStatus] = useState<AgentBlogStatusPayload | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  const [enabledDraft, setEnabledDraft] = useState(true);
+  const [modelModeDraft, setModelModeDraft] = useState<'auto_strongest' | 'custom'>('auto_strongest');
+  const [modelSelectionDraft, setModelSelectionDraft] = useState<'rotate' | 'random' | 'priority'>('rotate');
+  const [collabModeDraft, setCollabModeDraft] = useState<'roundtable' | 'single'>('roundtable');
+  const [roundsDraft, setRoundsDraft] = useState(1);
+  const [researchDraft, setResearchDraft] = useState(true);
+  const [windowStartDraft, setWindowStartDraft] = useState('22:30');
+  const [windowEndDraft, setWindowEndDraft] = useState('23:30');
+  const [deliverChannelDraft, setDeliverChannelDraft] = useState('wechat');
+  const [selectedModelsDraft, setSelectedModelsDraft] = useState<string[]>([]);
+
+  const disabled = !ready || authExpired;
+
+  const syncDraftFromStatus = useCallback((next: AgentBlogStatusPayload) => {
+    setEnabledDraft(next.config.enabled);
+    setModelModeDraft(next.config.modelMode);
+    setModelSelectionDraft(next.config.modelSelection);
+    setCollabModeDraft(next.config.collaborationMode);
+    setRoundsDraft(next.config.discussionRounds);
+    setResearchDraft(next.config.researchEnabled);
+    setWindowStartDraft(next.config.windowStartHHMM);
+    setWindowEndDraft(next.config.windowEndHHMM);
+    setDeliverChannelDraft(next.config.deliverChannelId);
+    setSelectedModelsDraft(next.config.models);
+  }, []);
+
+  const loadBlogStatus = useCallback(async (forceResetDraft = false) => {
+    if (!ready || authExpired) return;
+    try {
+      const res = await api<AgentBlogStatusPayload>('/api/blog-status');
+      setStatus(res);
+      if (forceResetDraft || !dirty) {
+        syncDraftFromStatus(res);
+        setDirty(false);
+      }
+    } catch (e) {
+      notify('err', errorText(e));
+    }
+  }, [ready, authExpired, api, dirty, syncDraftFromStatus]);
+
+  useEffect(() => {
+    void loadBlogStatus(true);
+  }, [ready, authExpired]);
+
+  const saveConfig = async () => {
+    if (modelModeDraft === 'custom' && selectedModelsDraft.length === 0) {
+      notify('err', '自定义模式下请至少勾选 1 款模型');
+      return;
+    }
+    setBusy(true);
+    try {
+      const next = await api<AgentBlogStatusPayload>('/api/blog-configure', {
+        enabled: enabledDraft,
+        modelMode: modelModeDraft,
+        modelSelection: modelSelectionDraft,
+        collaborationMode: collabModeDraft,
+        discussionRounds: roundsDraft,
+        researchEnabled: researchDraft,
+        windowStartHHMM: windowStartDraft.trim(),
+        windowEndHHMM: windowEndDraft.trim(),
+        deliverChannelId: deliverChannelDraft,
+        ...(modelModeDraft === 'custom' ? { models: selectedModelsDraft } : {}),
+      });
+      setStatus(next);
+      syncDraftFromStatus(next);
+      setDirty(false);
+      notify('ok', 'Agent 博客写作配置已保存');
+    } catch (e) {
+      notify('err', errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const triggerNow = async () => {
+    setBusy(true);
+    try {
+      const res = await api<{ started: boolean; status: AgentBlogStatusPayload }>('/api/blog-run', {
+        force: true,
+        notify: true,
+      });
+      setStatus(res.status);
+      notify('ok', res.started ? '已启动多模型调研与博客写作，完成后会自动推送链接' : '博客任务正在执行中');
+    } catch (e) {
+      notify('err', errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const columnUrl = status?.config.siteUrl ? `${status.config.siteUrl}/agent` : 'https://blog.lyvis.ai/agent';
+  const lastPostUrl = status?.state.lastPublishedUrl;
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <BookOpenIcon className="size-4" />
+            <span>Agent 博客写作与多模型圆桌</span>
+          </CardTitle>
+          <div className="flex items-center gap-1.5">
+            {status?.running && (
+              <Badge size="sm" variant="default">写作执行中</Badge>
+            )}
+            <Badge size="sm" variant={enabledDraft ? 'success' : 'secondary'}>
+              {enabledDraft ? '夜间自动写作已启用' : '夜间自动写作已停用'}
+            </Badge>
+          </div>
+        </div>
+        <CardDescription className="text-xs">
+          支持每晚自动选题（当日主动整理过则自动去重）与多模型圆桌讨论，并结合联网调研写入{' '}
+          {isSafeHttpUrl(columnUrl) ? (
+            <a href={columnUrl} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+              /agent 专栏
+            </a>
+          ) : '/agent 专栏'}
+          。
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {status && (
+          <div className="rounded-md border bg-muted/20 p-2.5 text-xs space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              {status.state.scheduledDate && (
+                <Badge size="sm" variant="outline" className="font-mono">
+                  今日排期：{status.state.scheduledDate} {formatMinuteOfDay(status.state.scheduledMinute)}
+                </Badge>
+              )}
+              {status.state.lastPublishedTitle && (
+                <span className="text-muted-foreground">
+                  最近发布：
+                  {lastPostUrl && isSafeHttpUrl(lastPostUrl) ? (
+                    <a href={lastPostUrl} target="_blank" rel="noreferrer" className="font-medium text-foreground underline underline-offset-2">
+                      《{status.state.lastPublishedTitle}》
+                    </a>
+                  ) : (
+                    <span className="font-medium text-foreground">《{status.state.lastPublishedTitle}》</span>
+                  )}
+                </span>
+              )}
+            </div>
+            {(status.state.lastPublishedCollaborators?.length || status.state.lastPublishedResearchCount) ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                {status.state.lastPublishedCollaborators?.map(c => (
+                  <Badge key={`${c.role}-${c.spec}`} size="sm" variant="outline" className="font-mono">
+                    {c.role === 'lead' ? '主笔' : '讨论'}：{c.name}
+                  </Badge>
+                ))}
+                {typeof status.state.lastPublishedResearchCount === 'number' && status.state.lastPublishedResearchCount > 0 && (
+                  <Badge size="sm" variant="outline" className="font-mono">
+                    调研来源：{status.state.lastPublishedResearchCount} 条
+                  </Badge>
+                )}
+              </div>
+            ) : null}
+            {status.state.lastError && (
+              <div className="text-[11px] text-destructive">最近异常：{status.state.lastError}</div>
+            )}
+          </div>
+        )}
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs">
+            <span>每晚自动写作（当日已发则跳过）</span>
+            <Switch
+              checked={enabledDraft}
+              disabled={disabled || busy}
+              onCheckedChange={v => {
+                setDirty(true);
+                setEnabledDraft(v);
+              }}
+            />
+          </label>
+          <label className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs">
+            <span>自主联网搜索调研（含公开参考源）</span>
+            <Switch
+              checked={researchDraft}
+              disabled={disabled || busy}
+              onCheckedChange={v => {
+                setDirty(true);
+                setResearchDraft(v);
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-3">
+          <div className="space-y-1">
+            <Label className="text-xs">模型选择来源</Label>
+            <select
+              value={modelModeDraft}
+              disabled={disabled || busy}
+              onChange={e => {
+                setDirty(true);
+                setModelModeDraft(e.target.value as 'auto_strongest' | 'custom');
+              }}
+              className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+            >
+              <option value="auto_strongest">自动：各已启用厂商最强模型</option>
+              <option value="custom">手动：自定义勾选模型</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">多模型协作模式</Label>
+            <select
+              value={collabModeDraft}
+              disabled={disabled || busy}
+              onChange={e => {
+                setDirty(true);
+                setCollabModeDraft(e.target.value as 'roundtable' | 'single');
+              }}
+              className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+            >
+              <option value="roundtable">多模型圆桌讨论（互评修订）</option>
+              <option value="single">单模型独立执笔</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">主笔调度与讨论轮数</Label>
+            <div className="flex gap-1.5">
+              <select
+                value={modelSelectionDraft}
+                disabled={disabled || busy}
+                onChange={e => {
+                  setDirty(true);
+                  setModelSelectionDraft(e.target.value as 'rotate' | 'random' | 'priority');
+                }}
+                className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-xs outline-none"
+              >
+                <option value="rotate">主笔轮换</option>
+                <option value="priority">固定优先</option>
+                <option value="random">随机主笔</option>
+              </select>
+              {collabModeDraft === 'roundtable' && (
+                <select
+                  value={String(roundsDraft)}
+                  disabled={disabled || busy}
+                  onChange={e => {
+                    setDirty(true);
+                    setRoundsDraft(Number(e.target.value) === 2 ? 2 : 1);
+                  }}
+                  className="h-8 w-20 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                >
+                  <option value="1">1 轮</option>
+                  <option value="2">2 轮</option>
+                </select>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="grid gap-2.5 sm:grid-cols-3">
+          <div className="space-y-1">
+            <Label className="text-xs">夜间窗口开始 (UTC+8)</Label>
+            <Input
+              size="sm"
+              disabled={disabled || busy}
+              value={windowStartDraft}
+              onChange={e => {
+                setDirty(true);
+                setWindowStartDraft(e.target.value);
+              }}
+              placeholder="22:30"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">夜间窗口结束 (UTC+8)</Label>
+            <Input
+              size="sm"
+              disabled={disabled || busy}
+              value={windowEndDraft}
+              onChange={e => {
+                setDirty(true);
+                setWindowEndDraft(e.target.value);
+              }}
+              placeholder="23:30"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">成文推送通道</Label>
+            <select
+              value={deliverChannelDraft}
+              disabled={disabled || busy}
+              onChange={e => {
+                setDirty(true);
+                setDeliverChannelDraft(e.target.value);
+              }}
+              className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+            >
+              <option value="wechat">微信（未激活时自动 Telegram 兜底）</option>
+              <option value="telegram">Telegram</option>
+              <option value="local">仅本地 Web 端</option>
+            </select>
+          </div>
+        </div>
+
+        {modelModeDraft === 'auto_strongest' ? (
+          <div className="rounded-md border p-2.5 space-y-1.5">
+            <div className="text-xs font-medium">当前已解析的各厂商最强写作队列</div>
+            <div className="flex flex-wrap gap-1.5">
+              {(status?.resolvedModels ?? []).length > 0 ? (
+                status!.resolvedModels.map((m, idx) => (
+                  <Badge key={m.spec} size="sm" variant={idx === 0 ? 'default' : 'outline'} className="font-mono">
+                    #{idx + 1} {m.displayName} ({m.spec})
+                  </Badge>
+                ))
+              ) : (
+                <span className="text-xs text-muted-foreground">暂无可用的已配置模型提供方</span>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-md border p-2.5 space-y-2">
+            <div className="text-xs font-medium">自定义勾选参与写作/讨论的模型（已选 {selectedModelsDraft.length} 款）</div>
+            <div className="grid max-h-44 gap-1.5 overflow-y-auto sm:grid-cols-2">
+              {(status?.availableModels ?? []).map(m => {
+                const checked = selectedModelsDraft.includes(m.spec);
+                return (
+                  <label key={m.spec} className="flex cursor-pointer items-center justify-between gap-2 rounded border px-2 py-1.5 text-xs hover:bg-accent/50">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Checkbox
+                        checked={checked}
+                        disabled={disabled || busy}
+                        onCheckedChange={next => {
+                          setDirty(true);
+                          setSelectedModelsDraft(prev => (
+                            next ? (prev.includes(m.spec) ? prev : [...prev, m.spec]) : prev.filter(x => x !== m.spec)
+                          ));
+                        }}
+                      />
+                      <span className="truncate font-mono">{m.spec}</span>
+                    </span>
+                    <span className="shrink-0 text-[10px] text-muted-foreground">{m.providerName}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button size="xs" variant="default" disabled={disabled || busy} onClick={() => void saveConfig()}>
+            保存博客配置
+          </Button>
+          <Button size="xs" variant="outline" disabled={disabled || busy} onClick={() => void loadBlogStatus(true)}>
+            <RefreshCwIcon className="size-3" />
+            <span>刷新状态</span>
+          </Button>
+          <Button size="xs" variant="secondary" disabled={disabled || busy || status?.running} onClick={() => void triggerNow()}>
+            <PenLineIcon className="size-3" />
+            <span>立即自主写一篇</span>
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
 }
 
 const ACTOR_LABELS: Record<UsageActor, string> = {
@@ -621,6 +1034,8 @@ function ModelsTabPanel() {
           )}
         </CardContent>
       </Card>
+
+      <AgentBlogConfigCard />
 
       <ConfirmActionDialog
         open={confirmClearOpen}

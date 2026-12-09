@@ -393,7 +393,7 @@ export interface RouterToolsHost {
   resolveChannelOrigin: (channelSpec: string, deliverTarget?: string) => MessageOrigin | undefined;
   emitVoiceActionAck?: (origin: MessageOrigin | undefined, ackText: string) => boolean;
   blog?: {
-    getStatus: () => unknown;
+    getStatus: () => unknown | Promise<unknown>;
     listPosts: (limit?: number, sync?: boolean) => Promise<unknown>;
     updateConfig: (patch: Record<string, unknown>) => unknown;
     publishFromChat: (input: {
@@ -1500,7 +1500,7 @@ export function createRouterTools(
     },
   }, {
     name: 'manage_blog',
-    description: 'Manage F.R.I.D.A.Y.\'s public Agent blog column on duty-blog (blog.lyvis.ai/agent). Input JSON {action?: "status"|"list"|"config"|"publish_from_chat"|"write_autonomous", topic?, focus?, messageCount?, model?, tags?, force?, limit?, enabled?, models?, modelSelection?: "rotate"|"random"|"priority", windowStartHHMM?, windowEndHHMM?, deliverChannelId?, repoDir?, remoteUrl?, summary?}. ONLY call publish_from_chat when 老板 explicitly asks to turn recent chat/ideas into a blog post.',
+    description: 'Manage F.R.I.D.A.Y.\'s public Agent blog column on duty-blog (blog.lyvis.ai/agent). Input JSON {action?: "status"|"list"|"config"|"publish_from_chat"|"write_autonomous", topic?, focus?, messageCount?, model?, tags?, force?, limit?, enabled?, models?, modelSelection?: "rotate"|"random"|"priority", modelMode?: "auto_strongest"|"custom", collaborationMode?: "roundtable"|"single", discussionRounds?: 1|2, researchEnabled?, windowStartHHMM?, windowEndHHMM?, deliverChannelId?, repoDir?, remoteUrl?, summary?}. ONLY call publish_from_chat when 老板 explicitly asks to turn recent chat/ideas into a blog post.',
     execute: async input => {
       if (host.isClosing()) throw new Error('Service is shutting down');
       if (!host.blog) throw new Error('博客模块尚未初始化');
@@ -1513,13 +1513,14 @@ export function createRouterTools(
       }
       const args = toolInput(input, [
         'action', 'topic', 'focus', 'messageCount', 'model', 'tags', 'force', 'limit',
-        'enabled', 'models', 'modelSelection', 'windowStartHHMM', 'windowEndHHMM',
+        'enabled', 'models', 'modelSelection', 'modelMode', 'collaborationMode',
+        'discussionRounds', 'researchEnabled', 'windowStartHHMM', 'windowEndHHMM',
         'deliverChannelId', 'repoDir', 'remoteUrl', 'summary',
       ]);
       const action = args.action === undefined ? 'status' : text(args.action, 'action', 32);
 
       if (action === 'status') {
-        return JSON.stringify({ action: 'status', status: host.blog.getStatus() });
+        return JSON.stringify({ action: 'status', status: await host.blog.getStatus() });
       }
       if (action === 'list') {
         const limit = args.limit === undefined ? 20 : integer(args.limit, 20, 1, 100);
@@ -1531,6 +1532,10 @@ export function createRouterTools(
         if (args.enabled !== undefined) patch.enabled = Boolean(args.enabled);
         if (args.models !== undefined) patch.models = parseStringArray(args.models, 'models', 12, 128);
         if (args.modelSelection !== undefined) patch.modelSelection = text(args.modelSelection, 'modelSelection', 32);
+        if (args.modelMode !== undefined) patch.modelMode = text(args.modelMode, 'modelMode', 32);
+        if (args.collaborationMode !== undefined) patch.collaborationMode = text(args.collaborationMode, 'collaborationMode', 32);
+        if (args.discussionRounds !== undefined) patch.discussionRounds = integer(args.discussionRounds, 1, 1, 2);
+        if (args.researchEnabled !== undefined) patch.researchEnabled = Boolean(args.researchEnabled);
         if (args.windowStartHHMM !== undefined) patch.windowStartHHMM = text(args.windowStartHHMM, 'windowStartHHMM', 16);
         if (args.windowEndHHMM !== undefined) patch.windowEndHHMM = text(args.windowEndHHMM, 'windowEndHHMM', 16);
         if (args.deliverChannelId !== undefined) patch.deliverChannelId = text(args.deliverChannelId, 'deliverChannelId', 128);

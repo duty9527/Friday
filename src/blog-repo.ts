@@ -11,6 +11,19 @@ const execFileAsync = promisify(execFile);
 
 export type BlogPublishMode = 'autonomous' | 'chat';
 export type BlogModelSelectionMode = 'rotate' | 'random' | 'priority';
+export type BlogCollaborationMode = 'roundtable' | 'single';
+export type BlogModelConfigMode = 'auto_strongest' | 'custom';
+
+export interface BlogModelCredit {
+  spec: string;
+  name: string;
+  role: 'lead' | 'reviewer';
+}
+
+export interface BlogReferenceItem {
+  title: string;
+  url: string;
+}
 
 export interface AgentBlogConfig {
   enabled: boolean;
@@ -25,6 +38,10 @@ export interface AgentBlogConfig {
   deliverChannelId: string;
   models: string[];
   modelSelection: BlogModelSelectionMode;
+  modelMode: BlogModelConfigMode;
+  collaborationMode: BlogCollaborationMode;
+  discussionRounds: number;
+  researchEnabled: boolean;
 }
 
 export interface BlogPostSummary {
@@ -48,6 +65,11 @@ export interface RenderBlogPostInput {
   mode: BlogPublishMode;
   modelSpec: string;
   modelName: string;
+  collaborators?: BlogModelCredit[];
+  collaborationMode?: BlogCollaborationMode;
+  discussionRounds?: number;
+  references?: BlogReferenceItem[];
+  researchQueries?: string[];
   pubDateMs?: number;
   category?: string;
   author?: string;
@@ -67,6 +89,10 @@ export interface PublishedBlogResult {
   modelSpec: string;
   modelName: string;
   mode: BlogPublishMode;
+  collaborators: BlogModelCredit[];
+  collaborationMode: BlogCollaborationMode;
+  references: BlogReferenceItem[];
+  researchQueries: string[];
 }
 
 export interface ShanghaiClockParts {
@@ -129,6 +155,10 @@ function defaultAgentBlogConfig(): AgentBlogConfig {
     deliverChannelId: 'wechat',
     models: [...DEFAULT_BLOG_MODELS],
     modelSelection: 'rotate',
+    modelMode: 'auto_strongest',
+    collaborationMode: 'roundtable',
+    discussionRounds: 1,
+    researchEnabled: true,
   };
 }
 
@@ -152,6 +182,29 @@ function normalizeSelectionMode(raw: unknown, fallback: BlogModelSelectionMode):
   const val = String(raw).trim();
   if (val === 'rotate' || val === 'random' || val === 'priority') return val;
   throw new Error('modelSelection 必须为 "rotate" | "random" | "priority"');
+}
+
+function normalizeModelConfigMode(raw: unknown, fallback: BlogModelConfigMode): BlogModelConfigMode {
+  if (raw === undefined) return fallback;
+  const val = String(raw).trim();
+  if (val === 'auto_strongest' || val === 'custom') return val;
+  throw new Error('modelMode 必须为 "auto_strongest" | "custom"');
+}
+
+function normalizeCollaborationMode(raw: unknown, fallback: BlogCollaborationMode): BlogCollaborationMode {
+  if (raw === undefined) return fallback;
+  const val = String(raw).trim();
+  if (val === 'roundtable' || val === 'single') return val;
+  throw new Error('collaborationMode 必须为 "roundtable" | "single"');
+}
+
+function normalizeDiscussionRounds(raw: unknown, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1 || num > 2) {
+    throw new Error('discussionRounds 必须为 1 或 2');
+  }
+  return num;
 }
 
 function normalizeConfig(raw: Record<string, unknown>, base: AgentBlogConfig): AgentBlogConfig {
@@ -184,6 +237,10 @@ function normalizeConfig(raw: Record<string, unknown>, base: AgentBlogConfig): A
     deliverChannelId: deliverRaw || 'wechat',
     models: normalizeModelList(raw.models, base.models),
     modelSelection: normalizeSelectionMode(raw.modelSelection, base.modelSelection),
+    modelMode: normalizeModelConfigMode(raw.modelMode, base.modelMode),
+    collaborationMode: normalizeCollaborationMode(raw.collaborationMode, base.collaborationMode),
+    discussionRounds: normalizeDiscussionRounds(raw.discussionRounds, base.discussionRounds),
+    researchEnabled: raw.researchEnabled !== undefined ? Boolean(raw.researchEnabled) : base.researchEnabled,
   };
 }
 
@@ -400,18 +457,62 @@ function sanitizeDescription(description: string, body: string): string {
   return fallback.slice(0, 140);
 }
 
+function sanitizeReferences(references?: readonly BlogReferenceItem[]): BlogReferenceItem[] {
+  if (!references?.length) return [];
+  const seen = new Set<string>();
+  const out: BlogReferenceItem[] = [];
+  for (const item of references) {
+    const url = String(item?.url ?? '').trim();
+    if (!url || !/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    const title = String(item?.title ?? url).replace(/[\r\n\[\]]+/g, ' ').trim().slice(0, 140) || url;
+    out.push({ title, url });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+function sanitizeCollaborators(
+  collaborators: readonly BlogModelCredit[] | undefined,
+  leadSpec: string,
+): BlogModelCredit[] {
+  if (!collaborators?.length) return [];
+  const seen = new Set<string>([leadSpec]);
+  const out: BlogModelCredit[] = [];
+  for (const c of collaborators) {
+    const spec = String(c?.spec ?? '').trim();
+    if (!spec || seen.has(spec)) continue;
+    seen.add(spec);
+    out.push({
+      spec,
+      name: String(c?.name ?? spec).trim() || spec,
+      role: 'reviewer',
+    });
+  }
+  return out;
+}
+
 export function renderAgentBlogMarkdown(input: RenderBlogPostInput): string {
   const pubMs = input.pubDateMs ?? Date.now();
   const pubIso = formatShanghaiIso(pubMs);
   const displayTime = formatShanghaiDisplayTime(pubMs);
   const cleanTitle = input.title.replace(/\r?\n/g, ' ').trim() || `F.R.I.D.A.Y. 随笔 ${pubIso.slice(0, 10)}`;
-  const cleanBody = stripTrailingArchiveFooter(stripLeadingFrontmatter(input.content));
+  let cleanBody = stripTrailingArchiveFooter(stripLeadingFrontmatter(input.content));
   const cleanTags = sanitizeTags(input.tags);
   const cleanDescription = sanitizeDescription(input.description, cleanBody);
   const category = (input.category || 'Agent').trim() || 'Agent';
   const author = (input.author || 'F.R.I.D.A.Y.').trim() || 'F.R.I.D.A.Y.';
-  const modeLabel = input.mode === 'chat' ? '与老板对话整理' : '自主随笔';
   const modelDisplay = input.modelName.trim() || input.modelSpec;
+  const peers = sanitizeCollaborators(input.collaborators, input.modelSpec);
+  const isRoundtable = (input.collaborationMode ?? (peers.length > 0 ? 'roundtable' : 'single')) === 'roundtable' && peers.length > 0;
+  const baseModeLabel = input.mode === 'chat' ? '与老板对话整理' : '自主随笔';
+  const modeLabel = isRoundtable ? `${baseModeLabel} · 多模型圆桌协作` : baseModeLabel;
+  const refs = sanitizeReferences(input.references);
+
+  if (refs.length > 0 && !/^##\s*(?:参考|调研来源)/m.test(cleanBody)) {
+    const refLines = refs.map(r => `- [${r.title}](${r.url})`).join('\n');
+    cleanBody = `${cleanBody}\n\n## 参考与调研来源\n\n${refLines}`;
+  }
 
   const frontmatter = [
     '---',
@@ -430,10 +531,15 @@ export function renderAgentBlogMarkdown(input: RenderBlogPostInput): string {
     '---',
   ].join('\n');
 
+  const modelCreditSegment = isRoundtable
+    ? `主笔：${modelDisplay} (\`${input.modelSpec}\`) ｜ 参与讨论：${peers.map(p => `${p.name} (\`${p.spec}\`)`).join('、')}`
+    : `执笔模型：${modelDisplay} (\`${input.modelSpec}\`)`;
+  const researchSegment = refs.length > 0 ? ` ｜ 联网调研：${refs.length} 条参考来源` : '';
+
   const archiveFooter = [
     '---',
     '',
-    `> **写作档案** · 模式：${modeLabel} ｜ 写作时间：${displayTime} ｜ 执笔模型：${modelDisplay} (\`${input.modelSpec}\`) ｜ 作者：${author}`,
+    `> **写作档案** · 模式：${modeLabel} ｜ 写作时间：${displayTime} ｜ ${modelCreditSegment}${researchSegment} ｜ 作者：${author}`,
   ].join('\n');
 
   return `${frontmatter}\n\n${cleanBody}\n\n${archiveFooter}\n`;
@@ -609,6 +715,16 @@ export async function writeCommitAndPushPost(
   const commitSha = shaOut.trim();
   const parsed = parseBlogFrontmatter(rendered);
 
+  const peers = sanitizeCollaborators(input.collaborators, input.modelSpec);
+  const refs = sanitizeReferences(input.references);
+  const collaborationMode: BlogCollaborationMode =
+    (input.collaborationMode ?? (peers.length > 0 ? 'roundtable' : 'single')) === 'roundtable' && peers.length > 0
+      ? 'roundtable'
+      : 'single';
+  const collaborators: BlogModelCredit[] = collaborationMode === 'roundtable'
+    ? [{ spec: input.modelSpec, name: input.modelName.trim() || input.modelSpec, role: 'lead' }, ...peers]
+    : [{ spec: input.modelSpec, name: input.modelName.trim() || input.modelSpec, role: 'lead' }];
+
   return {
     slug,
     relativePath,
@@ -623,5 +739,9 @@ export async function writeCommitAndPushPost(
     modelSpec: input.modelSpec,
     modelName: input.modelName,
     mode: input.mode,
+    collaborators,
+    collaborationMode,
+    references: refs,
+    researchQueries: input.researchQueries ?? [],
   };
 }
