@@ -797,15 +797,49 @@ export function buildSegmentSampleTimes(durationSec, intervalSec) {
 
   const start = Math.min(5, Math.max(1, Math.floor(dur * 0.05)));
   const end = Math.max(start, Math.floor(dur - 3));
+  const effectiveStep = Math.max(step, Math.ceil(Math.max(1, end - start) / 59));
   /** @type {number[]} */
   const times = [];
-  for (let t = start; t <= end; t += step) {
+  for (let t = start; t <= end; t += effectiveStep) {
     times.push(t);
   }
   if (times.length === 0 || end - times[times.length - 1] >= 4) {
     times.push(end);
   }
   return times;
+}
+
+const TERMINAL_UNKNOWN_BACKFILL_REASONS = new Set([
+  'insufficient_coverage',
+  'file_unreadable',
+  'file_empty',
+]);
+
+/**
+ * Return true if an `unknown` backfill reason indicates a file-level failure that
+ * will not resolve on repeated periodic retries without manual intervention/repair.
+ * @param {string | null | undefined} reason
+ * @returns {boolean}
+ */
+export function isTerminalUnknownBackfillReason(reason) {
+  return TERMINAL_UNKNOWN_BACKFILL_REASONS.has(String(reason ?? ''));
+}
+
+/**
+ * Return true if automatic backfill/scan-now should skip a segment
+ * (already labeled `person`/`empty`, or previously settled as `unknown` by backfill/manual).
+ * @param {{ personLabel?: string; classifySource?: string | null } | null | undefined} seg
+ * @returns {boolean}
+ */
+export function shouldSkipAutoBackfillSegment(seg) {
+  if (!seg || seg.personLabel !== 'unknown') return true;
+  if (typeof seg.classifySource === 'string') {
+    const src = seg.classifySource.trim();
+    if (src.startsWith('backfill:') || src.startsWith('manual:')) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

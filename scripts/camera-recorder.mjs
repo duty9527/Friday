@@ -36,9 +36,11 @@ import {
   unsubscribePullPoint,
 } from '../plugins/camera/onvif.mjs';
 import {
+  createTimestampAnomalyWatchdog,
   deleteRawRecordingSegment,
   enforceDiskQuota,
   getStorageOverview,
+  isTimestampAnomalyLine,
   scanCameraRecordings,
   setSegmentLabel,
 } from '../plugins/camera/recordings.mjs';
@@ -48,9 +50,11 @@ import {
   classifyVideoSegment,
   ensurePersonDetectorModel,
   getPersonDetectorModelInfo,
+  isTerminalUnknownBackfillReason,
   parseRawRelPathLocalMs,
   recordPersonClassifierEvent,
   runLocalPersonDetection,
+  shouldSkipAutoBackfillSegment,
 } from '../plugins/camera/person-classifier.mjs';
 
 const BACKOFF_MS = [2000, 5000, 15000, 30000];
@@ -222,6 +226,10 @@ async function main() {
 
     const startedAt = Date.now();
     const stderrLines = [];
+    const dtsWatchdog = createTimestampAnomalyWatchdog();
+    let dtsRestartRequested = false;
+    /** @type {NodeJS.Timeout | null} */
+    let forceKillTimer = null;
     const child = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
     w.child = child;
     w.startedAt = startedAt;
@@ -234,6 +242,35 @@ async function main() {
       if (!text) return;
       for (const line of text.split(/\r?\n/)) {
         const clean = sanitizeCameraError(line, cfg.cameras);
+        const anomaly = dtsWatchdog.recordLine(clean);
+        if (anomaly.triggered && !dtsRestartRequested && !stopping) {
+          dtsRestartRequested = true;
+          w.lastError = 'timestamp discontinuity detected, restarting recorder';
+          console.warn(
+            `[camera-recorder:${w.cam.id}] timestamp discontinuity detected (${anomaly.count}x/10s, sample="${anomaly.sample}"), restarting ffmpeg to protect segment durations`,
+          );
+          try {
+            child.kill('SIGINT');
+          } catch {
+            /* ignore */
+          }
+          forceKillTimer = setTimeout(() => {
+            if (w.child === child && !child.killed) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                /* ignore */
+              }
+            }
+          }, 3000);
+          forceKillTimer.unref?.();
+        }
+        if (
+          dtsRestartRequested &&
+          (isTimestampAnomalyLine(clean) || /pts has no value/i.test(clean) || /changing to \d+/i.test(clean))
+        ) {
+          continue;
+        }
         stderrLines.push(clean);
         if (stderrLines.length > 6) stderrLines.shift();
         console.warn(`[camera-recorder:${w.cam.id}] ${clean}`);
@@ -241,6 +278,10 @@ async function main() {
     });
 
     child.once('exit', (code, signal) => {
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
       if (w.child === child) {
         w.child = null;
         w.startedAt = null;
@@ -250,13 +291,15 @@ async function main() {
         return;
       }
       const aliveMs = Date.now() - startedAt;
-      if (aliveMs > 60_000) {
+      if (aliveMs > 60_000 || (dtsRestartRequested && aliveMs > 15_000)) {
         w.backoffIdx = 0;
       } else {
         w.backoffIdx = Math.min(BACKOFF_MS.length - 1, w.backoffIdx + 1);
       }
       w.restartCount += 1;
-      w.lastError = stderrLines.at(-1) || `exited (code=${code}, signal=${signal})`;
+      if (!dtsRestartRequested) {
+        w.lastError = stderrLines.at(-1) || `exited (code=${code}, signal=${signal})`;
+      }
       const waitMs = BACKOFF_MS[w.backoffIdx];
       console.warn(`[camera-recorder] ${w.cam.id} exited after ${Math.round(aliveMs / 1000)}s, retrying in ${waitMs}ms`);
       writeStatus();
@@ -640,6 +683,7 @@ async function main() {
   // Loop D & E: Local YOLOv8n person detection (live motion-gated + offline high-recall backfill)
   const LIVE_CHECK_RETENTION_MS = 45 * 60_000;
   const BACKFILL_COOLDOWN_MS = 10 * 60_000;
+  const BACKFILL_TERMINAL_UNKNOWN_MAX_ATTEMPTS = 2;
   const MODEL_RETRY_BACKOFF_MS = [60_000, 300_000, 900_000];
   let modelDownloadPromise = null;
   let modelDownloadBackoffIdx = 0;
@@ -647,6 +691,8 @@ async function main() {
   let yoloMutex = Promise.resolve();
   /** @type {Map<string, number>} */
   const backfillCooldownUntil = new Map();
+  /** @type {Map<string, number>} */
+  const backfillUnknownAttempts = new Map();
 
   /** @type {Map<string, {
    *   prevLumaGrid: Buffer | null;
@@ -894,7 +940,7 @@ async function main() {
           const scan = scanCameraRecordings(cfg.storageDir, cam.id, { nowMs });
           const obs = liveObservers.get(cam.id);
           for (const seg of scan.raw) {
-            if (seg.personLabel !== 'unknown') continue;
+            if (shouldSkipAutoBackfillSegment(seg)) continue;
             if (nowMs - seg.mtimeMs <= 120_000) continue;
             const cooldownKey = `${cam.id}/${seg.relPath}`;
             const until = backfillCooldownUntil.get(cooldownKey) ?? 0;
@@ -991,6 +1037,7 @@ async function main() {
           let freedBytes = 0;
 
           if (cls.label === 'person') {
+            backfillUnknownAttempts.delete(`${camId}/${seg.relPath}`);
             setSegmentLabel(cfg.storageDir, camId, seg.relPath, {
               label: 'person',
               maxScore: cls.maxScore,
@@ -1013,6 +1060,7 @@ async function main() {
               `[camera-classifier:${camId}] ${seg.relPath} -> person (${cls.reason}, score=${cls.maxScore.toFixed(2)}, yolo=${cls.yoloFrames}, ${cls.latencyMs}ms)`,
             );
           } else if (cls.label === 'empty') {
+            backfillUnknownAttempts.delete(`${camId}/${seg.relPath}`);
             if (pcCfg.deleteEmpty) {
               const del = deleteRawRecordingSegment(cfg.storageDir, camId, seg.relPath, { nowMs: doneAt });
               deleted = del.deleted;
@@ -1045,10 +1093,35 @@ async function main() {
               latencyMs: cls.latencyMs,
             });
           } else {
-            backfillCooldownUntil.set(`${camId}/${seg.relPath}`, doneAt + BACKFILL_COOLDOWN_MS);
-            console.warn(
-              `[camera-classifier:${camId}] ${seg.relPath} -> unknown (${cls.reason}, sampled=${cls.sampledFrames}, yolo=${cls.yoloFrames}), kept safely`,
-            );
+            const segKey = `${camId}/${seg.relPath}`;
+            if (isTerminalUnknownBackfillReason(cls.reason)) {
+              const attempts = (backfillUnknownAttempts.get(segKey) ?? 0) + 1;
+              if (attempts >= BACKFILL_TERMINAL_UNKNOWN_MAX_ATTEMPTS) {
+                setSegmentLabel(cfg.storageDir, camId, seg.relPath, {
+                  label: 'unknown',
+                  maxScore: cls.maxRawScore,
+                  personCount: 0,
+                  classifiedAt: doneAt,
+                  source: `backfill:${cls.reason}`,
+                });
+                backfillUnknownAttempts.delete(segKey);
+                backfillCooldownUntil.delete(segKey);
+                console.warn(
+                  `[camera-classifier:${camId}] ${seg.relPath} -> unknown (${cls.reason}, sampled=${cls.sampledFrames}, yolo=${cls.yoloFrames}) after ${attempts} attempts, marked settled & kept safely`,
+                );
+              } else {
+                backfillUnknownAttempts.set(segKey, attempts);
+                backfillCooldownUntil.set(segKey, doneAt + BACKFILL_COOLDOWN_MS);
+                console.warn(
+                  `[camera-classifier:${camId}] ${seg.relPath} -> unknown (${cls.reason}, sampled=${cls.sampledFrames}, yolo=${cls.yoloFrames}, attempt=${attempts}/${BACKFILL_TERMINAL_UNKNOWN_MAX_ATTEMPTS}), kept safely`,
+                );
+              }
+            } else {
+              backfillCooldownUntil.set(segKey, doneAt + BACKFILL_COOLDOWN_MS);
+              console.warn(
+                `[camera-classifier:${camId}] ${seg.relPath} -> unknown (${cls.reason}, sampled=${cls.sampledFrames}, yolo=${cls.yoloFrames}), kept safely`,
+              );
+            }
           }
 
           classifierStatus.lastClassifiedAt = doneAt;

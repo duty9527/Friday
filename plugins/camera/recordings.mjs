@@ -835,3 +835,57 @@ export async function extractClipFromRecording(storageDir, cameraId, params) {
   st = statSync(params.outputPath);
   return { outputPath: params.outputPath, sizeBytes: st.size, transcoded: true };
 }
+
+const TIMESTAMP_ANOMALY_PATTERNS = [
+  /non-monotonic dts/i,
+  /packet duration:\s*-\d+/i,
+  /dts:\s*\d+\s+in stream \d+\s+is out of range/i,
+];
+
+/**
+ * Return true if an ffmpeg stderr line indicates an upstream RTP/DTS discontinuity.
+ * @param {string} line
+ * @returns {boolean}
+ */
+export function isTimestampAnomalyLine(line) {
+  const text = String(line ?? '');
+  return TIMESTAMP_ANOMALY_PATTERNS.some(re => re.test(text));
+}
+
+/**
+ * Sliding-window detector for repeated ffmpeg timestamp discontinuity errors
+ * (e.g. after go2rtc reconnects upstream while keeping the downstream RTSP socket open).
+ * @param {{ threshold?: number; windowMs?: number }} [options]
+ */
+export function createTimestampAnomalyWatchdog(options = {}) {
+  const threshold = Math.max(1, Number.isFinite(Number(options.threshold)) ? Math.trunc(Number(options.threshold)) : 8);
+  const windowMs = Math.max(1000, Number.isFinite(Number(options.windowMs)) ? Math.trunc(Number(options.windowMs)) : 10_000);
+  /** @type {number[]} */
+  let hits = [];
+
+  return {
+    /**
+     * @param {string} line
+     * @param {number} [nowMs]
+     * @returns {{ matched: boolean; triggered: boolean; count: number; sample: string | null }}
+     */
+    recordLine(line, nowMs = Date.now()) {
+      if (!isTimestampAnomalyLine(line)) {
+        return { matched: false, triggered: false, count: hits.length, sample: null };
+      }
+      const cutoff = nowMs - windowMs;
+      hits = hits.filter(ts => ts >= cutoff);
+      hits.push(nowMs);
+      const sample = String(line ?? '').trim().slice(0, 180) || null;
+      return {
+        matched: true,
+        triggered: hits.length >= threshold,
+        count: hits.length,
+        sample,
+      };
+    },
+    reset() {
+      hits = [];
+    },
+  };
+}

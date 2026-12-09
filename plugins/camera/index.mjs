@@ -88,6 +88,7 @@ import {
   normalizePersonClassifierConfig,
   recordPersonClassifierEvent,
   runLocalPersonDetection,
+  shouldSkipAutoBackfillSegment,
 } from './person-classifier.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -1253,7 +1254,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         } else {
           const limit = clampInt(args?.limit, 1, 5) ?? 1;
           targets = scan.raw
-            .filter(seg => seg.personLabel === 'unknown' && nowMs - seg.mtimeMs > 120_000)
+            .filter(seg => !shouldSkipAutoBackfillSegment(seg) && nowMs - seg.mtimeMs > 120_000)
             .sort((a, b) => a.mtimeMs - b.mtimeMs || a.relPath.localeCompare(b.relPath))
             .slice(0, limit);
         }

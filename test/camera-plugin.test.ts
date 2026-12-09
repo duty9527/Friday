@@ -27,6 +27,7 @@ import {
 } from '../plugins/camera/onvif.mjs';
 import {
   archiveRecording,
+  createTimestampAnomalyWatchdog,
   deleteRawRecordingSegment,
   deleteSavedRecording,
   enforceDiskQuota,
@@ -66,11 +67,14 @@ import {
   parseNudeNetOutput,
 } from '../plugins/camera/privacy-guard.mjs';
 import {
+  buildSegmentSampleTimes,
   classifyVideoSegment,
   ensurePersonDetectorModel,
+  isTerminalUnknownBackfillReason,
   normalizePersonClassifierConfig,
   parseRawRelPathLocalMs,
   parseYoloPersonOutput,
+  shouldSkipAutoBackfillSegment,
 } from '../plugins/camera/person-classifier.mjs';
 
 function makeTempDir(prefix: string): string {
@@ -1565,4 +1569,63 @@ test('YOLOv8n person classifier: tensor parsing, high-recall boundary recheck, t
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('timestamp anomaly watchdog triggers only on dense DTS discontinuity bursts', () => {
+  const watchdog = createTimestampAnomalyWatchdog({ threshold: 8, windowMs: 10_000 });
+  const baseMs = 1_796_825_000_000;
+
+  assert.equal(watchdog.recordLine('frame= 120 fps=20 q=-1.0', baseMs).matched, false);
+  assert.equal(watchdog.recordLine('Non-monotonic DTS; previous: 100, current: 20', baseMs + 1000).triggered, false);
+  assert.equal(watchdog.recordLine('Non-monotonic DTS; previous: 101, current: 21', baseMs + 2000).triggered, false);
+
+  // Advance past windowMs so earlier 2 sparse hits expire and do not trigger on 6 new hits
+  for (let i = 0; i < 6; i += 1) {
+    const r = watchdog.recordLine(
+      `[mp4 @ 0x1] Packet duration: -146288 / dts: ${4633 + i} in stream 1 is out of range`,
+      baseMs + 20_000 + i * 200,
+    );
+    assert.equal(r.matched, true);
+    assert.equal(r.triggered, false);
+  }
+
+  // 7th and 8th hits inside window trigger
+  assert.equal(
+    watchdog.recordLine('[aost#0:1/copy] Non-monotonic DTS; previous: 100, current: 20', baseMs + 21_500).triggered,
+    false,
+  );
+  const eighth = watchdog.recordLine(
+    '[mp4 @ 0x1] Packet duration: -146288 / dts: 4640 in stream 1 is out of range',
+    baseMs + 21_700,
+  );
+  assert.equal(eighth.triggered, true);
+  assert.equal(eighth.count, 8);
+});
+
+test('person classifier bounds sample times on corrupted durations and skips settled unknown segments', () => {
+  const normalTimes = buildSegmentSampleTimes(600, 20);
+  assert.equal(normalTimes[0], 5);
+  assert.ok(normalTimes.length <= 31);
+
+  const hugeTimes = buildSegmentSampleTimes(15536, 20);
+  assert.ok(hugeTimes.length <= 60);
+  assert.ok(hugeTimes.length >= 30);
+
+  assert.equal(isTerminalUnknownBackfillReason('insufficient_coverage'), true);
+  assert.equal(isTerminalUnknownBackfillReason('file_unreadable'), true);
+  assert.equal(isTerminalUnknownBackfillReason('file_empty'), true);
+  assert.equal(isTerminalUnknownBackfillReason('model_missing'), false);
+  assert.equal(isTerminalUnknownBackfillReason('inference_error'), false);
+
+  assert.equal(shouldSkipAutoBackfillSegment({ personLabel: 'unknown', classifySource: null }), false);
+  assert.equal(
+    shouldSkipAutoBackfillSegment({ personLabel: 'unknown', classifySource: 'backfill:insufficient_coverage' }),
+    true,
+  );
+  assert.equal(
+    shouldSkipAutoBackfillSegment({ personLabel: 'unknown', classifySource: 'manual:insufficient_coverage' }),
+    true,
+  );
+  assert.equal(shouldSkipAutoBackfillSegment({ personLabel: 'person', classifySource: 'live' }), true);
+  assert.equal(shouldSkipAutoBackfillSegment({ personLabel: 'empty', classifySource: 'backfill:no_person_detected' }), true);
 });
