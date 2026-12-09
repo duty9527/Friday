@@ -343,16 +343,28 @@ export function offlineFactory(delayMs = 100): AgentFactory {
             const dateStr = typeof event.logicalDate === 'string' && event.logicalDate ? event.logicalDate : '2026-12-09';
             const topicHint = typeof event.topic === 'string' && event.topic.trim() ? event.topic.trim() : '';
 
+            emit?.({
+              kind: 'thinking',
+              id: turn,
+              text: `[offline-thinking:${stage}] 分析命题边界、校验论证链条与反例前提。`,
+              data: { final: true },
+            });
+
             if (stage === 'plan') {
               const plannedTopic = mode === 'chat'
                 ? (topicHint || '从一次随口聊起的技术念头出发')
                 : (topicHint || `夜深时关于本地 Agent 记忆与边界的思考 (${dateStr})`);
+              const decline = event.forceDeclineRoundtable === true;
               if (tools.some(t => t.name === 'submit_blog_plan')) {
                 await call('submit_blog_plan', JSON.stringify({
                   topic: plannedTopic,
                   thesis: '将零散工程直觉与公开检索资料结合，形成有依据的技术随笔。',
                   angle: mode === 'chat' ? '从对话切入到工程原则' : '从本地 Agent 实践切入到公开基准',
                   searchQueries: ['AI agent memory architecture', 'multi-model collaboration writing'],
+                  requestRoundtable: !decline,
+                  roundtableReason: decline
+                    ? '主题聚焦单一工程实践，单模型基于调研即可论证完整。'
+                    : '涉及多方案工程权衡与反例验证，适合邀请他方模型进行圆桌审校。',
                 }));
               }
               return respond(JSON.stringify({ planned: true, topic: plannedTopic }));
@@ -369,6 +381,36 @@ export function offlineFactory(delayMs = 100): AgentFactory {
                 }));
               }
               return respond(JSON.stringify({ reviewed: true }));
+            }
+
+            if (stage === 'peer_consult') {
+              return respond('从外部模型视角来看，这个论点需要区分状态持久化与上下文召回的成本边界，建议在文章中明确给出失败恢复前提。');
+            }
+
+            if (stage === 'discussion') {
+              const userText = typeof event.userText === 'string' ? event.userText : '';
+              if (/调研|搜索|查一下/.test(userText) && tools.some(t => t.name === 'search_web_research')) {
+                await call('search_web_research', JSON.stringify({
+                  topic: topicHint || userText,
+                  queries: [topicHint || userText],
+                }));
+              }
+              if (/拉.*模型|问问.*模型|引入.*思考|圆桌/.test(userText) && tools.some(t => t.name === 'consult_peer_model')) {
+                const peerOut = await call('consult_peer_model', JSON.stringify({
+                  question: userText,
+                  focus: '请从对立或补充角度审视该论点',
+                }));
+                return respond(`围绕「${topicHint || '当前话题'}」，我结合另一模型意见展开两点判断：${peerOut.slice(0, 120)}`);
+              }
+              if (/整理.*发|发布.*博客|写成博客/.test(userText) && tools.some(t => t.name === 'finish_blog_discussion')) {
+                await call('finish_blog_discussion', JSON.stringify({
+                  outcome: 'publish',
+                  topic: topicHint || '深度讨论后的工程收敛',
+                  focus: '保留讨论中的理论推演与反例校对',
+                }));
+                return respond('好的老板，已收拢刚才的全部讨论与思维脉络，现在生成并发布文章。');
+              }
+              return respond(`关于「${topicHint || '这个话题'}」，核心问题在于因果边界是否闭环。你可以继续追问，或者让我引入其他模型/联网调研一起拆解。`);
             }
 
             const title = mode === 'chat'

@@ -11,8 +11,47 @@ const execFileAsync = promisify(execFile);
 
 export type BlogPublishMode = 'autonomous' | 'chat';
 export type BlogModelSelectionMode = 'rotate' | 'random' | 'priority';
-export type BlogCollaborationMode = 'roundtable' | 'single';
+export type BlogCollaborationMode = 'auto' | 'roundtable' | 'single';
 export type BlogModelConfigMode = 'auto_strongest' | 'custom';
+
+export interface BlogTraceStep {
+  stage: 'boss_discussion' | 'boss_peer_consult' | 'plan' | 'research' | 'draft' | 'roundtable_review' | 'roundtable_synthesize';
+  title: string;
+  timestamp: string;
+  modelSpec?: string;
+  modelName?: string;
+  thinkingLevel?: string;
+  round?: number;
+  thinking?: string;
+  summary?: string;
+  decision?: { requestRoundtable?: boolean; reason?: string };
+  queries?: string[];
+  sources?: Array<{ title: string; url: string; via?: string }>;
+  review?: {
+    summary: string;
+    blindSpots: string[];
+    counterArguments: string[];
+    concreteAdditions: string[];
+    factualChecks: string[];
+  };
+  userPromptPreview?: string;
+}
+
+export interface BlogProcessTrace {
+  version: 1;
+  slug: string;
+  title: string;
+  mode: BlogPublishMode;
+  collaborationMode: 'roundtable' | 'single';
+  roundtableRequested: boolean;
+  roundtableReason?: string;
+  createdAt: string;
+  leadModel: { spec: string; name: string };
+  collaborators: BlogModelCredit[];
+  researchEngines: string[];
+  researchSourceCount: number;
+  steps: BlogTraceStep[];
+}
 
 export interface BlogModelCredit {
   spec: string;
@@ -66,10 +105,11 @@ export interface RenderBlogPostInput {
   modelSpec: string;
   modelName: string;
   collaborators?: BlogModelCredit[];
-  collaborationMode?: BlogCollaborationMode;
+  collaborationMode?: 'roundtable' | 'single';
   discussionRounds?: number;
   references?: BlogReferenceItem[];
   researchQueries?: string[];
+  processTrace?: Omit<BlogProcessTrace, 'slug'>;
   pubDateMs?: number;
   category?: string;
   author?: string;
@@ -78,6 +118,7 @@ export interface RenderBlogPostInput {
 export interface PublishedBlogResult {
   slug: string;
   relativePath: string;
+  traceRelativePath?: string;
   commitSha: string;
   postUrl: string;
   agentColumnUrl: string;
@@ -90,7 +131,7 @@ export interface PublishedBlogResult {
   modelName: string;
   mode: BlogPublishMode;
   collaborators: BlogModelCredit[];
-  collaborationMode: BlogCollaborationMode;
+  collaborationMode: 'roundtable' | 'single';
   references: BlogReferenceItem[];
   researchQueries: string[];
 }
@@ -156,7 +197,7 @@ function defaultAgentBlogConfig(): AgentBlogConfig {
     models: [...DEFAULT_BLOG_MODELS],
     modelSelection: 'rotate',
     modelMode: 'auto_strongest',
-    collaborationMode: 'roundtable',
+    collaborationMode: 'auto',
     discussionRounds: 1,
     researchEnabled: true,
   };
@@ -194,8 +235,8 @@ function normalizeModelConfigMode(raw: unknown, fallback: BlogModelConfigMode): 
 function normalizeCollaborationMode(raw: unknown, fallback: BlogCollaborationMode): BlogCollaborationMode {
   if (raw === undefined) return fallback;
   const val = String(raw).trim();
-  if (val === 'roundtable' || val === 'single') return val;
-  throw new Error('collaborationMode 必须为 "roundtable" | "single"');
+  if (val === 'auto' || val === 'roundtable' || val === 'single') return val;
+  throw new Error('collaborationMode 必须为 "auto" | "roundtable" | "single"');
 }
 
 function normalizeDiscussionRounds(raw: unknown, fallback: number): number {
@@ -535,11 +576,12 @@ export function renderAgentBlogMarkdown(input: RenderBlogPostInput): string {
     ? `主笔：${modelDisplay} (\`${input.modelSpec}\`) ｜ 参与讨论：${peers.map(p => `${p.name} (\`${p.spec}\`)`).join('、')}`
     : `执笔模型：${modelDisplay} (\`${input.modelSpec}\`)`;
   const researchSegment = refs.length > 0 ? ` ｜ 联网调研：${refs.length} 条参考来源` : '';
+  const traceSegment = input.processTrace ? ' ｜ 完整思维链：已归档' : '';
 
   const archiveFooter = [
     '---',
     '',
-    `> **写作档案** · 模式：${modeLabel} ｜ 写作时间：${displayTime} ｜ ${modelCreditSegment}${researchSegment} ｜ 作者：${author}`,
+    `> **写作档案** · 模式：${modeLabel} ｜ 写作时间：${displayTime} ｜ ${modelCreditSegment}${researchSegment}${traceSegment} ｜ 作者：${author}`,
   ].join('\n');
 
   return `${frontmatter}\n\n${cleanBody}\n\n${archiveFooter}\n`;
@@ -684,8 +726,22 @@ export async function writeCommitAndPushPost(
   });
   await writeFile(targetPath, rendered, 'utf8');
 
+  const pathsToAdd = [relativePath];
+  let traceRelativePath: string | undefined;
+  if (input.processTrace) {
+    traceRelativePath = `src/content/blog-traces/${slug}.json`;
+    const traceAbsPath = join(config.repoDir, traceRelativePath);
+    await mkdir(dirname(traceAbsPath), { recursive: true });
+    const fullTrace: BlogProcessTrace = {
+      ...input.processTrace,
+      slug,
+    };
+    await writeFile(traceAbsPath, `${JSON.stringify(fullTrace, null, 2)}\n`, 'utf8');
+    pathsToAdd.push(traceRelativePath);
+  }
+
   const safeCommitTitle = input.title.replace(/[\r\n"]+/g, ' ').trim().slice(0, 72) || slug;
-  await runGit(['add', '--', relativePath], config.repoDir, signal);
+  await runGit(['add', '--', ...pathsToAdd], config.repoDir, signal);
   await runGit(
     [
       '-c',
@@ -717,7 +773,7 @@ export async function writeCommitAndPushPost(
 
   const peers = sanitizeCollaborators(input.collaborators, input.modelSpec);
   const refs = sanitizeReferences(input.references);
-  const collaborationMode: BlogCollaborationMode =
+  const collaborationMode: 'roundtable' | 'single' =
     (input.collaborationMode ?? (peers.length > 0 ? 'roundtable' : 'single')) === 'roundtable' && peers.length > 0
       ? 'roundtable'
       : 'single';
@@ -728,6 +784,7 @@ export async function writeCommitAndPushPost(
   return {
     slug,
     relativePath,
+    ...(traceRelativePath ? { traceRelativePath } : {}),
     commitSha,
     postUrl: `${config.siteUrl}/posts/${slug}`,
     agentColumnUrl: `${config.siteUrl}/agent`,

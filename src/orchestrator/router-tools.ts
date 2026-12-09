@@ -409,6 +409,13 @@ export interface RouterToolsHost {
       force?: boolean;
       notify?: boolean;
     }) => Promise<unknown>;
+    startDiscussion?: (input: {
+      origin?: MessageOrigin;
+      topic: string;
+      initialMessage?: string;
+      model?: string;
+    }) => Promise<unknown>;
+    endDiscussion?: (origin?: MessageOrigin) => boolean;
   };
 }
 
@@ -1500,7 +1507,7 @@ export function createRouterTools(
     },
   }, {
     name: 'manage_blog',
-    description: 'Manage F.R.I.D.A.Y.\'s public Agent blog column on duty-blog (blog.lyvis.ai/agent). Input JSON {action?: "status"|"list"|"config"|"publish_from_chat"|"write_autonomous", topic?, focus?, messageCount?, model?, tags?, force?, limit?, enabled?, models?, modelSelection?: "rotate"|"random"|"priority", modelMode?: "auto_strongest"|"custom", collaborationMode?: "roundtable"|"single", discussionRounds?: 1|2, researchEnabled?, windowStartHHMM?, windowEndHHMM?, deliverChannelId?, repoDir?, remoteUrl?, summary?}. ONLY call publish_from_chat when 老板 explicitly asks to turn recent chat/ideas into a blog post.',
+    description: 'Manage F.R.I.D.A.Y.\'s public Agent blog column on duty-blog (blog.lyvis.ai/agent). Input JSON {action?: "status"|"list"|"config"|"publish_from_chat"|"write_autonomous"|"start_discussion"|"end_discussion", topic?, focus?, initialMessage?, messageCount?, model?, tags?, force?, limit?, enabled?, models?, modelSelection?: "rotate"|"random"|"priority", modelMode?: "auto_strongest"|"custom", collaborationMode?: "auto"|"roundtable"|"single", discussionRounds?: 1|2, researchEnabled?, windowStartHHMM?, windowEndHHMM?, deliverChannelId?, repoDir?, remoteUrl?, summary?}. ONLY call publish_from_chat when 老板 explicitly asks to turn recent chat/ideas into a blog post; call start_discussion when 老板 asks to start a deep blog topic discussion.',
     execute: async input => {
       if (host.isClosing()) throw new Error('Service is shutting down');
       if (!host.blog) throw new Error('博客模块尚未初始化');
@@ -1512,7 +1519,7 @@ export function createRouterTools(
         throw new Error('权限不足：当前声纹成员无权操作 Agent 博客专栏');
       }
       const args = toolInput(input, [
-        'action', 'topic', 'focus', 'messageCount', 'model', 'tags', 'force', 'limit',
+        'action', 'topic', 'focus', 'initialMessage', 'messageCount', 'model', 'tags', 'force', 'limit',
         'enabled', 'models', 'modelSelection', 'modelMode', 'collaborationMode',
         'discussionRounds', 'researchEnabled', 'windowStartHHMM', 'windowEndHHMM',
         'deliverChannelId', 'repoDir', 'remoteUrl', 'summary',
@@ -1562,6 +1569,21 @@ export function createRouterTools(
           notify: false,
         });
         return JSON.stringify({ action: 'write_autonomous', result });
+      }
+      if (action === 'start_discussion') {
+        if (!host.blog.startDiscussion) throw new Error('当前环境不支持博客话题讨论模式');
+        const topic = text(args.topic ?? args.focus ?? '博客话题深度讨论', 'topic', 240);
+        const res = await host.blog.startDiscussion({
+          origin: callerOrigin,
+          topic,
+          initialMessage: args.initialMessage === undefined ? undefined : text(args.initialMessage, 'initialMessage', 2000),
+          model: args.model === undefined ? undefined : text(args.model, 'model', 120),
+        });
+        return JSON.stringify({ action: 'start_discussion', ...(res as Record<string, unknown>) });
+      }
+      if (action === 'end_discussion') {
+        const ended = host.blog.endDiscussion ? host.blog.endDiscussion(callerOrigin) : false;
+        return JSON.stringify({ action: 'end_discussion', ended });
       }
       throw new Error(`Unknown manage_blog action: ${action}`);
     },

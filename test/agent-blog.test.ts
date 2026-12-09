@@ -18,6 +18,7 @@ import {
   saveAgentBlogConfig,
   slugifyBlogSlug,
   syncBlogRepo,
+  type BlogProcessTrace,
   writeCommitAndPushPost,
 } from '../src/blog-repo.js';
 import {
@@ -26,6 +27,7 @@ import {
 } from '../src/blog-research.js';
 import { Coordinator } from '../src/coordinator.js';
 import {
+  AGENT_BLOG_DISCUSSIONS_META_KEY,
   AGENT_BLOG_STATE_META_KEY,
   evaluateNightlyBlogWindow,
   resolveStrongestModelsPerProvider,
@@ -911,7 +913,7 @@ test('Web REST /api/blog-status and /api/blog-configure persist config and pass 
       const initial = await getRes.json() as {
         config: { collaborationMode: string; discussionRounds: number; researchEnabled: boolean; modelMode: string };
       };
-      assert.equal(initial.config.collaborationMode, 'roundtable');
+      assert.equal(initial.config.collaborationMode, 'auto');
       assert.equal(initial.config.discussionRounds, 1);
       assert.equal(initial.config.researchEnabled, true);
       assert.equal(initial.config.modelMode, 'auto_strongest');
@@ -942,4 +944,299 @@ test('Web REST /api/blog-status and /api/blog-configure persist config and pass 
       await daemon.close();
     }
   });
+});
+
+test('Auto collaborationMode allows lead model to request or decline roundtable and archives thinking chains', async () => {
+  // Case 1: Lead model requests roundtable (default in auto) -> executes plan -> draft -> review -> synthesize
+  const bareAgree = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-auto-agree-', async home => {
+      saveAgentBlogConfig(home, {
+        repoDir: join(home, 'duty-blog'),
+        remoteUrl: bareAgree.bareDir,
+        branch: 'main',
+        models: ['google/gemini-4-neon', 'openai/gpt-6.2-sol'],
+        collaborationMode: 'auto',
+        discussionRounds: 1,
+        researchEnabled: false,
+      });
+
+      const virtualNow = Date.parse('2026-12-13T14:40:00.000Z');
+      const stageLog: string[] = [];
+      const baseOffline = offlineFactory(5);
+      const factory: AgentFactory = {
+        ...baseOffline,
+        async create(role, id, tools, options) {
+          if (role !== 'blogger') return baseOffline.create(role, id, tools, options);
+          assert.equal(options?.thinkingLevel, 'high');
+          const inner = await baseOffline.create(role, id, tools, options);
+          return {
+            close: () => inner.close(),
+            async prompt(promptText, signal) {
+              const parsed = JSON.parse(promptText) as { stage?: string };
+              stageLog.push(parsed.stage ?? 'draft');
+              return inner.prompt(promptText, signal);
+            },
+          };
+        },
+      };
+
+      const coordinator = new Coordinator(home, factory, {
+        now: () => virtualNow,
+        random: () => 0.05,
+        agentBlogEnabled: true,
+        agentBlogCheckIntervalMs: 25,
+      });
+      try {
+        await coordinator.ready();
+        await until(() => {
+          const st = coordinator.store.conversation.meta<{ lastPublishedDate?: string }>(AGENT_BLOG_STATE_META_KEY);
+          return st?.lastPublishedDate === '2026-12-13';
+        });
+
+        assert.deepEqual(stageLog, ['plan', 'draft', 'review', 'synthesize']);
+        const verifyDir = join(bareAgree.rootDir, 'verify-auto-agree');
+        await runGit(['clone', '--branch', 'main', bareAgree.bareDir, verifyDir]);
+        const post = (await listBlogPosts(verifyDir)).find(p => p.category === 'Agent' && p.pubDateCN === '2026-12-13');
+        assert.ok(post);
+
+        const mdText = await readFile(join(verifyDir, 'src', 'content', 'blog', post.fileName), 'utf8');
+        assert.equal(mdText.includes('完整思维链：已归档'), true);
+
+        const traceRaw = await readFile(join(verifyDir, 'src', 'content', 'blog-traces', `${post.slug}.json`), 'utf8');
+        const trace = JSON.parse(traceRaw) as BlogProcessTrace;
+        assert.equal(trace.collaborationMode, 'roundtable');
+        assert.equal(trace.roundtableRequested, true);
+        assert.ok(trace.steps.some(s => s.stage === 'plan' && (s.thinking?.length ?? 0) > 0));
+        assert.ok(trace.steps.some(s => s.stage === 'roundtable_review' && (s.thinking?.length ?? 0) > 0));
+        assert.ok(trace.steps.some(s => s.stage === 'roundtable_synthesize' && (s.thinking?.length ?? 0) > 0));
+      } finally {
+        await coordinator.close();
+      }
+    });
+  } finally {
+    await bareAgree.cleanup();
+  }
+
+  // Case 2: Lead model declines roundtable -> runs plan -> draft only and archives single-model thinking trace
+  const bareDecline = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-auto-decline-', async home => {
+      saveAgentBlogConfig(home, {
+        repoDir: join(home, 'duty-blog'),
+        remoteUrl: bareDecline.bareDir,
+        branch: 'main',
+        models: ['google/gemini-4-neon', 'openai/gpt-6.2-sol'],
+        collaborationMode: 'auto',
+        discussionRounds: 1,
+        researchEnabled: false,
+      });
+
+      const virtualNow = Date.parse('2026-12-14T14:40:00.000Z');
+      const stageLog: string[] = [];
+      const baseOffline = offlineFactory(5);
+      const factory: AgentFactory = {
+        ...baseOffline,
+        async create(role, id, tools, options) {
+          if (role !== 'blogger') return baseOffline.create(role, id, tools, options);
+          const inner = await baseOffline.create(role, id, tools, options);
+          return {
+            close: () => inner.close(),
+            async prompt(promptText, signal) {
+              const parsed = JSON.parse(promptText) as Record<string, unknown>;
+              const stage = typeof parsed.stage === 'string' ? parsed.stage : 'draft';
+              stageLog.push(stage);
+              if (stage === 'plan') {
+                return inner.prompt(JSON.stringify({ ...parsed, forceDeclineRoundtable: true }), signal);
+              }
+              return inner.prompt(promptText, signal);
+            },
+          };
+        },
+      };
+
+      const coordinator = new Coordinator(home, factory, {
+        now: () => virtualNow,
+        random: () => 0.05,
+        agentBlogEnabled: true,
+        agentBlogCheckIntervalMs: 25,
+      });
+      try {
+        await coordinator.ready();
+        await until(() => {
+          const st = coordinator.store.conversation.meta<{ lastPublishedDate?: string }>(AGENT_BLOG_STATE_META_KEY);
+          return st?.lastPublishedDate === '2026-12-14';
+        });
+
+        assert.deepEqual(stageLog, ['plan', 'draft']);
+        const verifyDir = join(bareDecline.rootDir, 'verify-auto-decline');
+        await runGit(['clone', '--branch', 'main', bareDecline.bareDir, verifyDir]);
+        const post = (await listBlogPosts(verifyDir)).find(p => p.category === 'Agent' && p.pubDateCN === '2026-12-14');
+        assert.ok(post);
+
+        const mdText = await readFile(join(verifyDir, 'src', 'content', 'blog', post.fileName), 'utf8');
+        assert.equal(mdText.includes('执笔模型：Gemini 4 Neon (`google/gemini-4-neon`)'), true);
+        assert.equal(mdText.includes('参与讨论：'), false);
+
+        const traceRaw = await readFile(join(verifyDir, 'src', 'content', 'blog-traces', `${post.slug}.json`), 'utf8');
+        const trace = JSON.parse(traceRaw) as BlogProcessTrace;
+        assert.equal(trace.collaborationMode, 'single');
+        assert.equal(trace.roundtableRequested, false);
+        assert.deepEqual(trace.steps.map(s => s.stage), ['plan', 'draft']);
+        assert.ok(trace.steps.every(s => (s.thinking?.length ?? 0) > 0));
+      } finally {
+        await coordinator.close();
+      }
+    });
+  } finally {
+    await bareDecline.cleanup();
+  }
+});
+
+test('Boss IM blog discussion mode locks session, supports peer consult & research, publishes combined trace, and supports fast exit', async () => {
+  const bare = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-discussion-', async home => {
+      saveAgentBlogConfig(home, {
+        repoDir: join(home, 'duty-blog'),
+        remoteUrl: bare.bareDir,
+        branch: 'main',
+        models: ['google/gemini-4-neon', 'openai/gpt-6.2-sol'],
+        collaborationMode: 'auto',
+        discussionRounds: 1,
+        researchEnabled: true,
+      });
+
+      const routerHits: string[] = [];
+      const bloggerStages: string[] = [];
+      const baseOffline = offlineFactory(5);
+      const factory: AgentFactory = {
+        ...baseOffline,
+        async create(role, id, tools, options) {
+          if (role === 'router') {
+            const inner = await baseOffline.create(role, id, tools, options);
+            return {
+              close: () => inner.close(),
+              async prompt(promptText, signal) {
+                routerHits.push(promptText);
+                if (promptText.includes('启动博客深度讨论')) {
+                  const manageBlog = tools.find(t => t.name === 'manage_blog');
+                  assert.ok(manageBlog);
+                  await manageBlog.execute(
+                    JSON.stringify({
+                      action: 'start_discussion',
+                      topic: '个人 Agent 的记忆衰减与验证边界',
+                    }),
+                    'call-start-blog-discussion',
+                  );
+                  return '已进入博客深度讨论模式。';
+                }
+                return inner.prompt(promptText, signal);
+              },
+            };
+          }
+          if (role === 'blogger') {
+            assert.equal(options?.thinkingLevel, 'high');
+            const inner = await baseOffline.create(role, id, tools, options);
+            return {
+              close: () => inner.close(),
+              async prompt(promptText, signal) {
+                try {
+                  const parsed = JSON.parse(promptText) as { stage?: string };
+                  bloggerStages.push(parsed.stage ?? 'draft');
+                } catch {
+                  bloggerStages.push('raw');
+                }
+                return inner.prompt(promptText, signal);
+              },
+            };
+          }
+          return baseOffline.create(role, id, tools, options);
+        },
+      };
+
+      const wechatOrigin = { channel: 'wechat' as const, chatId: 'wx-boss-1', speakerRole: 'owner' as const };
+      const coordinator = new Coordinator(home, factory, {
+        now: () => Date.parse('2026-12-15T14:20:00.000Z'),
+        agentBlogEnabled: true,
+        agentBlogCheckIntervalMs: 60_000,
+        researchRunner: async ({ topic, queries }) => ({
+          queries,
+          summary: `实时检索确认「${topic}」存在清晰边界。`,
+          sources: [
+            { title: 'Epistemic Boundaries Note', url: 'https://example.org/epistemic', snippet: 'Verification comes before confidence', via: 'google_search' },
+          ],
+          usedEngines: ['google_search'],
+          researchedAt: '2026-12-15T14:20:00.000Z',
+        }),
+      });
+
+      try {
+        await coordinator.ready();
+
+        const sendAndWait = async (reqId: string, text: string) => {
+          const userMsg = coordinator.chat(reqId, text, [], wechatOrigin);
+          await until(() =>
+            coordinator.store.conversation.allMessages(50).some(
+              m => m.replyTo === userMsg.id && m.role === 'assistant' && m.status === 'completed',
+            ),
+          );
+          const reply = coordinator.store.conversation.allMessages(50).find(
+            m => m.replyTo === userMsg.id && m.role === 'assistant' && m.status === 'completed',
+          );
+          assert.ok(reply);
+          return reply;
+        };
+
+        // Turn 1: Router enters discussion mode
+        await sendAndWait('req-disc-1', '启动博客深度讨论：个人 Agent 的记忆衰减与验证边界');
+        assert.equal(routerHits.length, 1);
+
+        // Turn 2: Direct Boss discussion (bypasses Router) + live search research
+        const res2 = await sendAndWait('req-disc-2', '先帮我搜索调研一下相关边界论据');
+        assert.equal(routerHits.length, 1, 'Router must be bypassed during active blog discussion');
+        assert.ok(res2.text.length > 0);
+
+        // Turn 3: Bring in another strongest model's thinking
+        const res3 = await sendAndWait('req-disc-3', '拉另一个模型问问反向视角');
+        assert.equal(routerHits.length, 1, 'Router must still be bypassed');
+        assert.ok(res3.text.length > 0);
+
+        // Turn 4: Publish the discussion into duty-blog
+        const res4 = await sendAndWait('req-disc-4', '整理发表成博客吧');
+        assert.equal(routerHits.length, 1);
+        assert.equal(res4.text.includes('整理成篇并发布'), true);
+
+        // Active discussion is cleared after publishing
+        const activeAfterPublish = coordinator.store.conversation.meta<Record<string, unknown>>(AGENT_BLOG_DISCUSSIONS_META_KEY) ?? {};
+        assert.equal(Object.keys(activeAfterPublish).length, 0);
+        assert.ok(bloggerStages.includes('discussion'));
+        assert.ok(bloggerStages.includes('peer_consult'));
+
+        const verifyDir = join(bare.rootDir, 'verify-discussion');
+        await runGit(['clone', '--branch', 'main', bare.bareDir, verifyDir]);
+        const post = (await listBlogPosts(verifyDir)).find(p => p.category === 'Agent' && p.pubDateCN === '2026-12-15');
+        assert.ok(post);
+
+        const traceRaw = await readFile(join(verifyDir, 'src', 'content', 'blog-traces', `${post.slug}.json`), 'utf8');
+        const trace = JSON.parse(traceRaw) as BlogProcessTrace;
+        assert.equal(trace.mode, 'chat');
+        assert.ok(trace.steps.some(s => s.stage === 'boss_discussion' && (s.thinking?.length ?? 0) > 0));
+        assert.ok(trace.steps.some(s => s.stage === 'boss_peer_consult' && (s.thinking?.length ?? 0) > 0));
+
+        // Turn 5 & 6: Enter again and exit cleanly via fast slash command
+        await sendAndWait('req-disc-5', '启动博客深度讨论：测试快速退出');
+        const exitRes = await sendAndWait('req-disc-6', '/结束博客讨论');
+        assert.equal(exitRes.text.includes('已退出博客话题'), true);
+
+        // Subsequent message routes through normal Router again
+        await sendAndWait('req-disc-7', '恢复普通对话路由检查');
+        assert.equal(routerHits.length, 3);
+      } finally {
+        await coordinator.close();
+      }
+    });
+  } finally {
+    await bare.cleanup();
+  }
 });

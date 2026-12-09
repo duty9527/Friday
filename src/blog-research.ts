@@ -24,7 +24,7 @@ export interface BlogResearchOptions {
   maxSources?: number;
 }
 
-const GROUNDING_MODELS = ['gemini-2.5-flash', 'gemini-4-carbon'] as const;
+const GROUNDING_MODELS = ['gemini-4-carbon', 'gemini-2.5-flash'] as const;
 
 function isPrivateOrReservedIpv4(host: string): boolean {
   const parts = host.split('.');

@@ -1,13 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import type { AgentFactory, AgentTool } from '../agent.js';
+import type { AgentFactory, AgentObservation, AgentTool } from '../agent.js';
 import {
   type AgentBlogConfig,
   type BlogCollaborationMode,
   type BlogModelCredit,
   type BlogPostSummary,
+  type BlogProcessTrace,
   type BlogPublishMode,
   type BlogReferenceItem,
+  type BlogTraceStep,
   type PublishedBlogResult,
+  formatShanghaiDisplayTime,
   getShanghaiClockParts,
   hasAgentPostForDate,
   listBlogPosts,
@@ -20,6 +23,7 @@ import {
 import {
   type BlogResearchDossier,
   type BlogResearchOptions,
+  type BlogResearchSource,
   conductBlogResearch,
 } from '../blog-research.js';
 import { publicData } from '../conversation.js';
@@ -29,11 +33,12 @@ import { text } from '../protocol.js';
 import { formatFlowSessionId } from '../session.js';
 import type { Store } from '../store.js';
 import type { MessageOrigin, ModelProviderView } from '../view.js';
-import { parseStringArray, toolInput } from './router-tools.js';
+import { imSessionKey, parseStringArray, toolInput } from './router-tools.js';
 import { isRunningUnderNodeTest } from './subconscious-loop.js';
 import { resolveStoreChannelOrigin } from './timer-scheduler.js';
 
 export const AGENT_BLOG_STATE_META_KEY = 'agent_blog_state';
+export const AGENT_BLOG_DISCUSSIONS_META_KEY = 'agent_blog_discussions';
 
 export interface AgentBlogState {
   scheduledDate?: string;
@@ -50,9 +55,42 @@ export interface AgentBlogState {
   lastPublishedUrl?: string;
   lastPublishedCollaborators?: BlogModelCredit[];
   lastPublishedResearchCount?: number;
-  lastPublishedCollaborationMode?: BlogCollaborationMode;
+  lastPublishedCollaborationMode?: 'roundtable' | 'single';
   lastError?: string;
   modelRotationIndex?: number;
+}
+
+export interface BlogDiscussionPeerConsultation {
+  modelSpec: string;
+  modelName: string;
+  question: string;
+  thinking?: string;
+  response: string;
+  atDisplay: string;
+}
+
+export interface BlogDiscussionTurn {
+  turnIndex: number;
+  at: number;
+  atDisplay: string;
+  userText: string;
+  assistantText: string;
+  modelSpec: string;
+  modelName: string;
+  thinkingLevel: string;
+  thinking?: string;
+  peerConsultations?: BlogDiscussionPeerConsultation[];
+  researchSources?: BlogResearchSource[];
+}
+
+export interface BlogDiscussionSession {
+  id: string;
+  sessionKey: string;
+  topic: string;
+  startedAt: number;
+  updatedAt: number;
+  leadModel: BlogModelCandidate;
+  turns: BlogDiscussionTurn[];
 }
 
 export interface AgentBlogRuntime {
@@ -96,6 +134,14 @@ export interface SelectableBlogModel {
   reasoning: boolean;
 }
 
+export interface ActiveBlogDiscussionSummary {
+  sessionKey: string;
+  topic: string;
+  leadModel: BlogModelCandidate;
+  turnCount: number;
+  updatedAt: number;
+}
+
 export interface AgentBlogStatusView {
   enabled: boolean;
   running: boolean;
@@ -104,6 +150,7 @@ export interface AgentBlogStatusView {
   state: AgentBlogState;
   resolvedModels: BlogModelCandidate[];
   availableModels: SelectableBlogModel[];
+  activeDiscussions: ActiveBlogDiscussionSummary[];
 }
 
 interface DraftPlanSubmission {
@@ -111,6 +158,8 @@ interface DraftPlanSubmission {
   thesis: string;
   angle: string;
   searchQueries: string[];
+  requestRoundtable?: boolean;
+  roundtableReason?: string;
 }
 
 interface DraftReviewSubmission {
@@ -127,12 +176,16 @@ interface DraftPostSubmission {
   description: string;
   tags: string[];
   content: string;
+  requestRoundtable?: boolean;
+  roundtableReason?: string;
 }
 
 interface PeerReviewEntry {
   model: BlogModelCandidate;
   round: number;
   review: DraftReviewSubmission;
+  thinking?: string;
+  timestamp: string;
 }
 
 const KNOWN_MODEL_DISPLAY_NAMES: Record<string, string> = {
@@ -152,8 +205,36 @@ const PROVIDER_STRONGEST_PREFERENCE: Record<string, readonly string[]> = {
   'opencode-go': ['deepseek-v4-pro', 'qwen4-max', 'kimi-k3.1-pro', 'kimi-k3', 'deepseek-v4.1-flash'],
 };
 
+const EXIT_DISCUSSION_RE = /^\/?(?:exit-blog|结束博客讨论|退出博客讨论|结束话题讨论)$/i;
+
 function isClaudeModelId(modelId: string): boolean {
   return /claude/i.test(modelId);
+}
+
+function createThinkingCollector(maxChars = 32_000): {
+  onEvent: (event: AgentObservation) => void;
+  getThinking: () => string | undefined;
+} {
+  let streamed = '';
+  const finalBlocks: string[] = [];
+  return {
+    onEvent(event: AgentObservation) {
+      if (event.kind !== 'thinking' || typeof event.text !== 'string' || !event.text) return;
+      const isFinal = Boolean(
+        event.data && typeof event.data === 'object' && (event.data as { final?: unknown }).final === true,
+      );
+      if (isFinal) {
+        finalBlocks.push(event.text);
+      } else {
+        streamed += event.text;
+      }
+    },
+    getThinking(): string | undefined {
+      const raw = (finalBlocks.length > 0 ? finalBlocks.join('\n\n') : streamed).trim();
+      if (!raw) return undefined;
+      return String(publicData(raw)).slice(0, maxChars).trim() || undefined;
+    },
+  };
 }
 
 export function resolveStrongestModelsPerProvider(
@@ -368,7 +449,17 @@ function tryParseDraftJsonFallback(rawText: string): DraftPostSubmission | undef
   const tags = Array.isArray(parsed.tags)
     ? parsed.tags.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6)
     : [];
-  return { title, slug, description, tags, content };
+  const requestRoundtable = typeof parsed.requestRoundtable === 'boolean' ? parsed.requestRoundtable : undefined;
+  const roundtableReason = typeof parsed.roundtableReason === 'string' ? parsed.roundtableReason.trim() : undefined;
+  return {
+    title,
+    slug,
+    description,
+    tags,
+    content,
+    ...(requestRoundtable !== undefined ? { requestRoundtable } : {}),
+    ...(roundtableReason ? { roundtableReason } : {}),
+  };
 }
 
 function tryParsePlanJsonFallback(rawText: string): DraftPlanSubmission | undefined {
@@ -381,7 +472,16 @@ function tryParsePlanJsonFallback(rawText: string): DraftPlanSubmission | undefi
   const searchQueries = Array.isArray(parsed.searchQueries)
     ? parsed.searchQueries.map(q => String(q ?? '').trim()).filter(Boolean).slice(0, 4)
     : [];
-  return { topic, thesis, angle, searchQueries };
+  const requestRoundtable = typeof parsed.requestRoundtable === 'boolean' ? parsed.requestRoundtable : undefined;
+  const roundtableReason = typeof parsed.roundtableReason === 'string' ? parsed.roundtableReason.trim() : undefined;
+  return {
+    topic,
+    thesis,
+    angle,
+    searchQueries,
+    ...(requestRoundtable !== undefined ? { requestRoundtable } : {}),
+    ...(roundtableReason ? { roundtableReason } : {}),
+  };
 }
 
 function tryParseReviewJsonFallback(rawText: string): DraftReviewSubmission | undefined {
@@ -431,6 +531,51 @@ export class AgentBlogController {
     this.host.store.conversation.setMeta(AGENT_BLOG_STATE_META_KEY, state);
   }
 
+  private readDiscussionsMap(): Record<string, BlogDiscussionSession> {
+    const raw = this.host.store.conversation.meta<Record<string, BlogDiscussionSession>>(AGENT_BLOG_DISCUSSIONS_META_KEY);
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  }
+
+  private writeDiscussionsMap(map: Record<string, BlogDiscussionSession>): void {
+    this.host.store.conversation.setMeta(AGENT_BLOG_DISCUSSIONS_META_KEY, map);
+  }
+
+  private resolveSessionKey(origin?: MessageOrigin): string {
+    return imSessionKey(origin) ?? 'local';
+  }
+
+  hasActiveDiscussion(origin?: MessageOrigin): boolean {
+    const key = this.resolveSessionKey(origin);
+    return Boolean(this.readDiscussionsMap()[key]);
+  }
+
+  getActiveDiscussion(origin?: MessageOrigin): BlogDiscussionSession | undefined {
+    const key = this.resolveSessionKey(origin);
+    return this.readDiscussionsMap()[key];
+  }
+
+  listActiveDiscussions(): ActiveBlogDiscussionSummary[] {
+    const map = this.readDiscussionsMap();
+    return Object.values(map)
+      .map(s => ({
+        sessionKey: s.sessionKey,
+        topic: s.topic,
+        leadModel: s.leadModel,
+        turnCount: s.turns.length,
+        updatedAt: s.updatedAt,
+      }))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  endDiscussion(origin?: MessageOrigin): boolean {
+    const key = this.resolveSessionKey(origin);
+    const map = this.readDiscussionsMap();
+    if (!map[key]) return false;
+    delete map[key];
+    this.writeDiscussionsMap(map);
+    return true;
+  }
+
   getConfig(): AgentBlogConfig {
     return loadAgentBlogConfig(this.host.home);
   }
@@ -445,6 +590,7 @@ export class AgentBlogController {
     activeMode?: BlogPublishMode;
     config: AgentBlogConfig;
     state: AgentBlogState;
+    activeDiscussions: ActiveBlogDiscussionSummary[];
   } {
     return {
       enabled: this.isEnabled(),
@@ -452,6 +598,7 @@ export class AgentBlogController {
       ...(this.activeRun ? { activeMode: this.activeRun.mode } : {}),
       config: this.getConfig(),
       state: this.readState(),
+      activeDiscussions: this.listActiveDiscussions(),
     };
   }
 
@@ -467,6 +614,7 @@ export class AgentBlogController {
       state,
       resolvedModels: candidates,
       availableModels,
+      activeDiscussions: this.listActiveDiscussions(),
     };
   }
 
@@ -575,6 +723,412 @@ export class AgentBlogController {
     return promise;
   }
 
+  async startDiscussion(input: {
+    origin?: MessageOrigin;
+    topic: string;
+    initialMessage?: string;
+    model?: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    session: BlogDiscussionSession;
+    reply: string;
+    ended: boolean;
+    published?: PublishedBlogResult;
+  }> {
+    if (this.host.isClosing()) throw new Error('Service is shutting down');
+    const config = this.getConfig();
+    const state = this.readState();
+    const { candidates } = await this.resolveCandidatePool(config, state, input.model);
+    const leadModel = candidates[0] ?? { spec: 'google/gemini-4-neon', displayName: 'Gemini 4 Neon' };
+
+    const sessionKey = this.resolveSessionKey(input.origin);
+    const nowTs = this.now();
+    const session: BlogDiscussionSession = {
+      id: randomUUID(),
+      sessionKey,
+      topic: input.topic.trim(),
+      startedAt: nowTs,
+      updatedAt: nowTs,
+      leadModel,
+      turns: [],
+    };
+    const map = this.readDiscussionsMap();
+    map[sessionKey] = session;
+    this.writeDiscussionsMap(map);
+
+    const firstTurnText = input.initialMessage?.trim() || `进入博客话题深度讨论：《${session.topic}》。请先给出你的核心观点、理论框架，或向我提出关键反问。`;
+    const turnRes = await this.handleDiscussionTurn({
+      origin: input.origin,
+      userText: firstTurnText,
+      signal: input.signal,
+    });
+    const refreshed = this.readDiscussionsMap()[sessionKey] ?? session;
+    return {
+      session: refreshed,
+      reply: turnRes.reply,
+      ended: turnRes.ended,
+      ...(turnRes.published ? { published: turnRes.published } : {}),
+    };
+  }
+
+  async handleDiscussionTurn(input: {
+    origin?: MessageOrigin;
+    userText: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    reply: string;
+    ended: boolean;
+    published?: PublishedBlogResult;
+    thinking?: string;
+  }> {
+    if (this.host.isClosing()) throw new Error('Service is shutting down');
+    const sessionKey = this.resolveSessionKey(input.origin);
+    const map = this.readDiscussionsMap();
+    const session = map[sessionKey];
+    if (!session) {
+      throw new Error('当前会话未处于博客话题讨论模式');
+    }
+
+    const trimmedUser = input.userText.trim();
+    if (EXIT_DISCUSSION_RE.test(trimmedUser)) {
+      delete map[sessionKey];
+      this.writeDiscussionsMap(map);
+      return {
+        reply: `已退出博客话题《${session.topic}》讨论模式，恢复正常日常对话。`,
+        ended: true,
+      };
+    }
+
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort(input.signal?.reason);
+    input.signal?.addEventListener('abort', onParentAbort, { once: true });
+    if (input.signal?.aborted) onParentAbort();
+
+    try {
+      const config = this.getConfig();
+      const state = this.readState();
+      const { candidates } = await this.resolveCandidatePool(config, state);
+      const turnPeerConsultations: BlogDiscussionPeerConsultation[] = [];
+      const turnResearchSources: BlogResearchSource[] = [];
+      let pendingFinish:
+        | { outcome: 'publish' | 'exit'; topic?: string; focus?: string; tags?: string[] }
+        | undefined;
+
+      const discussionTools: AgentTool[] = [
+        {
+          name: 'consult_peer_model',
+          description: 'Invite another vendor\'s strongest model with high thinking mode to contribute an independent viewpoint or critique during the Boss discussion. Input JSON: {question, focus?, preferredModel?}.',
+          execute: async rawToolInput => {
+            controller.signal.throwIfAborted();
+            const args = toolInput(rawToolInput, ['question', 'focus', 'preferredModel']);
+            const question = text(args.question, 'question', 2000);
+            const focus = args.focus === undefined ? undefined : text(args.focus, 'focus', 1000);
+            const preferredModel = args.preferredModel === undefined ? undefined : text(args.preferredModel, 'preferredModel', 120);
+
+            const peerPool = candidates.filter(c => c.spec !== session.leadModel.spec);
+            const chosenPeer = preferredModel
+              ? (peerPool.find(c => c.spec === resolvePreferredModelAlias(preferredModel, peerPool.map(p => p.spec))) ?? peerPool[0])
+              : peerPool[0];
+            if (!chosenPeer) {
+              return JSON.stringify({ ok: false, error: '当前没有其他可用的跨厂商强模型' });
+            }
+
+            const peerThinking = createThinkingCollector();
+            const peerSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+            let peerAgent: Awaited<ReturnType<AgentFactory['create']>> | undefined;
+            try {
+              peerAgent = await this.host.factory.create('blogger', `blog-peer-consult-${randomUUID()}`, [], {
+                execution: 'snapshot',
+                cwd: config.repoDir,
+                model: chosenPeer.spec,
+                thinkingLevel: 'high',
+                onEvent: peerThinking.onEvent,
+              });
+              const peerReply = await peerAgent.prompt(JSON.stringify({
+                kind: 'AGENT_BLOG',
+                mode: 'chat',
+                stage: 'peer_consult',
+                topic: session.topic,
+                question,
+                ...(focus ? { focus } : {}),
+                discussionHistory: session.turns.map(t => ({
+                  turn: t.turnIndex,
+                  user: t.userText,
+                  assistant: t.assistantText,
+                })),
+              }), peerSignal);
+              const entry: BlogDiscussionPeerConsultation = {
+                modelSpec: chosenPeer.spec,
+                modelName: chosenPeer.displayName,
+                question,
+                thinking: peerThinking.getThinking(),
+                response: peerReply.trim(),
+                atDisplay: formatShanghaiDisplayTime(this.now()),
+              };
+              turnPeerConsultations.push(entry);
+              return JSON.stringify({
+                ok: true,
+                modelSpec: entry.modelSpec,
+                modelName: entry.modelName,
+                response: entry.response,
+              });
+            } finally {
+              peerAgent?.close();
+            }
+          },
+        },
+        {
+          name: 'search_web_research',
+          description: 'Run live web search research during the Boss topic discussion to ground arguments in latest facts and sources. Input JSON: {queries, topic?}.',
+          execute: async rawToolInput => {
+            controller.signal.throwIfAborted();
+            const args = toolInput(rawToolInput, ['queries', 'topic']);
+            const queries = parseStringArray(args.queries, 'queries', 4, 120) ?? [session.topic];
+            const topic = args.topic === undefined ? session.topic : text(args.topic, 'topic', 200);
+            const dossier = await this.runResearchStage({
+              controller,
+              topic,
+              queries,
+            });
+            for (const src of dossier?.sources ?? []) {
+              if (!turnResearchSources.some(existing => existing.url === src.url)) {
+                turnResearchSources.push(src);
+              }
+            }
+            return JSON.stringify({
+              ok: true,
+              summary: dossier?.summary ?? '',
+              sources: dossier?.sources ?? [],
+            });
+          },
+        },
+        {
+          name: 'finish_blog_discussion',
+          description: 'Exit the Boss blog topic discussion mode, optionally synthesizing the full discussion into a published blog post. ONLY call when 老板 explicitly asks to publish or exit. Input JSON: {outcome: "publish"|"exit", topic?, focus?, tags?}.',
+          execute: async rawToolInput => {
+            controller.signal.throwIfAborted();
+            const args = toolInput(rawToolInput, ['outcome', 'topic', 'focus', 'tags']);
+            const outcome = text(args.outcome, 'outcome', 16);
+            if (outcome !== 'publish' && outcome !== 'exit') {
+              throw new Error('outcome must be "publish" or "exit"');
+            }
+            pendingFinish = {
+              outcome,
+              topic: args.topic === undefined ? undefined : text(args.topic, 'topic', 240),
+              focus: args.focus === undefined ? undefined : text(args.focus, 'focus', 1000),
+              tags: parseStringArray(args.tags, 'tags', 6, 32),
+            };
+            return JSON.stringify({ ok: true, outcome });
+          },
+        },
+      ];
+
+      const leadThinking = createThinkingCollector();
+      const combinedSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]);
+      let agent: Awaited<ReturnType<AgentFactory['create']>> | undefined;
+      let replyText = '';
+      try {
+        agent = await this.host.factory.create('blogger', `blog-discuss-${randomUUID()}`, discussionTools, {
+          execution: 'snapshot',
+          cwd: config.repoDir,
+          model: session.leadModel.spec,
+          thinkingLevel: 'high',
+          onEvent: leadThinking.onEvent,
+        });
+        replyText = (await agent.prompt(JSON.stringify({
+          kind: 'AGENT_BLOG',
+          mode: 'chat',
+          stage: 'discussion',
+          topic: session.topic,
+          userText: trimmedUser,
+          // Uncapped full discussion history so deep topic exploration never loses context.
+          discussionHistory: session.turns.map(t => ({
+            turn: t.turnIndex,
+            at: t.atDisplay,
+            user: t.userText,
+            assistant: t.assistantText,
+            peerConsultations: (t.peerConsultations ?? []).map(p => ({
+              model: `${p.modelName} (${p.modelSpec})`,
+              question: p.question,
+              response: p.response,
+            })),
+            sources: (t.researchSources ?? []).map(s => ({ title: s.title, url: s.url })),
+          })),
+        }), combinedSignal)).trim();
+      } finally {
+        agent?.close();
+      }
+
+      const turnAt = this.now();
+      const recordedThinking = leadThinking.getThinking();
+      const nextTurn: BlogDiscussionTurn = {
+        turnIndex: session.turns.length + 1,
+        at: turnAt,
+        atDisplay: formatShanghaiDisplayTime(turnAt),
+        userText: String(publicData(trimmedUser)),
+        assistantText: String(publicData(replyText)),
+        modelSpec: session.leadModel.spec,
+        modelName: session.leadModel.displayName,
+        thinkingLevel: 'high',
+        ...(recordedThinking ? { thinking: recordedThinking } : {}),
+        ...(turnPeerConsultations.length > 0 ? { peerConsultations: turnPeerConsultations } : {}),
+        ...(turnResearchSources.length > 0 ? { researchSources: turnResearchSources } : {}),
+      };
+      session.turns.push(nextTurn);
+      session.updatedAt = turnAt;
+
+      const latestMap = this.readDiscussionsMap();
+      if (pendingFinish?.outcome === 'exit') {
+        delete latestMap[sessionKey];
+        this.writeDiscussionsMap(latestMap);
+        return {
+          reply: replyText || `已退出博客话题《${session.topic}》讨论模式。`,
+          ended: true,
+          ...(recordedThinking ? { thinking: recordedThinking } : {}),
+        };
+      }
+
+      if (pendingFinish?.outcome === 'publish') {
+        if (this.activeRun) {
+          latestMap[sessionKey] = session;
+          this.writeDiscussionsMap(latestMap);
+          throw new Error('当前另有博客发布任务正在运行，请稍后再让我整理发布');
+        }
+        delete latestMap[sessionKey];
+        this.writeDiscussionsMap(latestMap);
+
+        const published = await this.publishDiscussionSession(controller, session, {
+          topic: pendingFinish.topic ?? session.topic,
+          focus: pendingFinish.focus,
+          tags: pendingFinish.tags,
+        });
+        const peers = published.collaborators.filter(c => c.role === 'reviewer');
+        const creditLine = peers.length > 0
+          ? `主笔：${published.modelName} ｜ 参与讨论：${peers.map(p => p.name).join('、')}`
+          : `执笔：${published.modelName}`;
+        const finalReply = [
+          `已将我们围绕《${session.topic}》的完整讨论（含思维链与参考调研）整理成篇并发布：`,
+          `《${published.title}》`,
+          `摘要：${published.description}`,
+          `${creditLine}${published.references.length > 0 ? ` ｜ 调研来源：${published.references.length} 条` : ''}`,
+          `阅读链接：${published.postUrl}`,
+        ].join('\n');
+        return {
+          reply: finalReply,
+          ended: true,
+          published,
+          ...(recordedThinking ? { thinking: recordedThinking } : {}),
+        };
+      }
+
+      latestMap[sessionKey] = session;
+      this.writeDiscussionsMap(latestMap);
+      return {
+        reply: replyText,
+        ended: false,
+        ...(recordedThinking ? { thinking: recordedThinking } : {}),
+      };
+    } finally {
+      input.signal?.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  private async publishDiscussionSession(
+    controller: AbortController,
+    session: BlogDiscussionSession,
+    opts: { topic?: string; focus?: string; tags?: string[] },
+  ): Promise<PublishedBlogResult> {
+    const config = this.getConfig();
+    const state = this.readState();
+    const logicalDate = getShanghaiClockParts(this.now()).date;
+
+    await syncBlogRepo(config, controller.signal);
+    const existingPosts = await listBlogPosts(config.repoDir);
+
+    const discussionSteps: BlogTraceStep[] = [];
+    const preSeededPeers: BlogModelCredit[] = [];
+    const preSeededSources: BlogResearchSource[] = [];
+
+    for (const turn of session.turns) {
+      discussionSteps.push({
+        stage: 'boss_discussion',
+        title: `与老板话题讨论 · 第 ${turn.turnIndex} 轮`,
+        timestamp: turn.atDisplay,
+        modelSpec: turn.modelSpec,
+        modelName: turn.modelName,
+        thinkingLevel: turn.thinkingLevel,
+        round: turn.turnIndex,
+        userPromptPreview: turn.userText.slice(0, 600),
+        summary: turn.assistantText.slice(0, 1200),
+        ...(turn.thinking ? { thinking: turn.thinking } : {}),
+      });
+      for (const peer of turn.peerConsultations ?? []) {
+        if (!preSeededPeers.some(p => p.spec === peer.modelSpec)) {
+          preSeededPeers.push({ spec: peer.modelSpec, name: peer.modelName, role: 'reviewer' });
+        }
+        discussionSteps.push({
+          stage: 'boss_peer_consult',
+          title: `讨论中引入外部模型 · ${peer.modelName}`,
+          timestamp: peer.atDisplay,
+          modelSpec: peer.modelSpec,
+          modelName: peer.modelName,
+          thinkingLevel: 'high',
+          round: turn.turnIndex,
+          userPromptPreview: peer.question.slice(0, 500),
+          summary: peer.response.slice(0, 1200),
+          ...(peer.thinking ? { thinking: peer.thinking } : {}),
+        });
+      }
+      for (const src of turn.researchSources ?? []) {
+        if (!preSeededSources.some(s => s.url === src.url)) {
+          preSeededSources.push(src);
+        }
+      }
+    }
+
+    const published = await this.runPublishingPipeline({
+      controller,
+      config,
+      state,
+      mode: 'chat',
+      logicalDate,
+      preferredModel: session.leadModel.spec,
+      fallbackTopic: opts.topic ?? session.topic,
+      requestedTags: opts.tags,
+      existingPosts,
+      preSeededSteps: discussionSteps,
+      preSeededPeers,
+      preSeededSources,
+      basePayload: {
+        kind: 'AGENT_BLOG',
+        mode: 'chat',
+        logicalDate,
+        topic: opts.topic ?? session.topic,
+        ...(opts.focus ? { focus: opts.focus } : {}),
+        ...(opts.tags?.length ? { requestedTags: opts.tags } : {}),
+        conversationMessages: session.turns.flatMap(t => [
+          { role: 'user', atCN: t.atDisplay, text: t.userText },
+          {
+            role: 'assistant',
+            atCN: t.atDisplay,
+            text: t.assistantText,
+            ...(t.peerConsultations?.length
+              ? {
+                  peerConsultations: t.peerConsultations.map(p => ({
+                    model: `${p.modelName} (${p.modelSpec})`,
+                    response: p.response,
+                  })),
+                }
+              : {}),
+          },
+        ]),
+      },
+    });
+
+    this.recordPublishedState(published, 'chat');
+    return published;
+  }
+
   private trackRun(controller: AbortController, promise: Promise<unknown>, mode: BlogPublishMode): void {
     const run = { controller, promise, mode };
     this.activeRun = run;
@@ -651,7 +1205,7 @@ export class AgentBlogController {
     candidates: BlogModelCandidate[];
     payload: Record<string, unknown>;
     failedSpecs: Set<string>;
-  }): Promise<{ plan: DraftPlanSubmission; model: BlogModelCandidate } | undefined> {
+  }): Promise<{ plan: DraftPlanSubmission; model: BlogModelCandidate; thinking?: string; timestamp: string } | undefined> {
     for (const candidate of input.candidates) {
       if (input.failedSpecs.has(candidate.spec)) continue;
       input.controller.signal.throwIfAborted();
@@ -660,19 +1214,29 @@ export class AgentBlogController {
       let planned: DraftPlanSubmission | undefined;
       const planTool: AgentTool = {
         name: 'submit_blog_plan',
-        description: 'Submit the blog topic plan and 2-4 web search queries. Input JSON: {topic, thesis, angle, searchQueries}.',
+        description: 'Submit the blog topic plan, search queries, and optional roundtable request. Input JSON: {topic, thesis, angle, searchQueries, requestRoundtable?, roundtableReason?}.',
         execute: async rawToolInput => {
           input.controller.signal.throwIfAborted();
-          const args = toolInput(rawToolInput, ['topic', 'thesis', 'angle', 'searchQueries']);
+          const args = toolInput(rawToolInput, ['topic', 'thesis', 'angle', 'searchQueries', 'requestRoundtable', 'roundtableReason']);
           const topic = text(args.topic, 'topic', 200);
           const thesis = args.thesis === undefined ? '' : text(args.thesis, 'thesis', 400);
           const angle = args.angle === undefined ? '' : text(args.angle, 'angle', 300);
           const searchQueries = parseStringArray(args.searchQueries, 'searchQueries', 4, 120) ?? [];
-          planned = { topic, thesis, angle, searchQueries };
+          const requestRoundtable = args.requestRoundtable === undefined ? undefined : Boolean(args.requestRoundtable);
+          const roundtableReason = args.roundtableReason === undefined ? undefined : text(args.roundtableReason, 'roundtableReason', 400);
+          planned = {
+            topic,
+            thesis,
+            angle,
+            searchQueries,
+            ...(requestRoundtable !== undefined ? { requestRoundtable } : {}),
+            ...(roundtableReason ? { roundtableReason } : {}),
+          };
           return JSON.stringify({ ok: true, topic });
         },
       };
 
+      const thinkingCollector = createThinkingCollector();
       const combinedSignal = AbortSignal.any([input.controller.signal, AbortSignal.timeout(90_000)]);
       let agent: Awaited<ReturnType<AgentFactory['create']>> | undefined;
       try {
@@ -680,12 +1244,18 @@ export class AgentBlogController {
           execution: 'snapshot',
           cwd: input.config.repoDir,
           model: candidate.spec,
-          thinkingLevel: 'medium',
+          thinkingLevel: 'high',
+          onEvent: thinkingCollector.onEvent,
         });
         const rawOutput = await agent.prompt(JSON.stringify({ ...input.payload, stage: 'plan' }), combinedSignal);
         const finalPlan = planned ?? tryParsePlanJsonFallback(rawOutput);
         if (finalPlan) {
-          return { plan: finalPlan, model: candidate };
+          return {
+            plan: finalPlan,
+            model: candidate,
+            thinking: thinkingCollector.getThinking(),
+            timestamp: formatShanghaiDisplayTime(this.now()),
+          };
         }
       } catch (err) {
         if (input.controller.signal.aborted || this.host.isClosing()) throw err;
@@ -704,7 +1274,7 @@ export class AgentBlogController {
     stage: 'draft' | 'synthesize';
     payload: Record<string, unknown>;
     failedSpecs: Set<string>;
-  }): Promise<{ draft: DraftPostSubmission; model: BlogModelCandidate }> {
+  }): Promise<{ draft: DraftPostSubmission; model: BlogModelCandidate; thinking?: string; timestamp: string }> {
     const errors: string[] = [];
     for (const candidate of input.candidates) {
       if (input.failedSpecs.has(candidate.spec)) continue;
@@ -714,20 +1284,31 @@ export class AgentBlogController {
       let submittedDraft: DraftPostSubmission | undefined;
       const submitTool: AgentTool = {
         name: 'submit_blog_post',
-        description: 'Submit the finished Agent blog post for publishing. Input JSON: {title, slug, description, tags, content}.',
+        description: 'Submit the finished Agent blog post for publishing. Input JSON: {title, slug, description, tags, content, requestRoundtable?, roundtableReason?}.',
         execute: async rawToolInput => {
           input.controller.signal.throwIfAborted();
-          const args = toolInput(rawToolInput, ['title', 'slug', 'description', 'tags', 'content']);
+          const args = toolInput(rawToolInput, ['title', 'slug', 'description', 'tags', 'content', 'requestRoundtable', 'roundtableReason']);
           const title = text(args.title, 'title', 160);
           const slug = args.slug === undefined ? '' : text(args.slug, 'slug', 96);
           const description = args.description === undefined ? '' : text(args.description, 'description', 320);
           const tags = parseStringArray(args.tags, 'tags', 6, 32) ?? [];
           const content = text(args.content, 'content', 64_000);
-          submittedDraft = { title, slug, description, tags, content };
+          const requestRoundtable = args.requestRoundtable === undefined ? undefined : Boolean(args.requestRoundtable);
+          const roundtableReason = args.roundtableReason === undefined ? undefined : text(args.roundtableReason, 'roundtableReason', 400);
+          submittedDraft = {
+            title,
+            slug,
+            description,
+            tags,
+            content,
+            ...(requestRoundtable !== undefined ? { requestRoundtable } : {}),
+            ...(roundtableReason ? { roundtableReason } : {}),
+          };
           return JSON.stringify({ ok: true, title });
         },
       };
 
+      const thinkingCollector = createThinkingCollector();
       const combinedSignal = AbortSignal.any([input.controller.signal, AbortSignal.timeout(180_000)]);
       let agent: Awaited<ReturnType<AgentFactory['create']>> | undefined;
       try {
@@ -736,13 +1317,19 @@ export class AgentBlogController {
           cwd: input.config.repoDir,
           model: candidate.spec,
           thinkingLevel: 'high',
+          onEvent: thinkingCollector.onEvent,
         });
         const rawOutput = await agent.prompt(JSON.stringify({ ...input.payload, stage: input.stage }), combinedSignal);
         const finalDraft = submittedDraft ?? tryParseDraftJsonFallback(rawOutput);
         if (!finalDraft) {
           throw new Error('模型未通过 submit_blog_post 提交有效博客内容');
         }
-        return { draft: finalDraft, model: candidate };
+        return {
+          draft: finalDraft,
+          model: candidate,
+          thinking: thinkingCollector.getThinking(),
+          timestamp: formatShanghaiDisplayTime(this.now()),
+        };
       } catch (err) {
         if (input.controller.signal.aborted || this.host.isClosing()) throw err;
         const msg = err instanceof Error ? err.message : String(err);
@@ -782,6 +1369,7 @@ export class AgentBlogController {
       },
     };
 
+    const thinkingCollector = createThinkingCollector();
     const combinedSignal = AbortSignal.any([input.controller.signal, AbortSignal.timeout(120_000)]);
     let agent: Awaited<ReturnType<AgentFactory['create']>> | undefined;
     try {
@@ -790,6 +1378,7 @@ export class AgentBlogController {
         cwd: input.config.repoDir,
         model: input.peer.spec,
         thinkingLevel: 'high',
+        onEvent: thinkingCollector.onEvent,
       });
       const rawOutput = await agent.prompt(
         JSON.stringify({ ...input.payload, stage: 'review', round: input.round }),
@@ -797,7 +1386,13 @@ export class AgentBlogController {
       );
       const finalReview = submittedReview ?? tryParseReviewJsonFallback(rawOutput);
       if (!finalReview) return undefined;
-      return { model: input.peer, round: input.round, review: finalReview };
+      return {
+        model: input.peer,
+        round: input.round,
+        review: finalReview,
+        thinking: thinkingCollector.getThinking(),
+        timestamp: formatShanghaiDisplayTime(this.now()),
+      };
     } catch (err) {
       if (input.controller.signal.aborted || this.host.isClosing()) throw err;
       return undefined;
@@ -845,17 +1440,21 @@ export class AgentBlogController {
     preferredModel?: string;
     fallbackTopic?: string;
     requestedTags?: string[];
+    preSeededSteps?: BlogTraceStep[];
+    preSeededPeers?: BlogModelCredit[];
+    preSeededSources?: BlogResearchSource[];
   }): Promise<PublishedBlogResult> {
     const { candidates } = await this.resolveCandidatePool(input.config, input.state, input.preferredModel);
     const failedSpecs = new Set<string>();
     const existingSummary = this.summarizeExistingPosts(input.existingPosts, input.config.category);
+    const traceSteps: BlogTraceStep[] = [...(input.preSeededSteps ?? [])];
 
     // Stage 1: Topic & Search Plan (when research is enabled)
     let plannedTopic = input.fallbackTopic;
     let planData: DraftPlanSubmission | undefined;
     let dossier: BlogResearchDossier | undefined;
 
-    if (input.config.researchEnabled) {
+    if (input.config.researchEnabled || input.config.collaborationMode === 'auto') {
       const planResult = await this.invokeBloggerPlan({
         controller: input.controller,
         config: input.config,
@@ -869,13 +1468,28 @@ export class AgentBlogController {
       if (planResult) {
         planData = planResult.plan;
         plannedTopic = planResult.plan.topic || plannedTopic;
+        traceSteps.push({
+          stage: 'plan',
+          title: `选题规划 · ${planResult.plan.topic}`,
+          timestamp: planResult.timestamp,
+          modelSpec: planResult.model.spec,
+          modelName: planResult.model.displayName,
+          thinkingLevel: 'high',
+          ...(planResult.thinking ? { thinking: planResult.thinking } : {}),
+          summary: [planResult.plan.thesis, planResult.plan.angle].filter(Boolean).join(' ｜ '),
+          decision: {
+            ...(planResult.plan.requestRoundtable !== undefined ? { requestRoundtable: planResult.plan.requestRoundtable } : {}),
+            ...(planResult.plan.roundtableReason ? { reason: planResult.plan.roundtableReason } : {}),
+          },
+          queries: planResult.plan.searchQueries,
+        });
       }
 
       const rawQueries = [
         ...(planData?.searchQueries ?? []),
         ...(plannedTopic ? [plannedTopic] : []),
       ].filter(Boolean);
-      if (rawQueries.length > 0 || plannedTopic) {
+      if (input.config.researchEnabled && (rawQueries.length > 0 || plannedTopic)) {
         try {
           dossier = await this.runResearchStage({
             controller: input.controller,
@@ -889,17 +1503,45 @@ export class AgentBlogController {
       }
     }
 
+    // Merge pre-seeded sources from Boss discussion mode with newly researched sources.
+    const mergedSources: BlogResearchSource[] = [];
+    for (const s of [...(input.preSeededSources ?? []), ...(dossier?.sources ?? [])]) {
+      if (!mergedSources.some(existing => existing.url === s.url)) {
+        mergedSources.push(s);
+      }
+    }
+    const effectiveDossier: BlogResearchDossier | undefined = (dossier || mergedSources.length > 0)
+      ? {
+          queries: dossier?.queries ?? [],
+          summary: dossier?.summary ?? '',
+          sources: mergedSources,
+          usedEngines: dossier?.usedEngines ?? [],
+          researchedAt: dossier?.researchedAt ?? new Date(this.now()).toISOString(),
+        }
+      : undefined;
+
+    if (effectiveDossier && (effectiveDossier.summary || effectiveDossier.sources.length > 0)) {
+      traceSteps.push({
+        stage: 'research',
+        title: `联网自主调研（${effectiveDossier.sources.length} 条参考来源）`,
+        timestamp: formatShanghaiDisplayTime(this.now()),
+        queries: effectiveDossier.queries,
+        summary: effectiveDossier.summary.slice(0, 2000),
+        sources: effectiveDossier.sources.map(s => ({ title: s.title, url: s.url, via: s.via })),
+      });
+    }
+
     const activeCandidates = candidates.filter(c => !failedSpecs.has(c.spec));
     const draftCandidates = activeCandidates.length > 0 ? activeCandidates : candidates;
 
     const writingPayload: Record<string, unknown> = {
       ...input.basePayload,
       ...(planData ? { topicPlan: planData } : {}),
-      ...(dossier && (dossier.summary || dossier.sources.length > 0) ? { researchDossier: dossier } : {}),
+      ...(effectiveDossier ? { researchDossier: effectiveDossier } : {}),
       existingPosts: existingSummary,
     };
 
-    // Stage 2: Lead Model writes Initial Draft v1
+    // Stage 2: Lead Model writes Initial Draft v1 (with high thinking)
     const v1Result = await this.invokeBloggerPostStage({
       controller: input.controller,
       config: input.config,
@@ -911,10 +1553,41 @@ export class AgentBlogController {
 
     let finalDraft = v1Result.draft;
     const leadModel = v1Result.model;
-    const contributingPeers: BlogModelCredit[] = [];
+    traceSteps.push({
+      stage: 'draft',
+      title: `主笔初稿 · ${v1Result.draft.title}`,
+      timestamp: v1Result.timestamp,
+      modelSpec: leadModel.spec,
+      modelName: leadModel.displayName,
+      thinkingLevel: 'high',
+      ...(v1Result.thinking ? { thinking: v1Result.thinking } : {}),
+      summary: v1Result.draft.description,
+      ...(v1Result.draft.requestRoundtable !== undefined
+        ? {
+            decision: {
+              requestRoundtable: v1Result.draft.requestRoundtable,
+              ...(v1Result.draft.roundtableReason ? { reason: v1Result.draft.roundtableReason } : {}),
+            },
+          }
+        : {}),
+    });
 
-    // Stage 3: Multi-Model Roundtable Peer Review & Synthesis
-    if (input.config.collaborationMode === 'roundtable') {
+    // Determine whether multi-model roundtable should run.
+    const roundtableRequested = input.config.collaborationMode === 'roundtable'
+      ? true
+      : input.config.collaborationMode === 'single'
+        ? false
+        : Boolean(v1Result.draft.requestRoundtable ?? planData?.requestRoundtable);
+    const roundtableReason = input.config.collaborationMode === 'roundtable'
+      ? '配置为每篇必开圆桌协作模式'
+      : input.config.collaborationMode === 'single'
+        ? '配置为单模型独立执笔模式'
+        : (v1Result.draft.roundtableReason || planData?.roundtableReason || (roundtableRequested ? '主笔模型在调研思考后申请启动圆桌审稿' : '主笔模型评估当前题材无需额外圆桌讨论'));
+
+    const contributingPeers: BlogModelCredit[] = [...(input.preSeededPeers ?? []).filter(p => p.spec !== leadModel.spec)];
+
+    // Stage 3: Multi-Model Roundtable Peer Review & Synthesis (when triggered)
+    if (roundtableRequested) {
       const peerCandidates = candidates.filter(c => c.spec !== leadModel.spec && !failedSpecs.has(c.spec));
       if (peerCandidates.length > 0) {
         const allReviews: PeerReviewEntry[] = [];
@@ -946,7 +1619,19 @@ export class AgentBlogController {
           );
           for (const item of settled) {
             if (item.status === 'fulfilled' && item.value) {
-              allReviews.push(item.value);
+              const entry = item.value;
+              allReviews.push(entry);
+              traceSteps.push({
+                stage: 'roundtable_review',
+                title: `圆桌第 ${round} 轮评审 · ${entry.model.displayName}`,
+                timestamp: entry.timestamp,
+                modelSpec: entry.model.spec,
+                modelName: entry.model.displayName,
+                thinkingLevel: 'high',
+                round,
+                ...(entry.thinking ? { thinking: entry.thinking } : {}),
+                review: entry.review,
+              });
             }
           }
         }
@@ -970,10 +1655,18 @@ export class AgentBlogController {
               failedSpecs,
             });
             finalDraft = synthResult.draft;
-            const seenPeers = new Set<string>();
+            traceSteps.push({
+              stage: 'roundtable_synthesize',
+              title: `圆桌综合修订终稿 · ${synthResult.draft.title}`,
+              timestamp: synthResult.timestamp,
+              modelSpec: leadModel.spec,
+              modelName: leadModel.displayName,
+              thinkingLevel: 'high',
+              ...(synthResult.thinking ? { thinking: synthResult.thinking } : {}),
+              summary: synthResult.draft.description,
+            });
             for (const entry of allReviews) {
-              if (seenPeers.has(entry.model.spec)) continue;
-              seenPeers.add(entry.model.spec);
+              if (contributingPeers.some(p => p.spec === entry.model.spec)) continue;
               contributingPeers.push({
                 spec: entry.model.spec,
                 name: entry.model.displayName,
@@ -982,7 +1675,7 @@ export class AgentBlogController {
             }
           } catch (err) {
             if (input.controller.signal.aborted || this.host.isClosing()) throw err;
-            // If synthesis fails, gracefully publish v1 without false peer credits.
+            // If synthesis fails, gracefully publish v1 without false roundtable peer credits.
           }
         }
       }
@@ -992,10 +1685,31 @@ export class AgentBlogController {
       ? [...new Set([...input.requestedTags, ...finalDraft.tags])]
       : finalDraft.tags;
 
-    const references: BlogReferenceItem[] = (dossier?.sources ?? []).map(s => ({
+    const references: BlogReferenceItem[] = (effectiveDossier?.sources ?? []).map(s => ({
       title: s.title,
       url: s.url,
     }));
+
+    const effectiveCollaborationMode: 'roundtable' | 'single' = contributingPeers.length > 0 ? 'roundtable' : 'single';
+    const allCredits: BlogModelCredit[] = [
+      { spec: leadModel.spec, name: leadModel.displayName, role: 'lead' },
+      ...contributingPeers,
+    ];
+
+    const processTrace: Omit<BlogProcessTrace, 'slug'> = {
+      version: 1,
+      title: finalDraft.title,
+      mode: input.mode,
+      collaborationMode: effectiveCollaborationMode,
+      roundtableRequested,
+      roundtableReason,
+      createdAt: formatShanghaiDisplayTime(this.now()),
+      leadModel: { spec: leadModel.spec, name: leadModel.displayName },
+      collaborators: allCredits,
+      researchEngines: effectiveDossier?.usedEngines ?? [],
+      researchSourceCount: references.length,
+      steps: traceSteps,
+    };
 
     return await writeCommitAndPushPost(
       input.config,
@@ -1009,13 +1723,46 @@ export class AgentBlogController {
         modelSpec: leadModel.spec,
         modelName: leadModel.displayName,
         collaborators: contributingPeers,
-        collaborationMode: contributingPeers.length > 0 ? 'roundtable' : 'single',
+        collaborationMode: effectiveCollaborationMode,
         discussionRounds: input.config.discussionRounds,
         references,
-        researchQueries: dossier?.queries ?? [],
+        researchQueries: effectiveDossier?.queries ?? [],
+        processTrace,
         pubDateMs: this.now(),
       },
       input.controller.signal,
+    );
+  }
+
+  private recordPublishedState(published: PublishedBlogResult, mode: BlogPublishMode): void {
+    const finishTs = this.now();
+    const finishDate = getShanghaiClockParts(finishTs).date;
+    const latestState = this.readState();
+    this.writeState({
+      ...latestState,
+      lastEvaluatedDate: finishDate,
+      lastRunAt: finishTs,
+      lastOutcome: 'published',
+      lastPublishedDate: finishDate,
+      lastPublishedAt: finishTs,
+      lastPublishedSlug: published.slug,
+      lastPublishedTitle: published.title,
+      lastPublishedMode: mode,
+      lastPublishedModel: published.modelSpec,
+      lastPublishedUrl: published.postUrl,
+      lastPublishedCollaborators: published.collaborators,
+      lastPublishedResearchCount: published.references.length,
+      lastPublishedCollaborationMode: published.collaborationMode,
+      lastError: undefined,
+      modelRotationIndex: (latestState.modelRotationIndex ?? 0) + 1,
+    });
+    this.failureStreak = 0;
+    this.retryAfter = 0;
+    const label = mode === 'chat' ? '整理对话并发布博客' : '自动发布夜间博客';
+    this.host.store.notice(
+      'system',
+      'agent_blog_published',
+      `F.R.I.D.A.Y. 已${label}「${published.title}」(${published.modelSpec}): ${published.postUrl}`,
     );
   }
 
@@ -1099,34 +1846,7 @@ export class AgentBlogController {
       },
     });
 
-    const finishTs = this.now();
-    const finishDate = getShanghaiClockParts(finishTs).date;
-    const latestState = this.readState();
-    this.writeState({
-      ...latestState,
-      lastEvaluatedDate: finishDate,
-      lastRunAt: finishTs,
-      lastOutcome: 'published',
-      lastPublishedDate: finishDate,
-      lastPublishedAt: finishTs,
-      lastPublishedSlug: published.slug,
-      lastPublishedTitle: published.title,
-      lastPublishedMode: 'chat',
-      lastPublishedModel: published.modelSpec,
-      lastPublishedUrl: published.postUrl,
-      lastPublishedCollaborators: published.collaborators,
-      lastPublishedResearchCount: published.references.length,
-      lastPublishedCollaborationMode: published.collaborationMode,
-      lastError: undefined,
-      modelRotationIndex: (latestState.modelRotationIndex ?? 0) + 1,
-    });
-    this.failureStreak = 0;
-    this.retryAfter = 0;
-    this.host.store.notice(
-      'system',
-      'agent_blog_published',
-      `F.R.I.D.A.Y. 已整理对话并发布博客「${published.title}」(${published.modelSpec}): ${published.postUrl}`,
-    );
+    this.recordPublishedState(published, 'chat');
     return published;
   }
 
@@ -1193,34 +1913,7 @@ export class AgentBlogController {
         },
       });
 
-      const finishTs = this.now();
-      const latestState = this.readState();
-      this.writeState({
-        ...latestState,
-        lastEvaluatedDate: input.logicalDate,
-        lastRunAt: finishTs,
-        lastOutcome: 'published',
-        lastPublishedDate: input.logicalDate,
-        lastPublishedAt: finishTs,
-        lastPublishedSlug: published.slug,
-        lastPublishedTitle: published.title,
-        lastPublishedMode: 'autonomous',
-        lastPublishedModel: published.modelSpec,
-        lastPublishedUrl: published.postUrl,
-        lastPublishedCollaborators: published.collaborators,
-        lastPublishedResearchCount: published.references.length,
-        lastPublishedCollaborationMode: published.collaborationMode,
-        lastError: undefined,
-        modelRotationIndex: (latestState.modelRotationIndex ?? 0) + 1,
-      });
-      this.failureStreak = 0;
-      this.retryAfter = 0;
-      this.host.store.notice(
-        'system',
-        'agent_blog_published',
-        `F.R.I.D.A.Y. 已自动发布夜间博客「${published.title}」(${published.modelSpec}): ${published.postUrl}`,
-      );
-
+      this.recordPublishedState(published, 'autonomous');
       if (input.notify) {
         this.emitAutonomousOutboundNotification(config, published);
       }

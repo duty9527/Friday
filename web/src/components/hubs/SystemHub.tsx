@@ -65,10 +65,17 @@ interface AgentBlogStatusPayload {
     models: string[];
     modelSelection: 'rotate' | 'random' | 'priority';
     modelMode: 'auto_strongest' | 'custom';
-    collaborationMode: 'roundtable' | 'single';
+    collaborationMode: 'auto' | 'roundtable' | 'single';
     discussionRounds: number;
     researchEnabled: boolean;
   };
+  activeDiscussions?: Array<{
+    sessionKey: string;
+    topic: string;
+    leadModel: { spec: string; displayName: string };
+    turnCount: number;
+    updatedAt: number;
+  }>;
   state: {
     scheduledDate?: string;
     scheduledMinute?: number;
@@ -107,7 +114,7 @@ function AgentBlogConfigCard() {
   const [enabledDraft, setEnabledDraft] = useState(true);
   const [modelModeDraft, setModelModeDraft] = useState<'auto_strongest' | 'custom'>('auto_strongest');
   const [modelSelectionDraft, setModelSelectionDraft] = useState<'rotate' | 'random' | 'priority'>('rotate');
-  const [collabModeDraft, setCollabModeDraft] = useState<'roundtable' | 'single'>('roundtable');
+  const [collabModeDraft, setCollabModeDraft] = useState<'auto' | 'roundtable' | 'single'>('auto');
   const [roundsDraft, setRoundsDraft] = useState(1);
   const [researchDraft, setResearchDraft] = useState(true);
   const [windowStartDraft, setWindowStartDraft] = useState('22:30');
@@ -246,7 +253,7 @@ function AgentBlogConfigCard() {
                 </span>
               )}
             </div>
-            {(status.state.lastPublishedCollaborators?.length || status.state.lastPublishedResearchCount) ? (
+            {(status.state.lastPublishedCollaborators?.length || status.state.lastPublishedResearchCount || status.activeDiscussions?.length) ? (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
                 {status.state.lastPublishedCollaborators?.map(c => (
                   <Badge key={`${c.role}-${c.spec}`} size="sm" variant="outline" className="font-mono">
@@ -258,6 +265,11 @@ function AgentBlogConfigCard() {
                     调研来源：{status.state.lastPublishedResearchCount} 条
                   </Badge>
                 )}
+                {status.activeDiscussions?.map(d => (
+                  <Badge key={d.sessionKey} size="sm" variant="default" className="font-mono">
+                    进行中话题：{d.topic}（{d.turnCount} 轮 · {d.leadModel.displayName}）
+                  </Badge>
+                ))}
               </div>
             ) : null}
             {status.state.lastError && (
@@ -314,11 +326,12 @@ function AgentBlogConfigCard() {
               disabled={disabled || busy}
               onChange={e => {
                 setDirty(true);
-                setCollabModeDraft(e.target.value as 'roundtable' | 'single');
+                setCollabModeDraft(e.target.value as 'auto' | 'roundtable' | 'single');
               }}
               className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
             >
-              <option value="roundtable">多模型圆桌讨论（互评修订）</option>
+              <option value="auto">按需圆桌（模型调研思考后申请触发）</option>
+              <option value="roundtable">强制圆桌（每篇必开多模型讨论）</option>
               <option value="single">单模型独立执笔</option>
             </select>
           </div>
@@ -338,7 +351,7 @@ function AgentBlogConfigCard() {
                 <option value="priority">固定优先</option>
                 <option value="random">随机主笔</option>
               </select>
-              {collabModeDraft === 'roundtable' && (
+              {collabModeDraft !== 'single' && (
                 <select
                   value={String(roundsDraft)}
                   disabled={disabled || busy}

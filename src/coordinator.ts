@@ -568,6 +568,8 @@ export class Coordinator {
         updateConfig: patch => this.agentBlog.updateConfig(patch),
         publishFromChat: input => this.agentBlog.publishFromChat(input),
         writeAutonomous: input => this.agentBlog.writeAutonomous(input),
+        startDiscussion: input => this.agentBlog.startDiscussion(input),
+        endDiscussion: origin => this.agentBlog.endDiscussion(origin),
       },
     };
   }
@@ -1105,6 +1107,31 @@ export class Coordinator {
             let memberRouter: AgentPort | undefined;
 
             try {
+              if (!isMemberSpeaker && this.agentBlog.hasActiveDiscussion(callerOrigin)) {
+                resetChatContextClock(context);
+                this.activeChatContext = context;
+                const discussionTurn = await this.agentBlog.handleDiscussionTurn({
+                  origin: callerOrigin,
+                  userText: currentMessage.text,
+                  signal: attemptController.signal,
+                });
+                accrueChatRun(context);
+                if (context.controller.signal.aborted) throw context.controller.signal.reason;
+                context.settled = true;
+                this.store.transaction(() => {
+                  chat.update(reply.id, {
+                    text: this.publicText(discussionTurn.reply),
+                    status: 'completed',
+                    ...(context.deliveryOrigin ? { origin: context.deliveryOrigin } : {}),
+                  });
+                  chat.routeAction(message.id, { id: randomUUID(), kind: 'blog', status: 'accepted', at: Date.now() });
+                  chat.routeState(message.id, 'completed');
+                  chat.update(message.id, { status: 'completed' });
+                  this.lastRouterChatSeq = Math.max(this.lastRouterChatSeq, currentMessage.seq, reply.seq);
+                });
+                this.notifyOutbound();
+                return;
+              }
               const deliveryChannel = (context.deliveryOrigin ?? currentMessage.origin)?.channel ?? 'local';
               const carriedImages = resolveRecentSessionImages(this.store, currentMessage);
               const { routing: _omittedRouting, ...cleanCurrentMessage } = currentMessage;

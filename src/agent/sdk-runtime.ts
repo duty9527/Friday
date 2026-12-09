@@ -45,7 +45,7 @@ export interface AgentTool {
   execute(input: string, callId?: string): Promise<string>;
 }
 export interface AgentObservation {
-  kind: 'activity' | 'text_delta' | 'turn_start' | 'turn_end' | 'tool_start' | 'tool_end' | 'compaction_start' | 'compaction_end' | 'retry_start' | 'retry_end';
+  kind: 'activity' | 'text_delta' | 'thinking' | 'turn_start' | 'turn_end' | 'tool_start' | 'tool_end' | 'compaction_start' | 'compaction_end' | 'retry_start' | 'retry_end';
   id?: string;
   parentId?: string;
   text?: string;
@@ -506,6 +506,17 @@ export class SdkAgent implements AgentPort {
         const errorMessage = message.role === 'assistant' && 'errorMessage' in message && typeof message.errorMessage === 'string'
           ? message.errorMessage.slice(0, 600)
           : undefined;
+        const thinkingText = message.role === 'assistant'
+          ? content
+              .map(item => item as unknown as { type?: unknown; thinking?: unknown; text?: unknown })
+              .filter(item => item && item.type === 'thinking')
+              .map(item => (typeof item.thinking === 'string' ? item.thinking : typeof item.text === 'string' ? item.text : ''))
+              .filter(Boolean)
+              .join('\n\n')
+          : '';
+        if (thinkingText) {
+          onEvent({ kind: 'thinking', id: turn, text: thinkingText, data: { final: true } });
+        }
         onEvent({
           kind: 'turn_end',
           id: turn,
@@ -525,9 +536,14 @@ export class SdkAgent implements AgentPort {
       } else if (event.type === 'message_update') {
         if (event.assistantMessageEvent.type === 'text_delta') {
           onEvent({ kind: 'text_delta', id: turn, text: event.assistantMessageEvent.delta });
+        } else if (event.assistantMessageEvent.type === 'thinking_delta') {
+          onEvent({ kind: 'activity', id: turn });
+          const delta = (event.assistantMessageEvent as { delta?: unknown }).delta;
+          if (typeof delta === 'string' && delta) {
+            onEvent({ kind: 'thinking', id: turn, text: delta });
+          }
         } else if (
           event.assistantMessageEvent.type === 'thinking_start'
-          || event.assistantMessageEvent.type === 'thinking_delta'
           || event.assistantMessageEvent.type === 'toolcall_start'
           || event.assistantMessageEvent.type === 'toolcall_delta'
         ) {
