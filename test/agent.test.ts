@@ -331,3 +331,43 @@ test('normalizeCustomToolInput and Router tools accept direct fields, stringifie
     await rm(home, { recursive: true, force: true });
   }
 });
+
+
+test('realFactory resolves worker fallback model from workerProvider when routerProvider differs and tier overrides are unset', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'sa-cross-prov-'));
+  try {
+    await mkdir(join(home, 'sdk'), { recursive: true });
+    await writeFile(join(home, 'sdk', 'model-hub.json'), JSON.stringify({
+      version: 1,
+      routerProvider: 'google',
+      routerModel: 'gemini-4-hydrogen',
+      workerProvider: 'openai',
+      providers: {
+        google: {
+          apiKey: 'fake-google-key',
+          selectedModels: [{ id: 'gemini-4-hydrogen' }, { id: 'gemini-4-neon' }],
+          fetchedModels: [
+            { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', supportsImages: true, reasoning: true, contextWindow: 1048576, costInput: 0.5, costOutput: 2 },
+            { id: 'gemini-4-neon', name: 'Gemini 4 Neon', supportsImages: true, reasoning: true, contextWindow: 1048576, costInput: 1.5, costOutput: 7.5 },
+          ],
+        },
+        openai: {
+          selectedModels: [{ id: 'gpt-6.2-sol' }],
+          fetchedModels: [
+            { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', supportsImages: true, reasoning: true, contextWindow: 500000, costInput: 2, costOutput: 10 },
+          ],
+        },
+      },
+    }));
+
+    const factory = await realFactory(home, {});
+    assert.equal(factory.routerProvider, 'google');
+    assert.equal(factory.modelTiers?.router, 'gemini-4-hydrogen');
+    assert.equal(factory.modelTiers?.provider, 'openai');
+    assert.ok(factory.modelTiers?.balanced && !factory.modelTiers.balanced.includes('gemini'));
+    const worker = await factory.create('worker', 'cross-prov-worker', []);
+    worker.close();
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});

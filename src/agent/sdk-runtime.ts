@@ -853,7 +853,46 @@ export async function realFactory(home: string, config: {
     throw new Error(REAL_CONFIG_ERROR);
   }
   const rawRouterModel = config.routerModel ?? persistedHub?.routerModel ?? model;
-  const rawWorkerModel = config.workerModel ?? persistedHub?.balancedModel ?? persistedHub?.strongModel ?? persistedHub?.fastModel ?? model;
+  const workerFallbackProvider = !config.workerModel
+    && normWorkerHubProv
+    && normWorkerHubProv !== 'offline'
+    && !disabledProviderSet.has(normWorkerHubProv)
+    && persistedHub?.providers?.[normWorkerHubProv]
+    ? normWorkerHubProv
+    : provider;
+  const workerHubCfg = persistedHub?.providers?.[workerFallbackProvider];
+  const workerHubFallbackModel = extractSelectedModelIds(workerHubCfg?.selectedModels)[0]
+    ?? workerHubCfg?.customModels?.[0]
+    ?? workerHubCfg?.fetchedModels?.[0]?.id
+    ?? REAL_PROVIDER_DEFAULTS[workerFallbackProvider]?.balanced?.[0]
+    ?? FALLBACK_PROVIDER_MODELS[workerFallbackProvider]?.[0]?.id;
+
+  let routerSpec = resolveProviderAndModelSpec(runtime, rawRouterModel, provider, persistedHub?.providers, disabledProviderSet);
+  if (!routerSpec.explicitlyPrefixed && !effectiveConfigBaseUrl && !runtime.getModel(routerSpec.provider, routerSpec.modelId) && runtime.getModel('deepseek', rawRouterModel)) {
+    routerSpec = { provider: 'deepseek', modelId: rawRouterModel, explicitlyPrefixed: false };
+  }
+  let routerProvider = routerSpec.provider;
+  let routerModelId = routerSpec.modelId;
+
+  const hasExplicitWorkerOverride = Boolean(
+    config.workerModel
+    || persistedHub?.balancedModel
+    || persistedHub?.strongModel
+    || persistedHub?.fastModel,
+  );
+  const hasCrossProviderWorkerHub = Boolean(
+    !config.workerModel
+    && normWorkerHubProv
+    && workerFallbackProvider === normWorkerHubProv
+    && workerFallbackProvider !== routerProvider,
+  );
+  const rawWorkerModel = config.workerModel
+    ?? persistedHub?.balancedModel
+    ?? persistedHub?.strongModel
+    ?? persistedHub?.fastModel
+    ?? (!hasExplicitWorkerOverride && hasCrossProviderWorkerHub && workerHubFallbackModel
+      ? workerHubFallbackModel
+      : model);
   const fastOverride = config.fastModel ?? persistedHub?.fastModel ?? resolveEnv('FRIDAY_FAST_MODEL', 'SUPER_AGENT_FAST_MODEL');
   const balancedOverride = config.balancedModel ?? persistedHub?.balancedModel ?? resolveEnv('FRIDAY_BALANCED_MODEL', 'SUPER_AGENT_BALANCED_MODEL');
   const strongOverride = config.strongModel ?? persistedHub?.strongModel ?? resolveEnv('FRIDAY_STRONG_MODEL', 'SUPER_AGENT_STRONG_MODEL');
@@ -888,20 +927,19 @@ export async function realFactory(home: string, config: {
     });
   }
 
-  let routerSpec = resolveProviderAndModelSpec(runtime, rawRouterModel, provider, persistedHub?.providers, disabledProviderSet);
-  if (!routerSpec.explicitlyPrefixed && !effectiveConfigBaseUrl && !runtime.getModel(routerSpec.provider, routerSpec.modelId) && runtime.getModel('deepseek', rawRouterModel)) {
-    routerSpec = { provider: 'deepseek', modelId: rawRouterModel, explicitlyPrefixed: false };
+  let workerSpec = resolveProviderAndModelSpec(runtime, rawWorkerModel, workerFallbackProvider, persistedHub?.providers, disabledProviderSet);
+  if (
+    hasCrossProviderWorkerHub
+    && !workerSpec.explicitlyPrefixed
+    && !effectiveConfigBaseUrl
+    && !runtime.getModel(workerSpec.provider, workerSpec.modelId)
+  ) {
+    if (workerHubFallbackModel && runtime.getModel(workerFallbackProvider, workerHubFallbackModel)) {
+      workerSpec = { provider: workerFallbackProvider, modelId: workerHubFallbackModel, explicitlyPrefixed: false };
+    } else if (runtime.getModel(routerProvider, routerModelId)) {
+      workerSpec = { provider: routerProvider, modelId: routerModelId, explicitlyPrefixed: false };
+    }
   }
-  let routerProvider = routerSpec.provider;
-  let routerModelId = routerSpec.modelId;
-  const workerFallbackProvider = !config.workerModel
-    && normWorkerHubProv
-    && normWorkerHubProv !== 'offline'
-    && !disabledProviderSet.has(normWorkerHubProv)
-    && persistedHub?.providers?.[normWorkerHubProv]
-    ? normWorkerHubProv
-    : provider;
-  const workerSpec = resolveProviderAndModelSpec(runtime, rawWorkerModel, workerFallbackProvider, persistedHub?.providers, disabledProviderSet);
   const workerProvider = workerSpec.provider;
   const workerModelId = workerSpec.modelId;
 
@@ -922,11 +960,11 @@ export async function realFactory(home: string, config: {
       ?? effectiveConfigApiKey;
     if (routerKey) await runtime.setRuntimeApiKey(routerProvider, routerKey);
   }
-  let activeProvider = provider;
+  let activeProvider = workerProvider;
   let activeRouterModel = routerModel;
   let activeWorkerModel = workerModel;
   let currentDisabledProviders = disabledProviderSet;
-  let currentModelTiers = buildModelTiers(runtime, provider, routerModelId, workerModelId, {
+  let currentModelTiers = buildModelTiers(runtime, workerProvider, routerModelId, workerModelId, {
     fastModel: fastOverride,
     balancedModel: balancedOverride,
     strongModel: strongOverride,
