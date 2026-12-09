@@ -33,7 +33,7 @@ export type {
 } from './mindmap-types.js';
 
 export type MessageState = 'queued' | 'processing' | 'streaming' | 'completed' | 'interrupted' | 'failed';
-export type RouteKind = 'new_work' | 'followup' | 'related_work' | 'inspect' | 'stop' | 'resume' | 'recall' | 'search_memory' | 'save_memory' | 'note' | 'diary' | 'timer' | 'plugin' | 'send_file' | 'switch_channel' | 'reply';
+export type RouteKind = 'new_work' | 'followup' | 'related_work' | 'inspect' | 'stop' | 'resume' | 'recall' | 'search_memory' | 'save_memory' | 'note' | 'diary' | 'blog' | 'timer' | 'plugin' | 'send_file' | 'switch_channel' | 'reply';
 export type SessionLinkKind =
   | 'task_link'
   | 'msg_link'

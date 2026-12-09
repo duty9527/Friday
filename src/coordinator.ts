@@ -42,6 +42,10 @@ import {
   type RouterTurnScope,
 } from './orchestrator/router-tools.js';
 import {
+  AgentBlogController,
+  type AgentBlogRuntime,
+} from './orchestrator/agent-blog.js';
+import {
   SubconsciousController,
   computeSleepDrive,
   isRunningUnderNodeTest,
@@ -198,6 +202,7 @@ export class Coordinator {
   private readonly outboundListeners = new Set<() => void>();
   private readonly timers: TimerScheduler;
   private readonly subconscious: SubconsciousController;
+  private readonly agentBlog: AgentBlogController;
   private readonly pluginRefresh: PluginRefreshScheduler;
   private timer?: NodeJS.Timeout;
   private closing = false;
@@ -211,7 +216,7 @@ export class Coordinator {
   constructor(
     private readonly home: string,
     private readonly factory: AgentFactory,
-    private readonly subconsciousRuntime?: SubconsciousRuntime,
+    private readonly subconsciousRuntime?: SubconsciousRuntime & AgentBlogRuntime,
   ) {
     this.store = new Store(home);
     this.store.recover();
@@ -280,6 +285,19 @@ export class Coordinator {
       isClosing: () => this.closing,
       hasRouter: () => Boolean(this.router),
       hasActiveWork: () => this.chatRuns.size > 0 || this.runs.size > 0 || this.submissions.size > 0,
+    });
+
+    this.agentBlog = new AgentBlogController({
+      home: this.home,
+      store: this.store,
+      factory: this.factory,
+      modelHub: this.modelHub,
+      mode: this.factory.mode,
+      runtime: this.subconsciousRuntime,
+      isClosing: () => this.closing,
+      hasRouter: () => Boolean(this.router),
+      hasActiveWork: () => this.chatRuns.size > 0 || this.runs.size > 0 || this.submissions.size > 0,
+      notifyOutbound: () => this.notifyOutbound(),
     });
 
     this.pluginRefresh = new PluginRefreshScheduler({
@@ -524,6 +542,13 @@ export class Coordinator {
       resolveChannelOrigin: (channelSpec, deliverTarget) =>
         resolveStoreChannelOrigin(this.store, channelSpec, deliverTarget),
       emitVoiceActionAck: (origin, ackText) => this.im.emitXiaoaiActionAck(origin, ackText),
+      blog: {
+        getStatus: () => this.agentBlog.getStatus(),
+        listPosts: (limit, sync) => this.agentBlog.listPosts(limit, sync),
+        updateConfig: patch => this.agentBlog.updateConfig(patch),
+        publishFromChat: input => this.agentBlog.publishFromChat(input),
+        writeAutonomous: input => this.agentBlog.writeAutonomous(input),
+      },
     };
   }
 
@@ -2757,6 +2782,7 @@ export class Coordinator {
     this.subconscious.tickDistiller();
     this.subconscious.tickSubconscious();
     this.subconscious.tickEveningDiary();
+    this.agentBlog.tick();
   }
 
   async close() {
@@ -2770,6 +2796,7 @@ export class Coordinator {
       this.closingAbort.abort(new Error('Service shutdown'));
       this.semanticAbort.abort(new Error('Service shutdown'));
       this.subconscious.abortAll('Service shutdown');
+      this.agentBlog.abortAll('Service shutdown');
       await this.im.close();
       for (const context of this.chatRuns.values()) {
         context.controller.abort(new Error('Service shutdown; reply interrupted without replay'));
@@ -2782,6 +2809,7 @@ export class Coordinator {
       await this.routerSwapPromise.catch(() => {});
       await Promise.allSettled([...this.submissions]);
       await this.subconscious.awaitSettled();
+      await this.agentBlog.awaitSettled();
       await this.pluginRefresh.awaitSettled();
       if (this.executor) await this.executor.close();
       await Promise.allSettled([...this.jobs]);

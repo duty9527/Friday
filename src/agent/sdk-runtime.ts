@@ -82,7 +82,7 @@ export interface AgentFactory {
   resolveWorkerModel?: (input: WorkerModelResolutionInput) => { model: string; tier: ModelTier };
   updateModelConfig?: (tiers: ModelTierConfig, nextRouterProvider: string, nextRouterModelId: string, disabledProviders?: string[]) => void;
   onModelUsage?: (entry: {
-    actor: Role | 'compaction';
+    actor: Exclude<Role, 'blogger'> | 'compaction';
     sessionId: string;
     provider: string;
     model: string;
@@ -414,7 +414,7 @@ export class SdkAgent implements AgentPort {
     private readonly role: Role = 'worker',
     private readonly primaryModel?: () => NonNullable<AgentSession['model']> | undefined,
     private readonly onModelUsage?: (entry: {
-      actor: Role | 'compaction';
+      actor: Exclude<Role, 'blogger'> | 'compaction';
       provider: string;
       model: string;
       status: 'completed' | 'failed' | 'interrupted';
@@ -441,7 +441,7 @@ export class SdkAgent implements AgentPort {
               : 'completed';
           try {
             this.onModelUsage?.({
-              actor: this.role,
+              actor: this.role === 'blogger' ? 'dreamer' : this.role,
               provider: event.message.provider || this.session.model?.provider || this.configuredModel?.provider || 'unknown',
               model: event.message.model || this.session.model?.id || this.configuredModel?.id || 'unknown',
               status: usageStatus,
@@ -968,12 +968,13 @@ export async function realFactory(home: string, config: {
       let selectedModel = role === 'router' ? activeRouterModel : activeWorkerModel;
       let effectiveProvider = role === 'router' ? routerProvider : activeProvider;
       let cliModelId: string | undefined;
-      const requestedWorkerModel = (role === 'worker' || role === 'dreamer' || role === 'distiller')
+      const isEphemeralRole = role === 'dreamer' || role === 'distiller' || role === 'blogger';
+      const requestedWorkerModel = (role === 'worker' || isEphemeralRole)
         ? (options?.model || options?.tier
             ? resolveWorkerModelFromTiers(currentModelTiers, { model: options.model, tier: options.tier, profile: options.profile }).model
             : undefined)
         : undefined;
-      if ((role === 'worker' || role === 'dreamer' || role === 'distiller') && requestedWorkerModel) {
+      if ((role === 'worker' || isEphemeralRole) && requestedWorkerModel) {
         try {
           const spec = resolveProviderAndModelSpec(
             runtime,
@@ -1046,7 +1047,7 @@ export async function realFactory(home: string, config: {
         if (role === 'router') {
           throw new Error('Antigravity CLI (agy) 仅支持作为后台 Worker 引擎');
         }
-        if (role === 'dreamer' || role === 'distiller') {
+        if (isEphemeralRole) {
           if (currentDisabledProviders.has(routerProvider) || isCliProvider(routerProvider)) {
             throw new Error(`提供方 "${effectiveProvider}" 仅支持 Worker 任务`);
           }
@@ -1077,10 +1078,10 @@ export async function realFactory(home: string, config: {
           });
         }
       }
-      if (role !== 'dreamer' && role !== 'distiller') await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+      if (!isEphemeralRole) await mkdir(sessionDir, { recursive: true, mode: 0o700 });
       const native = role === 'worker' && options?.execution === 'native';
       const dreamerReadonly = role === 'dreamer' && options?.execution === 'native';
-      const cwd = (native || role === 'dreamer' || role === 'distiller') ? options?.cwd ?? process.cwd() : sessionDir;
+      const cwd = (native || isEphemeralRole) ? options?.cwd ?? process.cwd() : sessionDir;
       const customTools: ToolDefinition[] = tools.map(tool => ({
         name: tool.name,
         label: tool.name,
@@ -1095,15 +1096,15 @@ export async function realFactory(home: string, config: {
       if (native) customTools.push(...nativeDefinitions(cwd, options));
       if (dreamerReadonly) customTools.push(...readonlyDefinitions(cwd));
       const { systemPrompt, promptSuffix } = buildAgentSystemPrompts({ home, role, native, profile: options?.profile });
-      if (options?.restore && !hasPersistedRestore && role !== 'dreamer' && role !== 'distiller') {
+      if (options?.restore && !hasPersistedRestore && !isEphemeralRole) {
         console.warn('[sdk-runtime] ignoring unpersisted checkpoint session file; starting fresh session');
       }
-      const manager = (role === 'dreamer' || role === 'distiller')
+      const manager = isEphemeralRole
         ? SessionManager.inMemory(cwd)
         : hasPersistedRestore && options?.restore
           ? SessionManager.open(options.restore.sessionFile, undefined, cwd)
           : SessionManager.create(cwd, join(sessionDir, 'sessions'));
-      if (hasPersistedRestore && options?.restore && role !== 'dreamer' && role !== 'distiller') {
+      if (hasPersistedRestore && options?.restore && !isEphemeralRole) {
         if (!manager.getEntry(options.restore.leafId)) throw new Error('Router checkpoint not found; refusing unsafe session replay');
         manager.branch(options.restore.leafId);
       }
@@ -1111,7 +1112,13 @@ export async function realFactory(home: string, config: {
         ? 'off'
         : clampNativeThinkingLevel(
             getNativeThinkingLevels(selectedModel as { reasoning?: boolean; thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>> }),
-            options?.thinkingLevel ?? (role === 'distiller' ? 'low' : selectedModel.reasoning ? 'medium' : 'off'),
+            options?.thinkingLevel ?? (
+              role === 'distiller'
+                ? 'low'
+                : role === 'blogger'
+                  ? (selectedModel.reasoning ? 'high' : 'off')
+                  : (selectedModel.reasoning ? 'medium' : 'off')
+            ),
           );
       const sessionModel = role === 'router' ? prepareRouterSessionModel(selectedModel) : selectedModel;
       const { session } = await createAgentSession({

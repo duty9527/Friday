@@ -63,6 +63,17 @@ export function isReadonlyNotebookAction(input: string): boolean {
   }
 }
 
+export function isReadonlyBlogAction(input: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const action = (parsed as Record<string, unknown>).action;
+    return action === undefined || (typeof action === 'string' && ['status', 'list'].includes(action));
+  } catch {
+    return false;
+  }
+}
+
 export interface RouterToolsOptions {
   allowedPlugins?: ReadonlySet<string>;
   toolNames?: ReadonlySet<string>;
@@ -381,6 +392,24 @@ export interface RouterToolsHost {
   removeTimer: (id: string) => boolean;
   resolveChannelOrigin: (channelSpec: string, deliverTarget?: string) => MessageOrigin | undefined;
   emitVoiceActionAck?: (origin: MessageOrigin | undefined, ackText: string) => boolean;
+  blog?: {
+    getStatus: () => unknown;
+    listPosts: (limit?: number, sync?: boolean) => Promise<unknown>;
+    updateConfig: (patch: Record<string, unknown>) => unknown;
+    publishFromChat: (input: {
+      topic?: string;
+      focus?: string;
+      messageCount?: number;
+      model?: string;
+      tags?: string[];
+    }) => Promise<unknown>;
+    writeAutonomous: (input?: {
+      topic?: string;
+      model?: string;
+      force?: boolean;
+      notify?: boolean;
+    }) => Promise<unknown>;
+  };
 }
 
 const ROUTE_TOOL_KINDS: Record<string, RouteKind> = {
@@ -394,6 +423,7 @@ const ROUTE_TOOL_KINDS: Record<string, RouteKind> = {
   save_memory: 'save_memory',
   manage_note: 'note',
   manage_diary: 'diary',
+  manage_blog: 'blog',
   manage_timer: 'timer',
   run_plugin: 'plugin',
   send_file: 'send_file',
@@ -517,7 +547,8 @@ export function createRouterTools(
       return res;
     }
     const isReadonlyCall = READONLY_ROUTER_TOOLS.has(name)
-      || ((name === 'manage_note' || name === 'manage_diary') && isReadonlyNotebookAction(input));
+      || ((name === 'manage_note' || name === 'manage_diary') && isReadonlyNotebookAction(input))
+      || (name === 'manage_blog' && isReadonlyBlogAction(input));
     if (turn?.chatContext && !isReadonlyCall) {
       const ctx = turn.chatContext;
       if (ctx.activeAttemptVersion !== undefined
@@ -1466,6 +1497,68 @@ export function createRouterTools(
         channelId: nextOrigin.channelId,
         target: nextOrigin.conversationId,
       });
+    },
+  }, {
+    name: 'manage_blog',
+    description: 'Manage F.R.I.D.A.Y.\'s public Agent blog column on duty-blog (blog.lyvis.ai/agent). Input JSON {action?: "status"|"list"|"config"|"publish_from_chat"|"write_autonomous", topic?, focus?, messageCount?, model?, tags?, force?, limit?, enabled?, models?, modelSelection?: "rotate"|"random"|"priority", windowStartHHMM?, windowEndHHMM?, deliverChannelId?, repoDir?, remoteUrl?, summary?}. ONLY call publish_from_chat when 老板 explicitly asks to turn recent chat/ideas into a blog post.',
+    execute: async input => {
+      if (host.isClosing()) throw new Error('Service is shutting down');
+      if (!host.blog) throw new Error('博客模块尚未初始化');
+      const turn = host.getTurn();
+      const callerOrigin = turn?.chatContext?.message.origin
+        ?? turn?.activeReportTask?.origin
+        ?? turn?.reportChatContext?.message.origin;
+      if (callerOrigin?.speakerRole === 'member') {
+        throw new Error('权限不足：当前声纹成员无权操作 Agent 博客专栏');
+      }
+      const args = toolInput(input, [
+        'action', 'topic', 'focus', 'messageCount', 'model', 'tags', 'force', 'limit',
+        'enabled', 'models', 'modelSelection', 'windowStartHHMM', 'windowEndHHMM',
+        'deliverChannelId', 'repoDir', 'remoteUrl', 'summary',
+      ]);
+      const action = args.action === undefined ? 'status' : text(args.action, 'action', 32);
+
+      if (action === 'status') {
+        return JSON.stringify({ action: 'status', status: host.blog.getStatus() });
+      }
+      if (action === 'list') {
+        const limit = args.limit === undefined ? 20 : integer(args.limit, 20, 1, 100);
+        const posts = await host.blog.listPosts(limit, true);
+        return JSON.stringify({ action: 'list', posts });
+      }
+      if (action === 'config') {
+        const patch: Record<string, unknown> = {};
+        if (args.enabled !== undefined) patch.enabled = Boolean(args.enabled);
+        if (args.models !== undefined) patch.models = parseStringArray(args.models, 'models', 12, 128);
+        if (args.modelSelection !== undefined) patch.modelSelection = text(args.modelSelection, 'modelSelection', 32);
+        if (args.windowStartHHMM !== undefined) patch.windowStartHHMM = text(args.windowStartHHMM, 'windowStartHHMM', 16);
+        if (args.windowEndHHMM !== undefined) patch.windowEndHHMM = text(args.windowEndHHMM, 'windowEndHHMM', 16);
+        if (args.deliverChannelId !== undefined) patch.deliverChannelId = text(args.deliverChannelId, 'deliverChannelId', 128);
+        if (args.repoDir !== undefined) patch.repoDir = text(args.repoDir, 'repoDir', 1024);
+        if (args.remoteUrl !== undefined) patch.remoteUrl = text(args.remoteUrl, 'remoteUrl', 512);
+        const config = host.blog.updateConfig(patch);
+        return JSON.stringify({ action: 'config', config });
+      }
+      if (action === 'publish_from_chat') {
+        const post = await host.blog.publishFromChat({
+          topic: args.topic === undefined ? undefined : text(args.topic, 'topic', 240),
+          focus: args.focus === undefined ? undefined : text(args.focus, 'focus', 1000),
+          messageCount: args.messageCount === undefined ? undefined : integer(args.messageCount, 24, 4, 60),
+          model: args.model === undefined ? undefined : text(args.model, 'model', 120),
+          tags: parseStringArray(args.tags, 'tags', 6, 32),
+        });
+        return JSON.stringify({ action: 'publish_from_chat', post });
+      }
+      if (action === 'write_autonomous') {
+        const result = await host.blog.writeAutonomous({
+          topic: args.topic === undefined ? undefined : text(args.topic, 'topic', 240),
+          model: args.model === undefined ? undefined : text(args.model, 'model', 120),
+          force: args.force === undefined ? false : Boolean(args.force),
+          notify: false,
+        });
+        return JSON.stringify({ action: 'write_autonomous', result });
+      }
+      throw new Error(`Unknown manage_blog action: ${action}`);
     },
   }];
 

@@ -48,6 +48,7 @@ export function routeLabel(action: Pick<RouteAction, 'kind'>): string {
     save_memory: '沉淀长期记忆',
     note: '更新记事本',
     diary: '书写日记本',
+    blog: '管理博客专栏',
     timer: '管理定时任务',
     plugin: '执行功能插件',
     send_file: '发送微信附件',
@@ -80,6 +81,7 @@ export function routeState(action: Pick<RouteAction, 'status' | 'kind' | 'delive
     : action.kind === 'save_memory' ? '记忆已更新'
     : action.kind === 'note' ? '记事本已更新'
     : action.kind === 'diary' ? '日记已记录'
+    : action.kind === 'blog' ? '博客已处理'
     : '已受理';
 }
 
@@ -99,7 +101,7 @@ const WORKER_TOOLS: Record<string, string> = {
   write_to_file: '写入文件', search_web: '网页搜索', read_url_content: '读取网页',
   invoke_subagent: '委派子代理', sed_file: '正则替换文件',
 };
-const ROUTER_TOOLS = new Set(['start_work', 'continue_work', 'inspect_work', 'stop_work', 'resume_work', 'recall_messages', 'search_memory', 'save_memory', 'manage_note', 'manage_diary', 'manage_timer', 'run_plugin', 'send_file', 'switch_channel', 'dispatch_worker']);
+const ROUTER_TOOLS = new Set(['start_work', 'continue_work', 'inspect_work', 'stop_work', 'resume_work', 'recall_messages', 'search_memory', 'save_memory', 'manage_note', 'manage_diary', 'manage_blog', 'manage_timer', 'run_plugin', 'send_file', 'switch_channel', 'dispatch_worker']);
 const NOT_A_STEP = new Set(['visible_text', 'thinking', 'work_linked', 'session_assigned']);
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};

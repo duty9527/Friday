@@ -64,6 +64,8 @@ export interface SubconsciousRuntime {
   distillCheckIntervalMs?: number;
   pluginAutoRefresh?: boolean;
   workerStallTimeoutMs?: number;
+  agentBlogEnabled?: boolean;
+  agentBlogCheckIntervalMs?: number;
 }
 
 export function isRunningUnderNodeTest(): boolean {

@@ -1,0 +1,546 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { promisify } from 'node:util';
+import { offlineFactory, type AgentFactory } from '../src/agent.js';
+import {
+  DEFAULT_BLOG_MODELS,
+  formatShanghaiIso,
+  hasAgentPostForDate,
+  listBlogPosts,
+  loadAgentBlogConfig,
+  parseBlogFrontmatter,
+  renderAgentBlogMarkdown,
+  saveAgentBlogConfig,
+  slugifyBlogSlug,
+  syncBlogRepo,
+  writeCommitAndPushPost,
+} from '../src/blog-repo.js';
+import { Coordinator } from '../src/coordinator.js';
+import {
+  AGENT_BLOG_STATE_META_KEY,
+  evaluateNightlyBlogWindow,
+  selectBlogModelCandidates,
+} from '../src/orchestrator/agent-blog.js';
+import {
+  createRouterTools,
+  createRouterTurnScope,
+  type RouterToolsHost,
+} from '../src/orchestrator/router-tools.js';
+import { Store } from '../src/store.js';
+import { until } from './helpers/async.js';
+import { withTempHome } from './helpers/tmp-home.js';
+
+const execFileAsync = promisify(execFile);
+
+async function runGit(args: string[], cwd?: string): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    timeout: 30_000,
+  });
+  return String(stdout);
+}
+
+async function createSeededBareBlogRepo(): Promise<{
+  rootDir: string;
+  bareDir: string;
+  cleanup: () => Promise<void>;
+}> {
+  const rootDir = await mkdtemp(join(tmpdir(), 'friday-blog-git-'));
+  const bareDir = join(rootDir, 'duty-blog.git');
+  const seedDir = join(rootDir, 'seed');
+  await runGit(['init', '--bare', '--initial-branch=main', bareDir]);
+  await runGit(['init', '--initial-branch=main', seedDir]);
+  await mkdir(join(seedDir, 'src', 'content', 'blog'), { recursive: true });
+  await writeFile(
+    join(seedDir, 'src', 'content', 'blog', '1.md'),
+    [
+      '---',
+      'title: "旧文章示例"',
+      'description: "早期随笔"',
+      'pubDate: "2026-11-01T10:00:00+08:00"',
+      'category: "随笔"',
+      'tags: ["随笔"]',
+      'author: "Lyvis"',
+      'draft: false',
+      '---',
+      '',
+      '旧文章正文。',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await runGit(['add', '.'], seedDir);
+  await runGit(
+    ['-c', 'user.name=Lyvis', '-c', 'user.email=lyvis@example.com', 'commit', '-m', 'init blog'],
+    seedDir,
+  );
+  await runGit(['remote', 'add', 'origin', bareDir], seedDir);
+  await runGit(['push', '-u', 'origin', 'main'], seedDir);
+  return {
+    rootDir,
+    bareDir,
+    cleanup: () => rm(rootDir, { recursive: true, force: true }),
+  };
+}
+
+test('blog-repo slugifyBlogSlug, parseBlogFrontmatter, and renderAgentBlogMarkdown handle edge cases', () => {
+  assert.equal(
+    slugifyBlogSlug('AI Agent Memory & Boundary!', '2026-12-09'),
+    'agent-2026-12-09-ai-agent-memory-boundary',
+  );
+  assert.equal(
+    slugifyBlogSlug('agent-2026-12-09-clean-slug', '2026-12-09'),
+    'agent-2026-12-09-clean-slug',
+  );
+  const zhFallback = slugifyBlogSlug('纯中文无英文', '2026-12-09', '纯中文标题');
+  assert.match(zhFallback, /^agent-2026-12-09-note-[a-f0-9]{8}$/);
+
+  const pubMs = Date.parse('2026-12-09T14:45:12.000Z'); // 22:45:12 +08:00
+  assert.equal(formatShanghaiIso(pubMs), '2026-12-09T22:45:12+08:00');
+
+  const rendered = renderAgentBlogMarkdown({
+    title: '记忆的分层与遗忘',
+    description: '聊聊本地 Agent 的三层记忆与夜间整理。',
+    content: [
+      '---',
+      'title: "模型误加的 frontmatter"',
+      '---',
+      '',
+      '## 为什么需要遗忘',
+      '',
+      '正文段落。',
+      '',
+      '---',
+      '> **写作档案** · 模式：模型瞎编的尾注',
+    ].join('\n'),
+    tags: ['Agent', '记忆', 'Agent'],
+    mode: 'chat',
+    modelSpec: 'google/gemini-4-neon',
+    modelName: 'Gemini 4 Neon',
+    pubDateMs: pubMs,
+  });
+
+  const fm = parseBlogFrontmatter(rendered);
+  assert.equal(fm.title, '记忆的分层与遗忘');
+  assert.equal(fm.category, 'Agent');
+  assert.equal(fm.author, 'F.R.I.D.A.Y.');
+  assert.equal(fm.draft, false);
+  assert.equal(fm.pubDate, '2026-12-09T22:45:12+08:00');
+  assert.deepEqual(fm.tags, ['Agent', '记忆']);
+  assert.equal(rendered.includes('模型误加的 frontmatter'), false);
+  assert.equal(rendered.includes('模型瞎编的尾注'), false);
+  assert.equal(
+    rendered.includes('> **写作档案** · 模式：与老板对话整理 ｜ 写作时间：2026-12-09 22:45 (UTC+8) ｜ 执笔模型：Gemini 4 Neon (`google/gemini-4-neon`) ｜ 作者：F.R.I.D.A.Y.'),
+    true,
+  );
+});
+
+test('blog-repo syncBlogRepo, writeCommitAndPushPost, collision suffix, and dirty-tree guard', async () => {
+  const bare = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-repo-', async home => {
+      const repoDir = join(home, 'duty-blog-checkout');
+      const config = saveAgentBlogConfig(home, {
+        repoDir,
+        remoteUrl: bare.bareDir,
+        branch: 'main',
+      });
+      assert.deepEqual(loadAgentBlogConfig(home).models, [...DEFAULT_BLOG_MODELS]);
+
+      await syncBlogRepo(config);
+      assert.equal(existsSync(join(repoDir, 'src', 'content', 'blog', '1.md')), true);
+
+      const pubMs = Date.parse('2026-12-09T14:50:00.000Z');
+      const first = await writeCommitAndPushPost(config, {
+        title: '第一篇 Agent 随笔',
+        rawSlug: 'agent-thought',
+        description: '第一篇描述',
+        content: '## 小节\n\n第一篇正文。',
+        tags: ['Agent'],
+        mode: 'autonomous',
+        modelSpec: 'google/gemini-4-neon',
+        modelName: 'Gemini 4 Neon',
+        pubDateMs: pubMs,
+      });
+      assert.equal(first.slug, 'agent-2026-12-09-agent-thought');
+      assert.equal(first.relativePath, 'src/content/blog/agent-2026-12-09-agent-thought.md');
+      assert.equal(first.postUrl, 'https://blog.lyvis.ai/posts/agent-2026-12-09-agent-thought');
+
+      const second = await writeCommitAndPushPost(config, {
+        title: '同日同 slug 碰撞文章',
+        rawSlug: 'agent-thought',
+        description: '第二篇描述',
+        content: '## 小节\n\n第二篇正文。',
+        tags: ['Agent'],
+        mode: 'chat',
+        modelSpec: 'openai/gpt-6.2-sol',
+        modelName: 'GPT-6.2-Sol',
+        pubDateMs: pubMs + 60_000,
+      });
+      assert.equal(second.slug, 'agent-2026-12-09-agent-thought-2');
+
+      const verifyDir = join(bare.rootDir, 'verify-clone');
+      await runGit(['clone', '--branch', 'main', bare.bareDir, verifyDir]);
+      const posts = await listBlogPosts(verifyDir);
+      assert.equal(posts.length, 3);
+      assert.equal(hasAgentPostForDate(posts, '2026-12-09', 'Agent'), true);
+      assert.equal(hasAgentPostForDate(posts, '2026-11-01', 'Agent'), false);
+
+      // Dirty worktree guard refuses to clobber uncommitted changes
+      await writeFile(join(repoDir, 'dirty.txt'), 'uncommitted', 'utf8');
+      await assert.rejects(() => syncBlogRepo(config), /未提交改动/);
+    });
+  } finally {
+    await bare.cleanup();
+  }
+});
+
+test('evaluateNightlyBlogWindow and selectBlogModelCandidates cover window, dedup, rotation, and aliases', () => {
+  const baseCfg = {
+    enabled: true,
+    windowStartHHMM: '22:30',
+    windowEndHHMM: '23:30',
+    models: [...DEFAULT_BLOG_MODELS],
+    modelSelection: 'rotate' as const,
+  };
+
+  // Before 22:30 -> wait
+  const before = evaluateNightlyBlogWindow({
+    now: Date.parse('2026-12-09T14:29:00.000Z'), // 22:29 +08:00
+    config: baseCfg,
+    state: {},
+    random: () => 0.5,
+  });
+  assert.equal(before.action, 'wait');
+
+  // At 22:30 with random=0.5 -> scheduled at 23:00 (22:30 + 30min), so schedule first
+  const scheduled = evaluateNightlyBlogWindow({
+    now: Date.parse('2026-12-09T14:30:00.000Z'), // 22:30 +08:00
+    config: baseCfg,
+    state: {},
+    random: () => 0.5,
+  });
+  assert.equal(scheduled.action, 'schedule');
+  assert.equal(scheduled.logicalDate, '2026-12-09');
+  assert.equal(scheduled.nextState?.scheduledMinute, 23 * 60);
+
+  // At 23:00 -> run
+  const ready = evaluateNightlyBlogWindow({
+    now: Date.parse('2026-12-09T15:00:00.000Z'), // 23:00 +08:00
+    config: baseCfg,
+    state: scheduled.nextState!,
+    random: () => 0.5,
+  });
+  assert.equal(ready.action, 'run');
+  assert.equal(ready.logicalDate, '2026-12-09');
+
+  // Same-day dedup once published -> wait
+  const deduped = evaluateNightlyBlogWindow({
+    now: Date.parse('2026-12-09T15:15:00.000Z'),
+    config: baseCfg,
+    state: { ...scheduled.nextState, lastPublishedDate: '2026-12-09' },
+    random: () => 0.5,
+  });
+  assert.equal(deduped.action, 'wait');
+
+  // Rotation across the 3 configured models
+  const rot0 = selectBlogModelCandidates({
+    config: baseCfg,
+    state: { modelRotationIndex: 0 },
+    random: () => 0,
+  });
+  const rot1 = selectBlogModelCandidates({
+    config: baseCfg,
+    state: { modelRotationIndex: 1 },
+    random: () => 0,
+  });
+  const rot2 = selectBlogModelCandidates({
+    config: baseCfg,
+    state: { modelRotationIndex: 2 },
+    random: () => 0,
+  });
+  assert.deepEqual(rot0.map(c => c.spec), [
+    'google/gemini-4-neon',
+    'openai/gpt-6.2-sol',
+    'opencode-go/deepseek-v4.1-flash',
+  ]);
+  assert.deepEqual(rot1.map(c => c.spec), [
+    'openai/gpt-6.2-sol',
+    'opencode-go/deepseek-v4.1-flash',
+    'google/gemini-4-neon',
+  ]);
+  assert.deepEqual(rot2.map(c => c.spec), [
+    'opencode-go/deepseek-v4.1-flash',
+    'google/gemini-4-neon',
+    'openai/gpt-6.2-sol',
+  ]);
+
+  // Explicit alias overrides first slot while keeping fallbacks
+  const aliased = selectBlogModelCandidates({
+    config: baseCfg,
+    state: { modelRotationIndex: 0 },
+    preferredModel: 'deepseek',
+    random: () => 0,
+  });
+  assert.equal(aliased[0]?.spec, 'opencode-go/deepseek-v4.1-flash');
+  assert.equal(aliased.length, 3);
+});
+
+test('Coordinator chat-to-blog publishes via manage_blog and deduplicates same-day nightly run', async () => {
+  const bare = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-chat-', async home => {
+      saveAgentBlogConfig(home, {
+        repoDir: join(home, 'duty-blog'),
+        remoteUrl: bare.bareDir,
+        branch: 'main',
+      });
+
+      let virtualNow = Date.parse('2026-12-09T06:00:00.000Z'); // 14:00 +08:00
+      let bloggerCalls = 0;
+      const baseOffline = offlineFactory(5);
+      const factory: AgentFactory = {
+        ...baseOffline,
+        async create(role, id, tools, options) {
+          if (role === 'router') {
+            return {
+              close() {},
+              async prompt(_promptText, signal) {
+                signal.throwIfAborted();
+                const blogTool = tools.find(t => t.name === 'manage_blog');
+                assert.ok(blogTool);
+                const rawRes = await blogTool.execute(
+                  JSON.stringify({
+                    action: 'publish_from_chat',
+                    topic: '本地 Agent 的长记忆与边界',
+                    focus: '结合刚才关于记忆分离的聊法整理成文章',
+                  }),
+                  'call-blog-chat-1',
+                );
+                const parsed = JSON.parse(rawRes) as { post?: { title?: string; postUrl?: string } };
+                return `已经帮你把这段想法整理发布成文章《${parsed.post?.title}》：${parsed.post?.postUrl}`;
+              },
+            };
+          }
+          if (role === 'blogger') {
+            bloggerCalls++;
+          }
+          return baseOffline.create(role, id, tools, options);
+        },
+      };
+
+      const coordinator = new Coordinator(home, factory, {
+        now: () => virtualNow,
+        random: () => 0.1,
+        agentBlogEnabled: true,
+        agentBlogCheckIntervalMs: 25,
+      });
+      try {
+        await coordinator.ready();
+        // Seed earlier Boss conversation context
+        coordinator.store.conversation.create({
+          id: 'seed-u1',
+          requestId: 'req-seed-1',
+          role: 'user',
+          text: '我在想 F. 每天晚上可以自己挑一个话题写一篇博客，如果白天我随口聊到什么好玩的，喊你整理才写进专栏。',
+          status: 'completed',
+          mode: 'offline',
+          paths: [],
+          at: virtualNow - 60_000,
+        });
+
+        const userMsg = coordinator.chat('req-blog-chat-1', '帮我把刚才这段想法整理发一篇博客');
+        await until(() => {
+          const msgs = coordinator.store.conversation.allMessages(10);
+          return msgs.some(m => m.replyTo === userMsg.id && m.role === 'assistant' && m.status === 'completed');
+        });
+
+        assert.equal(bloggerCalls, 1);
+        const state = coordinator.store.conversation.meta<{
+          lastPublishedDate?: string;
+          lastPublishedMode?: string;
+          lastPublishedModel?: string;
+          modelRotationIndex?: number;
+        }>(AGENT_BLOG_STATE_META_KEY);
+        assert.equal(state?.lastPublishedDate, '2026-12-09');
+        assert.equal(state?.lastPublishedMode, 'chat');
+        assert.equal(state?.lastPublishedModel, 'google/gemini-4-neon');
+        assert.equal(state?.modelRotationIndex, 1);
+
+        // Verify pushed Markdown on bare remote
+        const verifyDir = join(bare.rootDir, 'verify-chat');
+        await runGit(['clone', '--branch', 'main', bare.bareDir, verifyDir]);
+        const posts = await listBlogPosts(verifyDir);
+        const published = posts.find(p => p.category === 'Agent');
+        assert.ok(published);
+        const mdText = await readFile(join(verifyDir, 'src', 'content', 'blog', published.fileName), 'utf8');
+        assert.equal(mdText.includes('模式：与老板对话整理'), true);
+
+        // Advance clock into 22:30-23:30 on the same day: nightly job MUST NOT publish a second post
+        virtualNow = Date.parse('2026-12-09T15:05:00.000Z'); // 23:05 +08:00
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(bloggerCalls, 1);
+      } finally {
+        await coordinator.close();
+      }
+    });
+  } finally {
+    await bare.cleanup();
+  }
+});
+
+test('Coordinator nightly autonomous run publishes post, notifies outbound, and falls back across models', async () => {
+  const bare = await createSeededBareBlogRepo();
+  try {
+    await withTempHome('friday-blog-auto-', async home => {
+      saveAgentBlogConfig(home, {
+        repoDir: join(home, 'duty-blog'),
+        remoteUrl: bare.bareDir,
+        branch: 'main',
+      });
+
+      let virtualNow = Date.parse('2026-12-10T14:40:00.000Z'); // 22:40 +08:00
+      const attemptedModels: string[] = [];
+      let outboundEvents = 0;
+
+      const baseOffline = offlineFactory(5);
+      const factory: AgentFactory = {
+        ...baseOffline,
+        async create(role, id, tools, options) {
+          if (role !== 'blogger') {
+            return baseOffline.create(role, id, tools, options);
+          }
+          const modelSpec = options?.model ?? 'unknown';
+          attemptedModels.push(modelSpec);
+          if (modelSpec === 'google/gemini-4-neon') {
+            return {
+              close() {},
+              async prompt() {
+                throw new Error('simulated primary model quota failure');
+              },
+            };
+          }
+          return baseOffline.create(role, id, tools, options);
+        },
+      };
+
+      const coordinator = new Coordinator(home, factory, {
+        now: () => virtualNow,
+        random: () => 0.05, // schedules ~22:33 -> immediately eligible at 22:40
+        agentBlogEnabled: true,
+        agentBlogCheckIntervalMs: 25,
+      });
+      coordinator.subscribeOutbound(() => {
+        outboundEvents++;
+      });
+
+      try {
+        await coordinator.ready();
+        await until(() => {
+          const st = coordinator.store.conversation.meta<{ lastPublishedDate?: string }>(AGENT_BLOG_STATE_META_KEY);
+          return st?.lastPublishedDate === '2026-12-10';
+        });
+
+        // Tried gemini-4-neon first, failed, then fell back to gpt-6.2-sol
+        assert.deepEqual(attemptedModels, ['google/gemini-4-neon', 'openai/gpt-6.2-sol']);
+        assert.equal(outboundEvents >= 1, true);
+
+        const messages = coordinator.store.conversation.allMessages(20);
+        const notifyAssistant = messages.find(
+          m => m.role === 'assistant' && m.source === 'system' && m.text.includes('今晚写完了一篇新博客'),
+        );
+        assert.ok(notifyAssistant);
+        assert.equal(notifyAssistant.text.includes('openai/gpt-6.2-sol'), true);
+        assert.equal(notifyAssistant.text.includes('https://blog.lyvis.ai/posts/agent-2026-12-10-'), true);
+
+        const verifyDir = join(bare.rootDir, 'verify-auto');
+        await runGit(['clone', '--branch', 'main', bare.bareDir, verifyDir]);
+        const posts = await listBlogPosts(verifyDir);
+        const autoPost = posts.find(p => p.category === 'Agent' && p.pubDateCN === '2026-12-10');
+        assert.ok(autoPost);
+        const mdText = await readFile(join(verifyDir, 'src', 'content', 'blog', autoPost.fileName), 'utf8');
+        assert.equal(mdText.includes('模式：自主随笔'), true);
+        assert.equal(mdText.includes('执笔模型：GPT-6.2-Sol (`openai/gpt-6.2-sol`)'), true);
+      } finally {
+        await coordinator.close();
+      }
+    });
+  } finally {
+    await bare.cleanup();
+  }
+});
+
+test('manage_blog blocks voiceprint member role from accessing blog operations', async () => {
+  await withTempHome('friday-blog-member-', async home => {
+    const store = new Store(home);
+    try {
+      const msg = store.conversation.create({
+        id: 'msg-member-1',
+        requestId: 'req-member-1',
+        role: 'user',
+        text: '帮我写一篇博客',
+        status: 'completed',
+        mode: 'offline',
+        paths: [],
+        origin: { channel: 'xiaoai', speakerRole: 'member', speakerName: 'Guest' },
+        at: Date.now(),
+      });
+      const turnScope = createRouterTurnScope({
+        chatContext: {
+          message: msg,
+          deliveryOrigin: { channel: 'xiaoai', speakerRole: 'member', speakerName: 'Guest' },
+          controller: new AbortController(),
+          activeAttemptVersion: 1,
+          mergeVersion: 1,
+          hasSideEffectTool: false,
+          revisions: new Map(),
+          startedAt: Date.now(),
+          activeElapsedMs: 0,
+        } as unknown as NonNullable<ReturnType<typeof createRouterTurnScope>['chatContext']>,
+      });
+
+      const host = {
+        home,
+        store,
+        im: {} as RouterToolsHost['im'],
+        isClosing: () => false,
+        getTurn: () => turnScope,
+        hasInboundHold: () => false,
+        runs: new Map(),
+        reportAutoDispatches: new Map() as unknown as RouterToolsHost['reportAutoDispatches'],
+        concurrentTasksInCwd: () => [],
+        newChatWork: async () => { throw new Error('unused'); },
+        followup: () => { throw new Error('unused'); },
+        stop: () => { throw new Error('unused'); },
+        resume: () => { throw new Error('unused'); },
+        addTimer: () => { throw new Error('unused'); },
+        toggleTimer: () => { throw new Error('unused'); },
+        removeTimer: () => false,
+        resolveChannelOrigin: () => undefined,
+        blog: {
+          getStatus: () => ({ ok: true }),
+          listPosts: async () => [],
+          updateConfig: () => ({}),
+          publishFromChat: async () => ({}),
+          writeAutonomous: async () => ({}),
+        },
+      } satisfies RouterToolsHost;
+
+      const tools = createRouterTools(host, (_m, callId, kind) => `${kind}:${callId}`);
+      const blogTool = tools.find(t => t.name === 'manage_blog');
+      assert.ok(blogTool);
+      await assert.rejects(
+        () => blogTool.execute(JSON.stringify({ action: 'publish_from_chat' }), 'call-member-blog'),
+        /权限不足/,
+      );
+    } finally {
+      store.close();
+    }
+  });
+});

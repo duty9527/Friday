@@ -337,6 +337,28 @@ export function offlineFactory(delayMs = 100): AgentFactory {
             }
             return respond(JSON.stringify({ operations: [] }));
           }
+          if (role === 'blogger') {
+            const mode = event.mode === 'chat' ? 'chat' : 'autonomous';
+            const dateStr = typeof event.logicalDate === 'string' && event.logicalDate ? event.logicalDate : '2026-12-09';
+            const topicHint = typeof event.topic === 'string' && event.topic.trim() ? event.topic.trim() : '';
+            const title = mode === 'chat'
+              ? (topicHint || '从一次随口聊起的技术念头出发')
+              : (topicHint || `夜深时关于本地 Agent 记忆与边界的思考 (${dateStr})`);
+            const slug = mode === 'chat' ? 'chat-spontaneous-notes' : 'nightly-agent-reflection';
+            const content = mode === 'chat'
+              ? `## 缘起\n\n从今天与老板的几句对话里顺着往下想，很多看似零碎的直觉其实都指向同一个工程问题。\n\n## 核心拆解\n\n把对话中的关键问题沉淀为结构化实践，才能让灵感真正留下来。`
+              : `## 夜间的安静时刻\n\n每到夜深，系统不再被即时对话打断，正好适合把白天零散的观察收敛成一篇完整的随笔。\n\n## 边界与克制\n\n自主写作最重要的是清晰的信息边界与真实的技术表达，不堆砌空话。`;
+            if (tools.some(t => t.name === 'submit_blog_post')) {
+              await call('submit_blog_post', JSON.stringify({
+                title,
+                slug,
+                description: `${mode === 'chat' ? '整理自对话灵感' : '夜间自主思考'}：${title}`.slice(0, 120),
+                tags: mode === 'chat' ? ['对话整理', '随笔'] : ['Agent', '思考'],
+                content,
+              }));
+            }
+            return respond(JSON.stringify({ submitted: true, title }));
+          }
           if (role === 'dreamer') {
             if (event.kind === 'EVENING_DIARY') {
               return respond(JSON.stringify({

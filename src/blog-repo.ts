@@ -1,0 +1,627 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { resolveEnv } from './paths.js';
+
+const execFileAsync = promisify(execFile);
+
+export type BlogPublishMode = 'autonomous' | 'chat';
+export type BlogModelSelectionMode = 'rotate' | 'random' | 'priority';
+
+export interface AgentBlogConfig {
+  enabled: boolean;
+  repoDir: string;
+  remoteUrl: string;
+  branch: string;
+  siteUrl: string;
+  category: string;
+  author: string;
+  windowStartHHMM: string;
+  windowEndHHMM: string;
+  deliverChannelId: string;
+  models: string[];
+  modelSelection: BlogModelSelectionMode;
+}
+
+export interface BlogPostSummary {
+  fileName: string;
+  slug: string;
+  title: string;
+  description: string;
+  pubDate: string;
+  pubDateCN: string;
+  category: string;
+  tags: string[];
+  author: string;
+  draft: boolean;
+}
+
+export interface RenderBlogPostInput {
+  title: string;
+  description: string;
+  content: string;
+  tags: string[];
+  mode: BlogPublishMode;
+  modelSpec: string;
+  modelName: string;
+  pubDateMs?: number;
+  category?: string;
+  author?: string;
+}
+
+export interface PublishedBlogResult {
+  slug: string;
+  relativePath: string;
+  commitSha: string;
+  postUrl: string;
+  agentColumnUrl: string;
+  pubDate: string;
+  pubDateCN: string;
+  title: string;
+  description: string;
+  tags: string[];
+  modelSpec: string;
+  modelName: string;
+  mode: BlogPublishMode;
+}
+
+export interface ShanghaiClockParts {
+  date: string;
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  minuteOfDay: number;
+}
+
+export const DEFAULT_BLOG_MODELS = [
+  'google/gemini-4-neon',
+  'openai/gpt-6.2-sol',
+  'opencode-go/deepseek-v4.1-flash',
+] as const;
+
+export const DEFAULT_BLOG_REPO_DIR = resolve(homedir(), 'project', 'duty-blog');
+export const DEFAULT_BLOG_REMOTE_URL = 'git@github.com:duty9527/duty-blog.git';
+export const DEFAULT_BLOG_SITE_URL = 'https://blog.lyvis.ai';
+
+const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function parseHHMMMinutes(raw: string): number {
+  const match = HHMM_RE.exec(raw.trim());
+  if (!match) throw new Error(`Invalid HH:mm time: "${raw}"`);
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function normalizeHHMM(raw: unknown, fallback: string, label: string): string {
+  if (raw === undefined) return fallback;
+  const trimmed = String(raw).trim();
+  if (!HHMM_RE.test(trimmed)) {
+    throw new Error(`${label} 格式无效，请使用 HH:mm（00:00..23:59）`);
+  }
+  return trimmed;
+}
+
+function normalizeBooleanEnv(raw: string | undefined): boolean | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(v)) return true;
+  if (['0', 'false', 'no', 'off'].includes(v)) return false;
+  return undefined;
+}
+
+function defaultAgentBlogConfig(): AgentBlogConfig {
+  return {
+    enabled: true,
+    repoDir: DEFAULT_BLOG_REPO_DIR,
+    remoteUrl: DEFAULT_BLOG_REMOTE_URL,
+    branch: 'main',
+    siteUrl: DEFAULT_BLOG_SITE_URL,
+    category: 'Agent',
+    author: 'F.R.I.D.A.Y.',
+    windowStartHHMM: '22:30',
+    windowEndHHMM: '23:30',
+    deliverChannelId: 'wechat',
+    models: [...DEFAULT_BLOG_MODELS],
+    modelSelection: 'rotate',
+  };
+}
+
+function normalizeModelList(raw: unknown, fallback: readonly string[]): string[] {
+  if (raw === undefined) return [...fallback];
+  if (!Array.isArray(raw)) throw new Error('models 必须为字符串数组');
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const s = String(item ?? '').trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  if (!out.length) throw new Error('models 不能为空');
+  return out;
+}
+
+function normalizeSelectionMode(raw: unknown, fallback: BlogModelSelectionMode): BlogModelSelectionMode {
+  if (raw === undefined) return fallback;
+  const val = String(raw).trim();
+  if (val === 'rotate' || val === 'random' || val === 'priority') return val;
+  throw new Error('modelSelection 必须为 "rotate" | "random" | "priority"');
+}
+
+function normalizeConfig(raw: Record<string, unknown>, base: AgentBlogConfig): AgentBlogConfig {
+  const windowStartHHMM = normalizeHHMM(raw.windowStartHHMM, base.windowStartHHMM, 'windowStartHHMM');
+  const windowEndHHMM = normalizeHHMM(raw.windowEndHHMM, base.windowEndHHMM, 'windowEndHHMM');
+  if (parseHHMMMinutes(windowStartHHMM) > parseHHMMMinutes(windowEndHHMM)) {
+    throw new Error('windowStartHHMM 不能晚于 windowEndHHMM');
+  }
+  const repoDirRaw = raw.repoDir !== undefined ? String(raw.repoDir).trim() : base.repoDir;
+  if (!repoDirRaw) throw new Error('repoDir 不能为空');
+  const remoteUrlRaw = raw.remoteUrl !== undefined ? String(raw.remoteUrl).trim() : base.remoteUrl;
+  if (!remoteUrlRaw) throw new Error('remoteUrl 不能为空');
+  const branchRaw = raw.branch !== undefined ? String(raw.branch).trim() : base.branch;
+  if (!branchRaw || branchRaw.startsWith('-')) throw new Error('branch 无效');
+  const siteUrlRaw = (raw.siteUrl !== undefined ? String(raw.siteUrl).trim() : base.siteUrl).replace(/\/+$/, '');
+  const categoryRaw = raw.category !== undefined ? String(raw.category).trim() : base.category;
+  const authorRaw = raw.author !== undefined ? String(raw.author).trim() : base.author;
+  const deliverRaw = raw.deliverChannelId !== undefined ? String(raw.deliverChannelId).trim() : base.deliverChannelId;
+
+  return {
+    enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : base.enabled,
+    repoDir: resolve(repoDirRaw),
+    remoteUrl: remoteUrlRaw,
+    branch: branchRaw,
+    siteUrl: siteUrlRaw || DEFAULT_BLOG_SITE_URL,
+    category: categoryRaw || 'Agent',
+    author: authorRaw || 'F.R.I.D.A.Y.',
+    windowStartHHMM,
+    windowEndHHMM,
+    deliverChannelId: deliverRaw || 'wechat',
+    models: normalizeModelList(raw.models, base.models),
+    modelSelection: normalizeSelectionMode(raw.modelSelection, base.modelSelection),
+  };
+}
+
+export function agentBlogConfigPath(homeDir: string): string {
+  return join(resolve(homeDir), 'agent-blog.json');
+}
+
+export function loadAgentBlogConfig(homeDir: string): AgentBlogConfig {
+  const base = defaultAgentBlogConfig();
+  const cfgPath = agentBlogConfigPath(homeDir);
+  let persisted: Record<string, unknown> = {};
+  if (existsSync(cfgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        persisted = parsed as Record<string, unknown>;
+      }
+    } catch {
+      persisted = {};
+    }
+  }
+  const merged = normalizeConfig(persisted, base);
+
+  // Environment overrides apply when persisted config did not explicitly override, or as runtime guards.
+  const envRepoDir = resolveEnv('FRIDAY_BLOG_REPO_DIR')?.trim();
+  const envRemoteUrl = resolveEnv('FRIDAY_BLOG_REMOTE_URL')?.trim();
+  const envEnabled = normalizeBooleanEnv(resolveEnv('FRIDAY_BLOG_ENABLED'));
+  return {
+    ...merged,
+    ...(persisted.repoDir === undefined && envRepoDir ? { repoDir: resolve(envRepoDir) } : {}),
+    ...(persisted.remoteUrl === undefined && envRemoteUrl ? { remoteUrl: envRemoteUrl } : {}),
+    ...(persisted.enabled === undefined && envEnabled !== undefined ? { enabled: envEnabled } : {}),
+  };
+}
+
+export function saveAgentBlogConfig(homeDir: string, patch: Partial<AgentBlogConfig>): AgentBlogConfig {
+  const current = loadAgentBlogConfig(homeDir);
+  const next = normalizeConfig(patch as Record<string, unknown>, current);
+  const cfgPath = agentBlogConfigPath(homeDir);
+  mkdirSync(dirname(cfgPath), { recursive: true, mode: 0o700 });
+  writeFileSync(cfgPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return next;
+}
+
+export function getShanghaiClockParts(ts = Date.now()): ShanghaiClockParts {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(ts)).map(p => [p.type, p.value]));
+  const year = Number(parts.year);
+  const month = Number(parts.month);
+  const day = Number(parts.day);
+  const hour = Number(parts.hour);
+  const minute = Number(parts.minute);
+  const second = Number(parts.second);
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    minuteOfDay: hour * 60 + minute,
+  };
+}
+
+export function formatShanghaiIso(ts = Date.now()): string {
+  const p = getShanghaiClockParts(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${p.year}-${pad(p.month)}-${pad(p.day)}T${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}+08:00`;
+}
+
+export function formatShanghaiDisplayTime(ts = Date.now()): string {
+  const p = getShanghaiClockParts(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${p.date} ${pad(p.hour)}:${pad(p.minute)} (UTC+8)`;
+}
+
+export function slugifyBlogSlug(rawSlug: string, dateStr: string, titleFallback?: string): string {
+  const normalizedDate = /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : getShanghaiClockParts().date;
+  let ascii = String(rawSlug || '')
+    .toLowerCase()
+    .replace(/^agent-\d{4}-\d{2}-\d{2}-/, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+    .slice(0, 48)
+    .replace(/-+$/g, '');
+
+  if (!ascii) {
+    const seed = `${normalizedDate}:${titleFallback || rawSlug || 'post'}`;
+    ascii = `note-${createHash('sha256').update(seed).digest('hex').slice(0, 8)}`;
+  }
+  return `agent-${normalizedDate}-${ascii}`;
+}
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      return String(JSON.parse(trimmed));
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+function parseYamlStringArray(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('[')) return [];
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (Array.isArray(parsed)) return parsed.map(x => String(x).trim()).filter(Boolean);
+  } catch {
+    // Fallback for single-quoted inline YAML array: ['a', 'b']
+  }
+  const inner = trimmed.slice(1, trimmed.endsWith(']') ? -1 : trimmed.length);
+  return inner
+    .split(',')
+    .map(item => unquoteYamlScalar(item))
+    .filter(Boolean);
+}
+
+export function parseBlogFrontmatter(markdown: string): Partial<BlogPostSummary> {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
+  if (!match) return {};
+  const lines = match[1]!.split(/\r?\n/);
+  const result: Partial<BlogPostSummary> = {};
+  let inTagsBlock = false;
+  const collectedTags: string[] = [];
+
+  for (const line of lines) {
+    if (inTagsBlock) {
+      const listMatch = /^\s*-\s+(.+)$/.exec(line);
+      if (listMatch) {
+        const tag = unquoteYamlScalar(listMatch[1]!);
+        if (tag) collectedTags.push(tag);
+        continue;
+      }
+      if (/^\s*$/.test(line)) continue;
+      inTagsBlock = false;
+    }
+
+    const kv = /^([A-Za-z0-9_]+)\s*:\s*(.*)$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1]!;
+    const rawVal = kv[2]!.trim();
+
+    if (key === 'tags') {
+      if (!rawVal) {
+        inTagsBlock = true;
+      } else {
+        result.tags = parseYamlStringArray(rawVal);
+      }
+      continue;
+    }
+    if (key === 'title') result.title = unquoteYamlScalar(rawVal);
+    else if (key === 'description') result.description = unquoteYamlScalar(rawVal);
+    else if (key === 'pubDate') result.pubDate = unquoteYamlScalar(rawVal);
+    else if (key === 'category') result.category = unquoteYamlScalar(rawVal);
+    else if (key === 'author') result.author = unquoteYamlScalar(rawVal);
+    else if (key === 'draft') result.draft = rawVal.toLowerCase() === 'true';
+  }
+
+  if (collectedTags.length > 0 && !result.tags) {
+    result.tags = collectedTags;
+  }
+  return result;
+}
+
+function stripLeadingFrontmatter(body: string): string {
+  return body.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, '').trim();
+}
+
+function stripTrailingArchiveFooter(body: string): string {
+  return body
+    .replace(/\n+(?:---\s*\n+)?\s*>?\s*\*\*写作档案\*\*[\s\S]*$/m, '')
+    .trim();
+}
+
+function sanitizeTags(tags: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const clean = String(raw ?? '').trim().replace(/^#+/, '').slice(0, 24);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 6) break;
+  }
+  return out.length > 0 ? out : ['Agent', '随笔'];
+}
+
+function sanitizeDescription(description: string, body: string): string {
+  const direct = description.replace(/\s+/g, ' ').trim();
+  if (direct) return direct.slice(0, 160);
+  const fallback = body
+    .replace(/^#+\s*/gm, '')
+    .replace(/[`*_>#~[\]]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return fallback.slice(0, 140);
+}
+
+export function renderAgentBlogMarkdown(input: RenderBlogPostInput): string {
+  const pubMs = input.pubDateMs ?? Date.now();
+  const pubIso = formatShanghaiIso(pubMs);
+  const displayTime = formatShanghaiDisplayTime(pubMs);
+  const cleanTitle = input.title.replace(/\r?\n/g, ' ').trim() || `F.R.I.D.A.Y. 随笔 ${pubIso.slice(0, 10)}`;
+  const cleanBody = stripTrailingArchiveFooter(stripLeadingFrontmatter(input.content));
+  const cleanTags = sanitizeTags(input.tags);
+  const cleanDescription = sanitizeDescription(input.description, cleanBody);
+  const category = (input.category || 'Agent').trim() || 'Agent';
+  const author = (input.author || 'F.R.I.D.A.Y.').trim() || 'F.R.I.D.A.Y.';
+  const modeLabel = input.mode === 'chat' ? '与老板对话整理' : '自主随笔';
+  const modelDisplay = input.modelName.trim() || input.modelSpec;
+
+  const frontmatter = [
+    '---',
+    `title: ${JSON.stringify(cleanTitle)}`,
+    `description: ${JSON.stringify(cleanDescription)}`,
+    `pubDate: ${JSON.stringify(pubIso)}`,
+    `updatedDate: ${JSON.stringify(pubIso)}`,
+    `category: ${JSON.stringify(category)}`,
+    `tags: ${JSON.stringify(cleanTags)}`,
+    `author: ${JSON.stringify(author)}`,
+    'top: 0',
+    'hidden: false',
+    'private: false',
+    'pathname: ""',
+    'draft: false',
+    '---',
+  ].join('\n');
+
+  const archiveFooter = [
+    '---',
+    '',
+    `> **写作档案** · 模式：${modeLabel} ｜ 写作时间：${displayTime} ｜ 执笔模型：${modelDisplay} (\`${input.modelSpec}\`) ｜ 作者：${author}`,
+  ].join('\n');
+
+  return `${frontmatter}\n\n${cleanBody}\n\n${archiveFooter}\n`;
+}
+
+function buildGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? 'ssh -o BatchMode=yes',
+  };
+}
+
+async function runGit(
+  args: string[],
+  cwd: string,
+  signal?: AbortSignal,
+  timeoutMs = 60_000,
+): Promise<{ stdout: string; stderr: string }> {
+  const { stdout, stderr } = await execFileAsync('git', args, {
+    cwd,
+    env: buildGitEnv(),
+    signal,
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return { stdout: String(stdout), stderr: String(stderr) };
+}
+
+export async function syncBlogRepo(config: AgentBlogConfig, signal?: AbortSignal): Promise<void> {
+  const gitDir = join(config.repoDir, '.git');
+  if (!existsSync(gitDir)) {
+    await mkdir(dirname(config.repoDir), { recursive: true });
+    await execFileAsync(
+      'git',
+      ['clone', '--branch', config.branch, config.remoteUrl, config.repoDir],
+      {
+        env: buildGitEnv(),
+        signal,
+        timeout: 90_000,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    );
+    return;
+  }
+
+  const { stdout: statusOut } = await runGit(['status', '--porcelain'], config.repoDir, signal);
+  if (statusOut.trim()) {
+    throw new Error(`duty-blog 工作区存在未提交改动，已中止自动同步：${statusOut.trim().split('\n')[0]}`);
+  }
+  await runGit(['fetch', 'origin', config.branch], config.repoDir, signal);
+  await runGit(['checkout', config.branch], config.repoDir, signal);
+  await runGit(['pull', '--ff-only', 'origin', config.branch], config.repoDir, signal);
+}
+
+function parsePubDateCN(rawPubDate: string | undefined): string {
+  if (!rawPubDate) return '';
+  const ts = Date.parse(rawPubDate);
+  if (Number.isFinite(ts)) {
+    return getShanghaiClockParts(ts).date;
+  }
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(rawPubDate.trim());
+  return match ? match[1]! : '';
+}
+
+export async function listBlogPosts(repoDir: string): Promise<BlogPostSummary[]> {
+  const blogDir = join(repoDir, 'src', 'content', 'blog');
+  if (!existsSync(blogDir)) return [];
+  const entries = await readdir(blogDir, { withFileTypes: true });
+  const posts: BlogPostSummary[] = [];
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !/\.(?:md|mdx)$/i.test(entry.name)) continue;
+    const fullPath = join(blogDir, entry.name);
+    try {
+      const content = await readFile(fullPath, 'utf8');
+      const fm = parseBlogFrontmatter(content);
+      const slug = entry.name.replace(/\.(?:md|mdx)$/i, '');
+      const pubDate = fm.pubDate ?? '';
+      posts.push({
+        fileName: entry.name,
+        slug,
+        title: fm.title ?? slug,
+        description: fm.description ?? '',
+        pubDate,
+        pubDateCN: parsePubDateCN(pubDate),
+        category: fm.category ?? '随笔',
+        tags: fm.tags ?? [],
+        author: fm.author ?? 'Lyvis',
+        draft: fm.draft ?? false,
+      });
+    } catch {
+      // Ignore unreadable individual markdown files.
+    }
+  }
+
+  return posts.sort((a, b) => {
+    const ta = Date.parse(a.pubDate);
+    const tb = Date.parse(b.pubDate);
+    if (Number.isFinite(ta) && Number.isFinite(tb)) return tb - ta;
+    if (Number.isFinite(tb)) return 1;
+    if (Number.isFinite(ta)) return -1;
+    return b.fileName.localeCompare(a.fileName);
+  });
+}
+
+export function hasAgentPostForDate(
+  posts: readonly BlogPostSummary[],
+  dateStr: string,
+  category = 'Agent',
+): boolean {
+  return posts.some(post => !post.draft && post.category === category && post.pubDateCN === dateStr);
+}
+
+export async function writeCommitAndPushPost(
+  config: AgentBlogConfig,
+  input: RenderBlogPostInput & { rawSlug?: string },
+  signal?: AbortSignal,
+): Promise<PublishedBlogResult> {
+  await syncBlogRepo(config, signal);
+
+  const pubMs = input.pubDateMs ?? Date.now();
+  const dateStr = getShanghaiClockParts(pubMs).date;
+  const baseSlug = slugifyBlogSlug(input.rawSlug ?? '', dateStr, input.title);
+  const blogDir = join(config.repoDir, 'src', 'content', 'blog');
+  await mkdir(blogDir, { recursive: true });
+
+  let slug = baseSlug;
+  let suffix = 2;
+  while (existsSync(join(blogDir, `${slug}.md`))) {
+    slug = `${baseSlug}-${suffix}`;
+    suffix++;
+  }
+
+  const relativePath = `src/content/blog/${slug}.md`;
+  const targetPath = join(config.repoDir, relativePath);
+  const rendered = renderAgentBlogMarkdown({
+    ...input,
+    pubDateMs: pubMs,
+    category: input.category ?? config.category,
+    author: input.author ?? config.author,
+  });
+  await writeFile(targetPath, rendered, 'utf8');
+
+  const safeCommitTitle = input.title.replace(/[\r\n"]+/g, ' ').trim().slice(0, 72) || slug;
+  await runGit(['add', '--', relativePath], config.repoDir, signal);
+  await runGit(
+    [
+      '-c',
+      `user.name=${config.author}`,
+      '-c',
+      'user.email=friday@lyvis.ai',
+      'commit',
+      '-m',
+      `post(agent): ${safeCommitTitle}`,
+    ],
+    config.repoDir,
+    signal,
+  );
+
+  try {
+    await runGit(['push', 'origin', config.branch], config.repoDir, signal);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/(?:non-fast-forward|fetch first|rejected)/i.test(msg)) {
+      throw err;
+    }
+    await runGit(['pull', '--rebase', 'origin', config.branch], config.repoDir, signal);
+    await runGit(['push', 'origin', config.branch], config.repoDir, signal);
+  }
+
+  const { stdout: shaOut } = await runGit(['rev-parse', 'HEAD'], config.repoDir, signal);
+  const commitSha = shaOut.trim();
+  const parsed = parseBlogFrontmatter(rendered);
+
+  return {
+    slug,
+    relativePath,
+    commitSha,
+    postUrl: `${config.siteUrl}/posts/${slug}`,
+    agentColumnUrl: `${config.siteUrl}/agent`,
+    pubDate: parsed.pubDate ?? formatShanghaiIso(pubMs),
+    pubDateCN: dateStr,
+    title: parsed.title ?? input.title,
+    description: parsed.description ?? input.description,
+    tags: parsed.tags ?? sanitizeTags(input.tags),
+    modelSpec: input.modelSpec,
+    modelName: input.modelName,
+    mode: input.mode,
+  };
+}
