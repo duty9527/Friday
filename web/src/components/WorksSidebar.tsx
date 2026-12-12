@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import type { WorkView } from '@friday/view.js';
 import { activeStatus } from '@friday/web/model.js';
 import { profileBadges, statusText, tierBadges, timestamp } from '@friday/web/shared/format.js';
@@ -127,17 +128,17 @@ function WorksListContent({ onAfterSelect }: { onAfterSelect?: () => void }) {
             {filtered.length}
           </Badge>
         </div>
-        <select
+        <SelectField
           id="work-filter"
           aria-label="任务筛选"
           value={workFilter}
-          onChange={e => setWorkFilter(e.target.value as 'all' | 'active' | 'settled')}
-          className="h-7 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onValueChange={choice => setWorkFilter(choice as 'all' | 'active' | 'settled')}
+          className="h-7"
         >
-          <option value="all">全部任务</option>
-          <option value="active">进行中</option>
-          <option value="settled">已结束 / 暂停</option>
-        </select>
+          <SelectItem value="all">全部任务</SelectItem>
+          <SelectItem value="active">进行中</SelectItem>
+          <SelectItem value="settled">已结束 / 暂停</SelectItem>
+        </SelectField>
       </div>
 
       <ScrollArea className="flex-1" overscrollContain>

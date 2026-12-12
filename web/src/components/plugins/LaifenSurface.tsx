@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText, timestamp } from '@friday/web/shared/format.js';
 import {
   BluetoothIcon,
@@ -521,16 +522,16 @@ export default function LaifenSurface() {
                   <span>{item.label}</span>
                 </label>
               ))}
-              <select
+              <SelectField
                 aria-label="过压灵敏度"
                 value={overPressureLevel}
-                onChange={e => { setDraftDirty(true); setOverPressureLevel(e.target.value); }}
-                className="h-7 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                onValueChange={choice => { setDraftDirty(true); setOverPressureLevel(choice); }}
+                className="h-7"
               >
-                <option value="low">轻度过压</option>
-                <option value="medium">标准过压</option>
-                <option value="high">敏感过压</option>
-              </select>
+                <SelectItem value="low">轻度过压</SelectItem>
+                <SelectItem value="medium">标准过压</SelectItem>
+                <SelectItem value="high">敏感过压</SelectItem>
+              </SelectField>
             </div>
           )}
         </CardContent>

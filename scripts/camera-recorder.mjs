@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statfsSync, statSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { resolvePluginPaths, writeJsonAtomic } from '../plugins/_shared/config-store.mjs';
@@ -40,6 +40,8 @@ import {
   deleteRawRecordingSegment,
   enforceDiskQuota,
   getStorageOverview,
+  isRecordingContext,
+  shouldPauseRecording,
   isTimestampAnomalyLine,
   scanCameraRecordings,
   setSegmentLabel,
@@ -114,6 +116,7 @@ async function main() {
   let cfg = loadCameraConfig(paths);
   let lastConfigMtimeMs = existsSync(paths.configPath) ? statSync(paths.configPath).mtimeMs : 0;
   let stopping = false;
+  let storagePaused = false;
   let lastNtpSyncAt = 0;
   let lastQuotaCheckAt = 0;
   let lastCleanup = null;
@@ -155,6 +158,8 @@ async function main() {
       }
       writeJsonAtomic(join(cfg.storageDir, '.recorder-status.json'), {
         running: !stopping,
+        storagePaused,
+        preserveRecordings: cfg.preserveRecordings,
         pid: process.pid,
         updatedAt: Date.now(),
         lastNtpSyncAt: lastNtpSyncAt || null,
@@ -183,7 +188,7 @@ async function main() {
 
     ensureDateDirs(cfg.storageDir, w.cam.id);
     const hubUp = await isLocalRtspHubUp(8554);
-    if (stopping) return;
+    if (stopping || workers.get(id) !== w) return;
 
     const inputUrl = hubUp
       ? `rtsp://127.0.0.1:8554/${w.cam.id}_main`
@@ -286,7 +291,7 @@ async function main() {
         w.child = null;
         w.startedAt = null;
       }
-      if (stopping || !workers.has(id)) {
+      if (stopping || workers.get(id) !== w) {
         writeStatus();
         return;
       }
@@ -310,8 +315,23 @@ async function main() {
   }
 
   function reconcileWorkers() {
+    let freeBytes = null;
+    if (cfg.preserveRecordings) {
+      try {
+        const fs = statfsSync(cfg.storageDir);
+        freeBytes = fs.bavail * fs.bsize;
+      } catch {
+        // Fail closed if the recording volume cannot be checked.
+      }
+    }
+    const pause = cfg.preserveRecordings && shouldPauseRecording(freeBytes, cfg.minFreeGb, storagePaused);
+    if (pause !== storagePaused) {
+      console.warn(pause ? '[camera-recorder] low space: recording paused, files preserved'
+        : '[camera-recorder] space available: recording resumed');
+      storagePaused = pause;
+    }
     const desired = new Map(
-      cfg.cameras.filter(c => c.enabled && c.record).map(c => [c.id, c]),
+      cfg.cameras.filter(c => !storagePaused && c.enabled && c.record).map(c => [c.id, c]),
     );
 
     for (const [id, w] of workers.entries()) {
@@ -984,7 +1004,7 @@ async function main() {
               `[camera-classifier:${camId}] ${seg.relPath} -> person (live, score=${liveEval.maxScore.toFixed(2)})`,
             );
           } else {
-            if (pcCfg.deleteEmpty) {
+            if (cfg.personClassifier.deleteEmpty && !isRecordingContext(cfg.storageDir, camId, seg.relPath)) {
               const del = deleteRawRecordingSegment(cfg.storageDir, camId, seg.relPath, { nowMs: doneAt });
               deleted = del.deleted;
               freedBytes = del.freedBytes;
@@ -1061,7 +1081,7 @@ async function main() {
             );
           } else if (cls.label === 'empty') {
             backfillUnknownAttempts.delete(`${camId}/${seg.relPath}`);
-            if (pcCfg.deleteEmpty) {
+            if (cfg.personClassifier.deleteEmpty && !isRecordingContext(cfg.storageDir, camId, seg.relPath)) {
               const del = deleteRawRecordingSegment(cfg.storageDir, camId, seg.relPath, { nowMs: doneAt });
               deleted = del.deleted;
               freedBytes = del.freedBytes;
@@ -1152,14 +1172,14 @@ async function main() {
         if (st.mtimeMs !== lastConfigMtimeMs) {
           lastConfigMtimeMs = st.mtimeMs;
           cfg = loadCameraConfig(paths);
-          reconcileWorkers();
         }
       }
+      reconcileWorkers();
       for (const w of workers.values()) {
         ensureDateDirs(cfg.storageDir, w.cam.id);
       }
       const now = Date.now();
-      if (now - lastQuotaCheckAt >= 60_000) {
+      if (!cfg.preserveRecordings && now - lastQuotaCheckAt >= 60_000) {
         lastQuotaCheckAt = now;
         const cleanup = enforceDiskQuota(cfg.storageDir, {
           maxStorageGb: cfg.maxStorageGb,

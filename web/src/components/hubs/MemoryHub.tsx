@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import type {
   ContextSearchHit,
   DiaryEntry,
@@ -75,9 +76,6 @@ function formatTimeHHMM(at: number): string {
   if (Number.isNaN(dt.getTime())) return '--:--';
   return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
 }
-
-const SELECT_SM_CLASS =
-  'h-8 sm:h-7 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground shadow-xs/5 outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/24 disabled:opacity-64 dark:bg-input/32';
 
 const EDITOR_TEXTAREA_CLASS =
   'block size-full resize-none overflow-y-auto rounded-lg border border-input bg-background px-3 py-2.5 font-mono text-sm leading-relaxed text-foreground shadow-xs/5 outline-none placeholder:text-muted-foreground/72 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/24 disabled:opacity-64 dark:bg-input/32';
@@ -357,18 +355,18 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
             }}
           />
         </div>
-        <select
+        <SelectField
           aria-label="检索维度"
           value={searchScope}
           disabled={disabled}
-          onChange={e => setSearchScope(e.target.value as typeof searchScope)}
-          className={SELECT_SM_CLASS}
+          onValueChange={choice => setSearchScope(choice as typeof searchScope)}
+          className="sm:h-7"
         >
-          <option value="all">全部维度</option>
-          <option value="memories">仅语义记忆</option>
-          <option value="works">历史工作</option>
-          <option value="messages">历史对话</option>
-        </select>
+          <SelectItem value="all">全部维度</SelectItem>
+          <SelectItem value="memories">仅语义记忆</SelectItem>
+          <SelectItem value="works">历史工作</SelectItem>
+          <SelectItem value="messages">历史对话</SelectItem>
+        </SelectField>
         <Button size="sm" variant="outline" disabled={disabled} onClick={() => void runSearch()}>
           <SearchIcon className="size-3.5" />
           <span>检索</span>
@@ -632,17 +630,17 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
 
                 {allItems.length > 1 && (
                   <div className="flex shrink-0 items-center gap-1.5 border-t bg-muted/20 px-3.5 py-2">
-                    <select
+                    <SelectField
                       aria-label="选择目标记忆"
                       value={linkTargetId}
-                      onChange={e => setLinkTargetId(e.target.value)}
-                      className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring dark:bg-input/32"
+                      onValueChange={choice => setLinkTargetId(choice)}
+                      className="h-7 flex-1 w-0"
                     >
-                      <option value="">选择另一条记忆建立突触关联…</option>
+                      <SelectItem value="">选择另一条记忆建立突触关联…</SelectItem>
                       {allItems.filter(m => m.id !== selectedItem.id).map(m => (
-                        <option key={m.id} value={m.id}>{m.topic}</option>
+                        <SelectItem key={m.id} value={m.id}>{m.topic}</SelectItem>
                       ))}
-                    </select>
+                    </SelectField>
                     <Button
                       size="xs"
                       variant="secondary"
@@ -1252,28 +1250,28 @@ function DiaryPanel() {
             onChange={e => setQuery(e.target.value)}
           />
         </div>
-        <select
+        <SelectField
           aria-label="按心情筛选"
           value={moodFilter}
-          onChange={e => setMoodFilter(e.target.value as 'all' | DiaryMood)}
-          className={SELECT_SM_CLASS}
+          onValueChange={choice => setMoodFilter(choice as 'all' | DiaryMood)}
+          className="sm:h-7"
         >
-          <option value="all">全部心情</option>
+          <SelectItem value="all">全部心情</SelectItem>
           {DIARY_MOODS.map(m => (
-            <option key={m} value={m}>{BOT_EXPRESSION_META[m].plainEmoji} {BOT_EXPRESSION_META[m].label}</option>
+            <SelectItem key={m} value={m}>{BOT_EXPRESSION_META[m].plainEmoji} {BOT_EXPRESSION_META[m].label}</SelectItem>
           ))}
-        </select>
-        <select
+        </SelectField>
+        <SelectField
           aria-label="按月份筛选"
           value={monthFilter}
-          onChange={e => setMonthFilter(e.target.value)}
-          className={SELECT_SM_CLASS}
+          onValueChange={choice => setMonthFilter(choice)}
+          className="sm:h-7"
         >
-          <option value="">全部月份</option>
+          <SelectItem value="">全部月份</SelectItem>
           {diaryMonths.map(m => (
-            <option key={m} value={m}>{m}</option>
+            <SelectItem key={m} value={m}>{m}</SelectItem>
           ))}
-        </select>
+        </SelectField>
         <Button size="icon-sm" variant="ghost" aria-label="刷新日记" onClick={() => void loadDiary(true)}>
           <RefreshCwIcon className="size-3.5" />
         </Button>

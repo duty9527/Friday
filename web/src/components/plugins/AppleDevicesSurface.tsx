@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText, timestamp } from '@friday/web/shared/format.js';
 import {
   BatteryChargingIcon,
@@ -456,14 +457,14 @@ export default function AppleDevicesSurface() {
               </div>
               <div className="space-y-1">
                 <Label className="text-xs">区服</Label>
-                <select
+                <SelectField
                   value={region}
-                  onChange={e => setRegion(e.target.value === 'global' ? 'global' : 'cn')}
-                  className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                  onValueChange={choice => setRegion(choice === 'global' ? 'global' : 'cn')}
+                  className="w-full"
                 >
-                  <option value="cn">中国内地 (icloud.com.cn)</option>
-                  <option value="global">国际区 (icloud.com)</option>
-                </select>
+                  <SelectItem value="cn">中国内地 (icloud.com.cn)</SelectItem>
+                  <SelectItem value="global">国际区 (icloud.com)</SelectItem>
+                </SelectField>
               </div>
               <Button type="submit" size="sm" disabled={busy}>登录连接</Button>
             </form>
@@ -476,14 +477,13 @@ export default function AppleDevicesSurface() {
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">校验模式</Label>
-                  <select
+                  <SelectField
                     value={twoFaMode}
-                    onChange={e => setTwoFaMode(e.target.value === 'sms' ? 'sms' : 'trusted_device')}
-                    className="h-8 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => setTwoFaMode(choice === 'sms' ? 'sms' : 'trusted_device')}
                   >
-                    <option value="trusted_device">受信任设备弹窗</option>
-                    <option value="sms">手机短信验证码</option>
-                  </select>
+                    <SelectItem value="trusted_device">受信任设备弹窗</SelectItem>
+                    <SelectItem value="sms">手机短信验证码</SelectItem>
+                  </SelectField>
                 </div>
                 <Button type="submit" size="sm" disabled={busy}>核验 2FA</Button>
                 <Button

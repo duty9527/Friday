@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText, timestamp } from '@friday/web/shared/format.js';
 import {
   CpuIcon,
@@ -582,13 +583,13 @@ export default function MiotSurface() {
                   </div>
                   <div className="space-y-1">
                     <Label className="text-xs">目标蓝牙 Mesh 设备</Label>
-                    <select
+                    <SelectField
                       value={geekDid}
-                      onChange={e => setGeekDid(e.target.value)}
-                      className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                      onValueChange={choice => setGeekDid(choice)}
+                      className="w-full"
                     >
-                      {!meshDevices.length ? <option value="">暂无设备</option> : meshDevices.map(d => <option key={d.did} value={d.did}>{d.fullName}</option>)}
-                    </select>
+                      {!meshDevices.length ? <SelectItem value="">暂无设备</SelectItem> : meshDevices.map(d => <SelectItem key={d.did} value={d.did}>{d.fullName}</SelectItem>)}
+                    </SelectField>
                   </div>
                   <div className="space-y-1">
                     <Label className="text-xs">开启时间 (HH:mm)</Label>
@@ -656,15 +657,15 @@ export default function MiotSurface() {
                       {showAllLogs ? '仅看最近 30 条' : `显示全部 (${filteredLogs.length} 条)`}
                     </Button>
                   )}
-                  <select
+                  <SelectField
                     aria-label="筛选规则日志"
                     value={logFilterGraphId}
-                    onChange={e => setLogFilterGraphId(e.target.value)}
-                    className="h-7 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => setLogFilterGraphId(choice)}
+                    className="h-7"
                   >
-                    <option value="">全部规则</option>
-                    {graphs.map(g => <option key={g.id} value={g.id}>{g.name || g.id}</option>)}
-                  </select>
+                    <SelectItem value="">全部规则</SelectItem>
+                    {graphs.map(g => <SelectItem key={g.id} value={g.id}>{g.name || g.id}</SelectItem>)}
+                  </SelectField>
                 </div>
               </div>
             </CardHeader>
@@ -754,14 +755,13 @@ export default function MiotSurface() {
                 </div>
                 <div className="space-y-1">
                   <Label className="text-[11px]">类型</Label>
-                  <select
+                  <SelectField
                     value={varType}
-                    onChange={e => setVarType(e.target.value === 'string' ? 'string' : 'number')}
-                    className="h-8 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => setVarType(choice === 'string' ? 'string' : 'number')}
                   >
-                    <option value="number">number</option>
-                    <option value="string">string</option>
-                  </select>
+                    <SelectItem value="number">number</SelectItem>
+                    <SelectItem value="string">string</SelectItem>
+                  </SelectField>
                 </div>
                 <div className="space-y-1 flex-1 min-w-24">
                   <Label className="text-[11px]">初始值</Label>

@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import type {
   ImChannelView,
   TelegramQuickConnectView,
@@ -412,17 +413,17 @@ export function ImVoiceHub() {
               <div className="grid gap-2 sm:grid-cols-2">
                 <div className="space-y-1">
                   <Label className="text-xs">平台类型</Label>
-                  <select
+                  <SelectField
                     value={platform}
                     disabled={Boolean(editingId)}
-                    onChange={e => setPlatform(e.target.value as typeof platform)}
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+                    onValueChange={choice => setPlatform(choice as typeof platform)}
+                    className="w-full"
                   >
-                    <option value="wechat">微信</option>
-                    <option value="telegram">Telegram</option>
-                    <option value="dingtalk">钉钉</option>
-                    <option value="xiaoai">小爱音箱</option>
-                  </select>
+                    <SelectItem value="wechat">微信</SelectItem>
+                    <SelectItem value="telegram">Telegram</SelectItem>
+                    <SelectItem value="dingtalk">钉钉</SelectItem>
+                    <SelectItem value="xiaoai">小爱音箱</SelectItem>
+                  </SelectField>
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">通道名称</Label>

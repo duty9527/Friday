@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import type { PluginActionSpec, PluginView } from '@friday/view.js';
 import { errorText } from '@friday/web/shared/format.js';
 import {
@@ -493,20 +494,20 @@ export function PluginHub() {
                   <CardContent className="space-y-3 text-xs">
                     <div className="space-y-1">
                       <Label className="text-xs">选择动作</Label>
-                      <select
+                      <SelectField
                         value={devAction}
-                        onChange={e => {
-                          const next = e.target.value;
+                        onValueChange={choice => {
+                          const next = choice;
                           setDevAction(next);
                           const matched = detailSpecs.find(s => s.name === next);
                           setDevArgsText(JSON.stringify(matched?.defaultArgs ?? {}));
                         }}
-                        className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                        className="w-full"
                       >
                         {detailSpecs.map(s => (
-                          <option key={s.name} value={s.name}>{s.name}{s.label ? ` — ${s.label}` : ''}</option>
+                          <SelectItem key={s.name} value={s.name}>{s.name}{s.label ? ` — ${s.label}` : ''}</SelectItem>
                         ))}
-                      </select>
+                      </SelectField>
                     </div>
                     <div className="space-y-1">
                       <Label className="text-xs">调试参数 (JSON 对象)</Label>

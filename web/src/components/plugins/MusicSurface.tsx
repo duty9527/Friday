@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/auth-http.js';
 import { errorText } from '@friday/web/shared/format.js';
 import {
@@ -1115,16 +1116,16 @@ export default function MusicSurface() {
                       </Button>
                       {customPlaylists.length > 0 && chosenPl && (
                         <div className="flex items-center gap-1">
-                          <select
+                          <SelectField
                             aria-label={`选择将 ${track.title} 加入的歌单`}
                             value={chosenPl}
-                            onChange={(ev) => setAddTargetByTrack(prev => ({ ...prev, [track.id]: ev.target.value }))}
-                            className="h-7 rounded-md border bg-background px-1.5 text-xs"
+                            onValueChange={choice => setAddTargetByTrack(prev => ({ ...prev, [track.id]: choice }))}
+                            className="h-7"
                           >
                             {customPlaylists.map(pl => (
-                              <option key={pl.id} value={pl.id}>{pl.name}</option>
+                              <SelectItem key={pl.id} value={pl.id}>{pl.name}</SelectItem>
                             ))}
-                          </select>
+                          </SelectField>
                           <Button
                             size="xs"
                             variant="outline"
@@ -1572,32 +1573,32 @@ export default function MusicSurface() {
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor="music-cfg-fmt" className="text-xs">下载音频格式</Label>
-                    <select
+                    <SelectField
                       id="music-cfg-fmt"
                       value={cfgFormat}
-                      onChange={(ev) => { setCfgDirty(true); setCfgFormat(ev.target.value === 'm4a' ? 'm4a' : 'mp3'); }}
-                      className="h-9 w-full rounded-md border bg-background px-2.5 text-sm"
+                      onValueChange={choice => { setCfgDirty(true); setCfgFormat(choice === 'm4a' ? 'm4a' : 'mp3'); }}
+                      className="h-9 w-full text-sm sm:text-sm"
                     >
-                      <option value="mp3">MP3（通用兼容）</option>
-                      <option value="m4a">M4A（AAC）</option>
-                    </select>
+                      <SelectItem value="mp3">MP3（通用兼容）</SelectItem>
+                      <SelectItem value="m4a">M4A（AAC）</SelectItem>
+                    </SelectField>
                   </div>
                   <div className="space-y-1">
                     <Label htmlFor="music-cfg-src" className="text-xs">默认在线搜索源</Label>
-                    <select
+                    <SelectField
                       id="music-cfg-src"
                       value={cfgSource}
-                      onChange={(ev) => {
+                      onValueChange={choice => {
                         setCfgDirty(true);
-                        const v = ev.target.value;
+                        const v = choice;
                         setCfgSource(v === 'bilibili' || v === 'soundcloud' ? v : 'youtube');
                       }}
-                      className="h-9 w-full rounded-md border bg-background px-2.5 text-sm"
+                      className="h-9 w-full text-sm sm:text-sm"
                     >
-                      <option value="youtube">YouTube / YouTube Music</option>
-                      <option value="bilibili">Bilibili</option>
-                      <option value="soundcloud">SoundCloud（免登录）</option>
-                    </select>
+                      <SelectItem value="youtube">YouTube / YouTube Music</SelectItem>
+                      <SelectItem value="bilibili">Bilibili</SelectItem>
+                      <SelectItem value="soundcloud">SoundCloud（免登录）</SelectItem>
+                    </SelectField>
                   </div>
                 </div>
 

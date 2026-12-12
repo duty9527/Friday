@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import type { TimerView } from '@friday/view.js';
 import { errorText, formatIntervalText, timestamp } from '@friday/web/shared/format.js';
 import { ArrowUpRightIcon, CheckCircle2Icon, ClockIcon, PlusIcon, Trash2Icon } from 'lucide-react';
@@ -193,35 +194,35 @@ export function TimerHub() {
             </div>
             <div className="space-y-1">
               <Label className="text-xs">直接调用插件（可选）</Label>
-              <select
+              <SelectField
                 value={pluginSpec}
                 disabled={disabled}
-                onChange={e => setPluginSpec(e.target.value)}
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                onValueChange={choice => setPluginSpec(choice)}
+                className="w-full"
               >
-                <option value="">由主控大模型调度</option>
+                <SelectItem value="">由主控大模型调度</SelectItem>
                 {plugins.filter(p => p.enabled !== false).flatMap(p =>
                   (p.actionSpecs ?? p.actions.map(a => ({ name: a, label: a }))).map(spec => (
-                    <option key={`${p.name}/${spec.name}`} value={`${p.name}/${spec.name}`}>
+                    <SelectItem key={`${p.name}/${spec.name}`} value={`${p.name}/${spec.name}`}>
                       {p.title} · {spec.label ?? spec.name}
-                    </option>
+                    </SelectItem>
                   )),
                 )}
-              </select>
+              </SelectField>
             </div>
             <div className="space-y-1">
               <Label className="text-xs">结果投递渠道（可选）</Label>
-              <select
+              <SelectField
                 value={deliverChannelId}
                 disabled={disabled}
-                onChange={e => setDeliverChannelId(e.target.value)}
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                onValueChange={choice => setDeliverChannelId(choice)}
+                className="w-full"
               >
-                <option value="">控制台默认</option>
+                <SelectItem value="">控制台默认</SelectItem>
                 {channels.filter(c => c.enabled).map(c => (
-                  <option key={c.id} value={c.id}>{c.name} ({c.platform})</option>
+                  <SelectItem key={c.id} value={c.id}>{c.name} ({c.platform})</SelectItem>
                 ))}
-              </select>
+              </SelectField>
             </div>
           </div>
 

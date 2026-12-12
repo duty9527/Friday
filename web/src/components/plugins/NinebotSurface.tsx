@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText, timestamp } from '@friday/web/shared/format.js';
 import {
   BatteryChargingIcon,
@@ -538,12 +539,12 @@ export default function NinebotSurface() {
           <BikeIcon className="size-4 text-primary" />
           <h3 className="text-sm font-semibold">九号电动 · 车况监控与骑行轨迹</h3>
           {(data?.vehicles?.length ?? 0) > 1 && (
-            <select
+            <SelectField
               aria-label="选择车辆"
               value={snap?.sn || data?.config.defaultSn || ''}
               disabled={actionDisabled}
-              onChange={e => {
-                const sn = e.target.value;
+              onValueChange={choice => {
+                const sn = choice;
                 void runBusy(`切换车辆 ${sn}…`, async () => {
                   const res = await callNinebot('vehicles', { selectSn: sn }, 20_000);
                   notify(res.ok ? 'ok' : 'err', res.message || '已切换车辆');
@@ -552,10 +553,10 @@ export default function NinebotSurface() {
                   await loadDashboard(true);
                 });
               }}
-              className="h-7 rounded-md border border-input bg-background px-2 text-xs outline-none"
+              className="h-7"
             >
-              {data?.vehicles?.map(v => <option key={v.sn} value={v.sn}>{v.name || v.sn}</option>)}
-            </select>
+              {data?.vehicles?.map(v => <SelectItem key={v.sn} value={v.sn}>{v.name || v.sn}</SelectItem>)}
+            </SelectField>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -748,22 +749,22 @@ export default function NinebotSurface() {
             </div>
             <div className="flex items-center gap-2">
               {chartGranularity === 'month' && analytics && analytics.availableMonths.length > 0 && (
-                <select
+                <SelectField
                   aria-label="选择月份"
                   value={analytics.anchorMonth}
                   disabled={tripsLoading}
-                  onChange={e => {
-                    const ym = e.target.value;
+                  onValueChange={choice => {
+                    const ym = choice;
                     if (ym.length === 6) {
                       void loadTripsView({ granularity: 'month', anchor: `${ym.slice(0, 4)}-${ym.slice(4)}-01` });
                     }
                   }}
-                  className="h-7 rounded-md border border-input bg-background px-2 font-mono text-xs outline-none"
+                  className="h-7"
                 >
                   {analytics.availableMonths.map(ym => (
-                    <option key={ym} value={ym}>{formatCompactMonthLabel(ym)}</option>
+                    <SelectItem key={ym} value={ym}>{formatCompactMonthLabel(ym)}</SelectItem>
                   ))}
-                </select>
+                </SelectField>
               )}
               {(chartGranularity === 'week' || chartGranularity === 'day') && analytics && (
                 <Input
@@ -941,14 +942,14 @@ export default function NinebotSurface() {
             <form onSubmit={e => void handleSaveConfig(e)} className="grid grid-cols-2 gap-2 text-xs">
               <div className="space-y-1">
                 <Label className="text-xs">业务线</Label>
-                <select
+                <SelectField
                   value={preferredLine}
-                  onChange={e => { setDraftDirty(true); setPreferredLine(e.target.value === 'ebike' ? 'ebike' : 'motor'); }}
-                  className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                  onValueChange={choice => { setDraftDirty(true); setPreferredLine(choice === 'ebike' ? 'ebike' : 'motor'); }}
+                  className="w-full"
                 >
-                  <option value="motor">电摩</option>
-                  <option value="ebike">新国标电自</option>
-                </select>
+                  <SelectItem value="motor">电摩</SelectItem>
+                  <SelectItem value="ebike">新国标电自</SelectItem>
+                </SelectField>
               </div>
               <div className="space-y-1">
                 <Label className="text-xs">低电量告警(%)</Label>

@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText } from '@friday/web/shared/format.js';
 import {
   ArrowDownIcon,
@@ -667,18 +668,18 @@ export default function Cs80FaceSurface() {
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <div className="flex items-center gap-1">
                 <Volume2Icon className="size-3.5 text-muted-foreground" />
-                <select
+                <SelectField
                   aria-label="喇叭音量"
                   value={String(Math.round(Number(st?.speaker?.volume ?? 65)))}
                   disabled={busy}
-                  onChange={e => void runSimpleAction('调节音量失败', async () => {
-                    await callFace('sound', { volume: Number(e.target.value) });
+                  onValueChange={choice => void runSimpleAction('调节音量失败', async () => {
+                    await callFace('sound', { volume: Number(choice) });
                     await refreshDashboard(true);
                   })}
-                  className="h-7 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                  className="h-7"
                 >
-                  {VOLUME_OPTS.map(v => <option key={v} value={String(v)}>{v}%</option>)}
-                </select>
+                  {VOLUME_OPTS.map(v => <SelectItem key={v} value={String(v)}>{v}%</SelectItem>)}
+                </SelectField>
               </div>
               <Button
                 size="xs"
@@ -822,36 +823,36 @@ export default function Cs80FaceSurface() {
                         />
                         <span>空闲超时自动息屏</span>
                       </label>
-                      <select
+                      <SelectField
                         aria-label="空闲超时时长"
                         value={String(idleMin)}
                         disabled={busy}
-                        onChange={e => void updateScreenPolicy({ idleStandbyMin: Number(e.target.value) })}
-                        className="h-7 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                        onValueChange={choice => void updateScreenPolicy({ idleStandbyMin: Number(choice) })}
+                        className="h-7"
                       >
                         {idleChoices.map(m => (
-                          <option key={m} value={String(m)}>
+                          <SelectItem key={m} value={String(m)}>
                             {m} 分钟
-                          </option>
+                          </SelectItem>
                         ))}
-                      </select>
+                      </SelectField>
                     </div>
 
                     <div className="flex items-center gap-1.5">
                       <span className="text-muted-foreground">临时唤醒时长：</span>
-                      <select
+                      <SelectField
                         aria-label="临时唤醒时长"
                         value={String(tempWakeSec)}
                         disabled={busy}
-                        onChange={e => void updateScreenPolicy({ tempWakeSec: Number(e.target.value) })}
-                        className="h-7 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                        onValueChange={choice => void updateScreenPolicy({ tempWakeSec: Number(choice) })}
+                        className="h-7"
                       >
                         {tempWakeChoices.map(opt => (
-                          <option key={opt.value} value={String(opt.value)}>
+                          <SelectItem key={opt.value} value={String(opt.value)}>
                             {opt.label}
-                          </option>
+                          </SelectItem>
                         ))}
-                      </select>
+                      </SelectField>
                     </div>
                   </div>
                 </>
@@ -895,36 +896,36 @@ export default function Cs80FaceSurface() {
               </div>
               <div className="space-y-1">
                 <Label className="text-[11px]">跑马灯模式</Label>
-                <select
+                <SelectField
                   value={draftLayout.marqueeMode}
-                  onChange={e => {
+                  onValueChange={choice => {
                     const next = cloneLayout(draftLayout);
-                    next.marqueeMode = e.target.value as Cs80LayoutConfig['marqueeMode'];
+                    next.marqueeMode = choice as Cs80LayoutConfig['marqueeMode'];
                     void syncLayout(next, { marqueeMode: next.marqueeMode });
                   }}
-                  className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                  className="w-full"
                 >
-                  <option value="auto_pause">自动暂停</option>
-                  <option value="continuous">持续滚动</option>
-                  <option value="static">静止显示</option>
-                </select>
+                  <SelectItem value="auto_pause">自动暂停</SelectItem>
+                  <SelectItem value="continuous">持续滚动</SelectItem>
+                  <SelectItem value="static">静止显示</SelectItem>
+                </SelectField>
               </div>
               <div className="space-y-1">
                 <Label className="text-[11px]">页面轮播秒数</Label>
-                <select
+                <SelectField
                   value={String(draftLayout.pageRotateSec)}
-                  onChange={e => {
+                  onValueChange={choice => {
                     const next = cloneLayout(draftLayout);
-                    next.pageRotateSec = Number(e.target.value) || 0;
+                    next.pageRotateSec = Number(choice) || 0;
                     void syncLayout(next, { pageRotateSec: next.pageRotateSec });
                   }}
-                  className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                  className="w-full"
                 >
-                  <option value="0">不自动切换</option>
-                  <option value="15">15 秒</option>
-                  <option value="30">30 秒</option>
-                  <option value="60">60 秒</option>
-                </select>
+                  <SelectItem value="0">不自动切换</SelectItem>
+                  <SelectItem value="15">15 秒</SelectItem>
+                  <SelectItem value="30">30 秒</SelectItem>
+                  <SelectItem value="60">60 秒</SelectItem>
+                </SelectField>
               </div>
               <div className="space-y-1">
                 <Label className="text-[11px]">天气城市</Label>

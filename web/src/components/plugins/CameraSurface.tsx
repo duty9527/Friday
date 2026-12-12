@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { locateRecording, playbackPeriods, startSecond } from '@friday/web/shared/camera-playback.js';
 import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/auth-http.js';
 import { errorText } from '@friday/web/shared/format.js';
@@ -230,6 +231,7 @@ interface GreeterView {
 interface CameraDashboardPayload {
   updatedAt?: number;
   config: {
+    preserveRecordings?: boolean;
     storageDir: string;
     maxStorageGb: number;
     minFreeGb: number;
@@ -264,6 +266,7 @@ interface CameraDashboardPayload {
     streams: string[];
   };
   recorder: {
+    storagePaused?: boolean;
     running?: boolean;
     updatedAt?: number;
     lastNtpSyncAt?: number | null;
@@ -1495,7 +1498,7 @@ export default function CameraSurface() {
     // The plugin itself lives in a dialog. Exclude only nested dialogs and portalled controls.
     if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target) ||
         target.closest('[role="dialog"], [role="alertdialog"]') !== event.currentTarget.closest('[role="dialog"], [role="alertdialog"]') ||
-        target.isContentEditable || target.closest('input:not([type="range"]), textarea, select')) return;
+        target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"]')) return;
     const toggle = event.code === 'Space' || event.key === ' ' || event.key === 'Enter';
     if (!toggle && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     if (toggle && target.closest('button, a, [role="button"]')) return;
@@ -1584,7 +1587,7 @@ export default function CameraSurface() {
             go2rtc {data?.go2rtc?.running ? '在线' : '离线'}
           </Badge>
           <Badge variant={recorderCamState?.active ? 'default' : 'outline'}>
-            {recorderCamState?.active ? '4K 录像中' : '录像未运行'}
+            {data?.recorder?.storagePaused ? '空间不足，已暂停录像' : recorderCamState?.active ? '4K 录像中' : '录像未运行'}
           </Badge>
           {data?.online !== null && data?.online !== undefined && (
             <Badge variant={data.online ? 'default' : 'destructive'}>
@@ -1598,8 +1601,9 @@ export default function CameraSurface() {
             <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
               <HardDriveIcon className="size-3.5" />
               <span>
-                {formatBytes(data.storage.totalBytes)}/{data.storage.maxStorageGb}GB
-                {data.storage.estimatedDays != null && ` · 按配额估算可回看 ${data.storage.estimatedDays.toFixed(1)} 天`}
+                {data.config.preserveRecordings ? '已暂停自动清理 · ' : ''}{formatBytes(data.storage.totalBytes)}
+                {!data.config.preserveRecordings && `/${data.storage.maxStorageGb}GB`}
+                {!data.config.preserveRecordings && data.storage.estimatedDays != null && ` · 按配额估算可回看 ${data.storage.estimatedDays.toFixed(1)} 天`}
                 {data.storage.fsFreeBytes !== null ? ` · 余 ${formatBytes(data.storage.fsFreeBytes)}` : ''}
               </span>
             </span>
@@ -2021,7 +2025,7 @@ export default function CameraSurface() {
           tabIndex={-1}
           className="grid min-h-0 flex-1 gap-3 outline-none lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden"
           onClick={event => {
-            if (event.detail > 0 && event.target instanceof Element && event.target.closest('button, video')) {
+            if (event.detail > 0 && event.target instanceof Element && event.target.closest('button:not([role="combobox"]), video')) {
               playerPanel.current?.focus({ preventScroll: true });
             }
           }}
@@ -2353,27 +2357,27 @@ export default function CameraSurface() {
               </div>
               {recBucket === 'raw' && recordingDates.length > 0 && (
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <Button type="button" size="icon" variant="outline"
+                  <Button type="button" size="icon" variant="outline" className="size-9 sm:size-9"
                     aria-label="上一个录像日期" disabled={!olderDate}
                     title={olderDate ? formatRecordingDate(olderDate) : '已是最早录像'}
                     onClick={() => changeRecordingDate(olderDate)}>
                     <ChevronLeftIcon />
                   </Button>
-                  <label className="relative flex min-w-0 flex-1 items-center">
-                    <CalendarDaysIcon aria-hidden="true" className="pointer-events-none absolute left-2 size-4 text-muted-foreground" />
-                    <select
-                      aria-label="回看日期"
-                      className="h-9 w-full min-w-0 cursor-pointer rounded-lg border bg-background pl-7 pr-1 text-center text-sm font-medium tabular-nums hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                      value={recDate}
-                      onChange={event => changeRecordingDate(event.target.value)}
-                    >
-                      {dateIndex < 0 && <option value={recDate} disabled>选择录像日期</option>}
-                      {recordingDates.map(date => (
-                        <option key={date} value={date}>{formatRecordingDate(date)}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <Button type="button" size="icon" variant="outline"
+                  <SelectField
+                    aria-label="回看日期"
+                    icon={<CalendarDaysIcon aria-hidden="true" className="size-4 text-muted-foreground" />}
+                    className="h-9 flex-1 text-center text-sm font-medium tabular-nums sm:text-sm"
+                    value={recDate}
+                    onValueChange={changeRecordingDate}
+                  >
+                    {dateIndex < 0 && <SelectItem value={recDate} disabled>选择录像日期</SelectItem>}
+                    {recordingDates.map(date => (
+                      <SelectItem key={date} value={date} className="min-h-9 cursor-pointer rounded-md tabular-nums sm:min-h-9">
+                        {formatRecordingDate(date)}
+                      </SelectItem>
+                    ))}
+                  </SelectField>
+                  <Button type="button" size="icon" variant="outline" className="size-9 sm:size-9"
                     aria-label="下一个录像日期" disabled={!newerDate}
                     title={newerDate ? formatRecordingDate(newerDate) : '已是最新录像'}
                     onClick={() => changeRecordingDate(newerDate)}>
@@ -2825,7 +2829,9 @@ export default function CameraSurface() {
               <CardHeader className="pb-2">
                 <CardTitle className="text-sm">196 存储配额与 AI 分析模型</CardTitle>
                 <CardDescription className="text-xs">
-                  超过配额或磁盘低于保留阈值时自动清理最旧 `raw/` 分片，`saved/` 永不自动删除。
+                  {data?.config.preserveRecordings
+                    ? '全部录像保留，接近磁盘保留余量时暂停录制，空间恢复后自动续录。'
+                    : '超过配额或磁盘余量不足时循环清理原片，收藏永不自动删除。'}
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -2837,7 +2843,7 @@ export default function CameraSurface() {
                   <div className="grid grid-cols-3 gap-2">
                     <div className="grid gap-1">
                       <Label htmlFor="cfg-max-gb" className="text-xs">配额上限 (GB)</Label>
-                      <Input id="cfg-max-gb" value={cfgMaxGb} onChange={e => setCfgMaxGb(e.target.value)} />
+                      <Input disabled={data?.config.preserveRecordings} id="cfg-max-gb" value={cfgMaxGb} onChange={e => setCfgMaxGb(e.target.value)} />
                     </div>
                     <div className="grid gap-1">
                       <Label htmlFor="cfg-free-gb" className="text-xs">保留余量 (GB)</Label>
@@ -2986,8 +2992,8 @@ export default function CameraSurface() {
                       <span>启用本地人物分类</span>
                     </label>
                     <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
-                      <Checkbox checked={pcDeleteEmpty} onCheckedChange={v => setPcDeleteEmpty(Boolean(v))} />
-                      <span>确认无人后立即自动删除</span>
+                      <Checkbox disabled={data?.config.preserveRecordings} checked={pcDeleteEmpty} onCheckedChange={v => setPcDeleteEmpty(Boolean(v))} />
+                      <span>{data?.config.preserveRecordings ? '无人片段仅标记，全部保留' : '自动删除无人片段，保留有人前后各 1 分钟'}</span>
                     </label>
                     <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
                       <Checkbox checked={pcBackfillEnabled} onCheckedChange={v => setPcBackfillEnabled(Boolean(v))} />

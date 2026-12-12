@@ -42,6 +42,7 @@ import {
   deleteSavedRecording,
   extractClipFromRecording,
   getStorageOverview,
+  isRecordingContext,
   RAW_REL_RE,
   scanCameraRecordings,
   setSegmentLabel,
@@ -123,6 +124,7 @@ const HOST_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export const DEFAULT_CONFIG = Object.freeze({
   storageDir: '',
+  preserveRecordings: /** @type {boolean} */ (false),
   maxStorageGb: 75,
   minFreeGb: 10,
   segmentSeconds: 60,
@@ -291,6 +293,7 @@ export function loadCameraConfig(paths) {
 
   return {
     storageDir,
+    preserveRecordings: raw.preserveRecordings === true,
     maxStorageGb: clampInt(raw.maxStorageGb, 1, 20_000) ?? 75,
     minFreeGb: clampInt(raw.minFreeGb, 1, 2_000) ?? 10,
     segmentSeconds: clampInt(raw.segmentSeconds, 60, 3600) ?? 60,
@@ -301,7 +304,10 @@ export function loadCameraConfig(paths) {
     cameras,
     greeter: normalizeGreeterConfig(raw.greeter),
     privacyGuard: normalizePrivacyGuardConfig(raw.privacyGuard),
-    personClassifier: normalizePersonClassifierConfig(raw.personClassifier),
+    personClassifier: {
+      ...normalizePersonClassifierConfig(raw.personClassifier),
+      ...(raw.preserveRecordings === true ? { deleteEmpty: false } : {}),
+    },
   };
 }
 
@@ -311,6 +317,7 @@ export function loadCameraConfig(paths) {
 function configToPersistable(cfg) {
   return {
     storageDir: cfg.storageDir,
+    preserveRecordings: cfg.preserveRecordings,
     maxStorageGb: cfg.maxStorageGb,
     minFreeGb: cfg.minFreeGb,
     segmentSeconds: cfg.segmentSeconds,
@@ -331,6 +338,7 @@ function configToPersistable(cfg) {
 function sanitizeConfigForView(cfg) {
   return {
     storageDir: cfg.storageDir,
+    preserveRecordings: cfg.preserveRecordings,
     maxStorageGb: cfg.maxStorageGb,
     minFreeGb: cfg.minFreeGb,
     segmentSeconds: cfg.segmentSeconds,
@@ -1195,7 +1203,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
             ...current.personClassifier,
             ...(args?.enabled !== undefined ? { enabled: Boolean(args.enabled) } : {}),
             ...(args?.threshold !== undefined ? { threshold: Number(args.threshold) } : {}),
-            ...(args?.deleteEmpty !== undefined ? { deleteEmpty: Boolean(args.deleteEmpty) } : {}),
+            ...(args?.deleteEmpty !== undefined ? { deleteEmpty: !current.preserveRecordings && Boolean(args.deleteEmpty) } : {}),
             ...(args?.motionDiffThreshold !== undefined ? { motionDiffThreshold: Number(args.motionDiffThreshold) } : {}),
             ...(args?.liveSampleIntervalSec !== undefined ? { liveSampleIntervalSec: args.liveSampleIntervalSec } : {}),
             ...(args?.fallbackYoloIntervalSec !== undefined ? { fallbackYoloIntervalSec: args.fallbackYoloIntervalSec } : {}),
@@ -1303,7 +1311,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
               latencyMs: cls.latencyMs,
             });
           } else if (cls.label === 'empty') {
-            if (cfg.personClassifier.deleteEmpty && !dryRun) {
+            if (cfg.personClassifier.deleteEmpty && !dryRun && !isRecordingContext(cfg.storageDir, targetCam.id, seg.relPath)) {
               const del = deleteRawRecordingSegment(cfg.storageDir, targetCam.id, seg.relPath, { nowMs });
               deleted = del.deleted;
               freedBytes = del.freedBytes;

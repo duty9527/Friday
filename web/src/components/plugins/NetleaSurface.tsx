@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText } from '@friday/web/shared/format.js';
 import {
   ClockIcon,
@@ -885,15 +886,14 @@ export default function NetleaSurface() {
                   </div>
                   {tripSpecMode === 'scene' ? (
                     <div className="grid grid-cols-2 gap-2">
-                      <select
+                      <SelectField
                         value={String(tripSceneCode)}
-                        onChange={e => setTripSceneCode(Number(e.target.value))}
-                        className="h-8 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                        onValueChange={choice => setTripSceneCode(Number(choice))}
                       >
                         {(data?.catalog?.scenes ?? []).map(s => (
-                          <option key={s.modeCode} value={String(s.modeCode)}>{s.seriesName} · {s.name}</option>
+                          <SelectItem key={s.modeCode} value={String(s.modeCode)}>{s.seriesName} · {s.name}</SelectItem>
                         ))}
-                      </select>
+                      </SelectField>
                       <Input size="sm" type="number" min={1} max={10} value={String(tripGear)} onChange={e => setTripGear(Number(e.target.value) || 1)} />
                     </div>
                   ) : (

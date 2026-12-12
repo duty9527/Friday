@@ -12,6 +12,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
+import { parseRawRelPathLocalMs } from './person-classifier.mjs';
 import { promisify } from 'node:util';
 import { readJsonSafe, writeJsonAtomic } from '../_shared/config-store.mjs';
 
@@ -529,10 +530,63 @@ function quotaTierRank(label) {
 }
 
 /**
+ * Segments are in descending start order per camera. Cover every overlapping
+ * file, including short restart fragments and midnight boundaries. Unknown
+ * neighbours may still be classified as people by a later offline pass.
+ * @param {RecordingSegment[]} raw
+ * @param {string} [candidate] a newly classified empty clip, before label persistence
+ */
+function protectedContext(raw, candidate) {
+  const keep = new Set();
+  for (const reverse of [false, true]) {
+    let cameraId = '';
+    let boundary = 0;
+    for (const seg of reverse ? [...raw].reverse() : raw) {
+      if (cameraId !== seg.cameraId) {
+        cameraId = seg.cameraId;
+        boundary = reverse ? -Infinity : Infinity;
+      }
+      const start = parseRawRelPathLocalMs(seg.relPath);
+      if (start === null) {
+        keep.add(seg);
+        continue;
+      }
+      // Copied files may have a new mtime years after their actual recording.
+      const end = Math.min(start + 3610_000, Math.max(start, seg.mtimeMs));
+      if (seg.personLabel !== 'empty' && seg.relPath !== candidate) {
+        boundary = reverse ? Math.max(boundary, end + 60_000) : start - 60_000;
+      } else if (reverse ? start < boundary : end > boundary) {
+        keep.add(seg);
+      }
+    }
+  }
+  return keep;
+}
+
+/** @param {string} storageDir @param {string} cameraId @param {string} relPath */
+export function isRecordingContext(storageDir, cameraId, relPath) {
+  const { raw } = scanCameraRecordings(storageDir, cameraId);
+  const target = raw.find(seg => seg.relPath === relPath);
+  return !target || protectedContext(raw, relPath).has(target);
+}
+
+/**
+ * In preservation mode stop writing before using the disk reserve. Leave
+ * room for the in-flight segment and require extra space before resuming.
+ * @param {number | null} freeBytes
+ * @param {number} minFreeGb
+ * @param {boolean} paused
+ */
+export function shouldPauseRecording(freeBytes, minFreeGb, paused) {
+  return freeBytes === null || freeBytes <= (minFreeGb + (paused ? 1 : 0.25)) * 1024 ** 3;
+}
+
+/**
  * Enforce disk quota by deleting raw segments (empty -> unknown -> person, oldest first per tier),
  * never deleting saved/ or active files, and pruning stale `.segment-labels.json` entries.
  * @param {string} storageDir
  * @param {{
+ *   preserveRecordings?: boolean;
  *   maxStorageGb?: number;
  *   minFreeGb?: number;
  *   activeGraceMs?: number;
@@ -551,9 +605,13 @@ export function enforceDiskQuota(storageDir, options = {}) {
   let currentTotal = overview.totalBytes;
   let currentFree = overview.fsFreeBytes;
 
+  if (options.preserveRecordings) {
+    return { deletedCount: 0, freedBytes: 0, remainingTotalBytes: currentTotal, deletedPaths: [] };
+  }
+  const context = protectedContext(overview.allRaw);
   // Evict empty segments first, then unknown, then person (oldest first within each tier)
   const candidates = overview.allRaw
-    .filter(seg => nowMs - seg.mtimeMs > activeGraceMs)
+    .filter(seg => nowMs - seg.mtimeMs > activeGraceMs && !context.has(seg))
     .sort((a, b) =>
       (quotaTierRank(a.personLabel) - quotaTierRank(b.personLabel))
       || (a.mtimeMs - b.mtimeMs)

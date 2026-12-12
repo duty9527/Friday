@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText, timestamp } from '@friday/web/shared/format.js';
 import {
   ActivityIcon,
@@ -696,27 +697,26 @@ export default function HealthScaleSurface() {
             <ScaleIcon className="size-4 text-primary" />
             <span>健康管理 · 沃莱 A1 蓝牙智能体脂秤</span>
           </h3>
-          <select
+          <SelectField
             aria-label="选择家庭成员"
             value={dashboard?.activeProfileId ?? ''}
             disabled={busy || authExpired}
-            onChange={e => {
+            onValueChange={choice => {
               setInspectedRecordId(null);
-              void refreshDashboard({ profileId: e.target.value || undefined });
+              void refreshDashboard({ profileId: choice || undefined });
             }}
-            className="h-8 rounded-md border border-input bg-background px-2 text-xs outline-none"
           >
             {!dashboard?.profiles.length ? (
-              <option value="">尚未创建成员档案</option>
+              <SelectItem value="">尚未创建成员档案</SelectItem>
             ) : (
               dashboard.profiles.map(p => (
-                <option key={p.id} value={p.id}>
+                <SelectItem key={p.id} value={p.id}>
                   {p.name}
                   {p.isDefault ? ' (默认)' : ''} · {p.sex === 'male' ? '男' : '女'} {p.heightCm}cm/{p.age}岁
-                </option>
+                </SelectItem>
               ))
             )}
-          </select>
+          </SelectField>
           <div className="inline-flex rounded-md border p-0.5 text-xs">
             <button
               type="button"
@@ -1168,14 +1168,14 @@ export default function HealthScaleSurface() {
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">性别</Label>
-                  <select
+                  <SelectField
                     value={profSex}
-                    onChange={e => { setProfileDirty(true); setProfSex(e.target.value === 'female' ? 'female' : 'male'); }}
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => { setProfileDirty(true); setProfSex(choice === 'female' ? 'female' : 'male'); }}
+                    className="w-full"
                   >
-                    <option value="male">男</option>
-                    <option value="female">女</option>
-                  </select>
+                    <SelectItem value="male">男</SelectItem>
+                    <SelectItem value="female">女</SelectItem>
+                  </SelectField>
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">年龄 (5~120)</Label>
@@ -1210,14 +1210,14 @@ export default function HealthScaleSurface() {
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">默认单位</Label>
-                  <select
+                  <SelectField
                     value={profUnit}
-                    onChange={e => { setProfileDirty(true); setProfUnit(e.target.value === 'jin' ? 'jin' : 'kg'); }}
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => { setProfileDirty(true); setProfUnit(choice === 'jin' ? 'jin' : 'kg'); }}
+                    className="w-full"
                   >
-                    <option value="kg">kg</option>
-                    <option value="jin">斤</option>
-                  </select>
+                    <SelectItem value="kg">kg</SelectItem>
+                    <SelectItem value="jin">斤</SelectItem>
+                  </SelectField>
                 </div>
                 <div className="sm:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-1">
                   <label className="flex items-center gap-1.5 text-xs cursor-pointer">
@@ -1256,14 +1256,14 @@ export default function HealthScaleSurface() {
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">单位</Label>
-                  <select
+                  <SelectField
                     value={manUnit}
-                    onChange={e => setManUnit(e.target.value === 'jin' ? 'jin' : 'kg')}
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => setManUnit(choice === 'jin' ? 'jin' : 'kg')}
+                    className="w-full"
                   >
-                    <option value="kg">kg</option>
-                    <option value="jin">斤</option>
-                  </select>
+                    <SelectItem value="kg">kg</SelectItem>
+                    <SelectItem value="jin">斤</SelectItem>
+                  </SelectField>
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">生物电阻抗 (Ω，可选)</Label>

@@ -1,0 +1,50 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { loadCameraConfig } from '../plugins/camera/index.mjs';
+import { enforceDiskQuota, isRecordingContext, setSegmentLabel, shouldPauseRecording } from '../plugins/camera/recordings.mjs';
+
+test('preservation overrides deletion and pauses with a reserve before resuming', () => {
+  const gb = 1024 ** 3;
+  assert.equal(shouldPauseRecording(null, 10, false), true);
+  assert.equal(shouldPauseRecording(10.2 * gb, 10, false), true);
+  assert.equal(shouldPauseRecording(10.6 * gb, 10, true), true);
+  assert.equal(shouldPauseRecording(12 * gb, 10, true), false);
+});
+
+test('preserve files under quota pressure and protect context across midnight and short segments', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'camera-preserve-'));
+  try {
+    const configPath = join(dir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ storageDir: dir, preserveRecordings: true, personClassifier: { deleteEmpty: true } }));
+    const cfg = loadCameraConfig({ configPath, pluginDataDir: dir } as Parameters<typeof loadCameraConfig>[0]);
+    assert.equal(cfg.personClassifier.deleteEmpty, false);
+    const midnight = new Date(2026, 11, 13).getTime();
+    const clips = [
+      ['2026-12-12/23-58-00.mp4', -60, 'empty'],
+      ['2026-12-12/23-59-00.mp4', -20, 'empty'],
+      ['2026-12-12/23-59-40.mp4', 0, 'empty'],
+      ['2026-12-13/00-00-00.mp4', 60, 'person'],
+      ['2026-12-13/00-01-00.mp4', 120, 'empty'],
+      ['2026-12-13/00-02-00.mp4', 180, 'empty'],
+      ['2026-12-13/00-03-00.mp4', 240, 'unknown'],
+    ] as const;
+    for (const [path, end, label] of clips) {
+      const file = join(dir, 'cam', 'raw', path);
+      mkdirSync(join(file, '..'), { recursive: true });
+      writeFileSync(file, 'video');
+      const time = new Date(midnight + end * 1000);
+      utimesSync(file, time, time);
+      setSegmentLabel(dir, 'cam', path, { label, personCount: 0, maxScore: 0, classifiedAt: midnight, source: 'test' });
+    }
+    for (const i of [1, 2, 4, 5]) assert.equal(isRecordingContext(dir, 'cam', clips[i]![0]), true);
+    assert.equal(isRecordingContext(dir, 'cam', clips[0][0]), false);
+    const pressure = { nowMs: midnight + 3600000, statfsFn: () => ({ bavail: 0, bsize: 1, blocks: 1 }) };
+    assert.equal(enforceDiskQuota(dir, { ...pressure, preserveRecordings: cfg.preserveRecordings }).deletedCount, 0);
+    assert.equal(enforceDiskQuota(dir, pressure).deletedPaths.includes('cam/raw/' + clips[1][0]), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

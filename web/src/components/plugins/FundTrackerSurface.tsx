@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import { errorText, timestamp } from '@friday/web/shared/format.js';
 import {
   EyeIcon,
@@ -533,16 +534,16 @@ export default function FundTrackerSurface() {
                 </Button>
               ))}
               {trendMetric === 'holdingNav' && (dashboard?.holdings.length ?? 0) > 0 && (
-                <select
+                <SelectField
                   aria-label="选择净值标的"
                   value={selectedNavCode}
-                  onChange={e => setSelectedNavCode(e.target.value)}
-                  className="h-7 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                  onValueChange={choice => setSelectedNavCode(choice)}
+                  className="h-7"
                 >
                   {dashboard?.holdings.map(h => (
-                    <option key={h.code} value={h.code}>{h.name} ({h.code})</option>
+                    <SelectItem key={h.code} value={h.code}>{h.name} ({h.code})</SelectItem>
                   ))}
-                </select>
+                </SelectField>
               )}
               <div className="flex gap-1">
                 {[7, 30, 120].map(lim => (
@@ -684,15 +685,15 @@ export default function FundTrackerSurface() {
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">资产类别</Label>
-                  <select
+                  <SelectField
                     value={formType}
-                    onChange={e => setFormType(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => setFormType(choice)}
+                    className="w-full"
                   >
                     {FUND_TYPES.map(t => (
-                      <option key={t.value} value={t.value}>{t.label}</option>
+                      <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
                     ))}
-                  </select>
+                  </SelectField>
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">总成本 (元)</Label>

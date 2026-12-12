@@ -1,3 +1,4 @@
+import { SelectField, SelectItem } from '@/components/ui/select-field';
 import type {
   ModelHubView,
   ModelProbeResult,
@@ -306,64 +307,64 @@ function AgentBlogConfigCard() {
         <div className="grid gap-2.5 sm:grid-cols-3">
           <div className="space-y-1">
             <Label className="text-xs">模型选择来源</Label>
-            <select
+            <SelectField
               value={modelModeDraft}
               disabled={disabled || busy}
-              onChange={e => {
+              onValueChange={choice => {
                 setDirty(true);
-                setModelModeDraft(e.target.value as 'auto_strongest' | 'custom');
+                setModelModeDraft(choice as 'auto_strongest' | 'custom');
               }}
-              className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+              className="w-full"
             >
-              <option value="auto_strongest">自动：各已启用厂商最强模型</option>
-              <option value="custom">手动：自定义勾选模型</option>
-            </select>
+              <SelectItem value="auto_strongest">自动：各已启用厂商最强模型</SelectItem>
+              <SelectItem value="custom">手动：自定义勾选模型</SelectItem>
+            </SelectField>
           </div>
           <div className="space-y-1">
             <Label className="text-xs">多模型协作模式</Label>
-            <select
+            <SelectField
               value={collabModeDraft}
               disabled={disabled || busy}
-              onChange={e => {
+              onValueChange={choice => {
                 setDirty(true);
-                setCollabModeDraft(e.target.value as 'auto' | 'roundtable' | 'single');
+                setCollabModeDraft(choice as 'auto' | 'roundtable' | 'single');
               }}
-              className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+              className="w-full"
             >
-              <option value="auto">按需圆桌（模型调研思考后申请触发）</option>
-              <option value="roundtable">强制圆桌（每篇必开多模型讨论）</option>
-              <option value="single">单模型独立执笔</option>
-            </select>
+              <SelectItem value="auto">按需圆桌（模型调研思考后申请触发）</SelectItem>
+              <SelectItem value="roundtable">强制圆桌（每篇必开多模型讨论）</SelectItem>
+              <SelectItem value="single">单模型独立执笔</SelectItem>
+            </SelectField>
           </div>
           <div className="space-y-1">
             <Label className="text-xs">主笔调度与讨论轮数</Label>
             <div className="flex gap-1.5">
-              <select
+              <SelectField
                 value={modelSelectionDraft}
                 disabled={disabled || busy}
-                onChange={e => {
+                onValueChange={choice => {
                   setDirty(true);
-                  setModelSelectionDraft(e.target.value as 'rotate' | 'random' | 'priority');
+                  setModelSelectionDraft(choice as 'rotate' | 'random' | 'priority');
                 }}
-                className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                className="flex-1 w-0"
               >
-                <option value="rotate">主笔轮换</option>
-                <option value="priority">固定优先</option>
-                <option value="random">随机主笔</option>
-              </select>
+                <SelectItem value="rotate">主笔轮换</SelectItem>
+                <SelectItem value="priority">固定优先</SelectItem>
+                <SelectItem value="random">随机主笔</SelectItem>
+              </SelectField>
               {collabModeDraft !== 'single' && (
-                <select
+                <SelectField
                   value={String(roundsDraft)}
                   disabled={disabled || busy}
-                  onChange={e => {
+                  onValueChange={choice => {
                     setDirty(true);
-                    setRoundsDraft(Number(e.target.value) === 2 ? 2 : 1);
+                    setRoundsDraft(Number(choice) === 2 ? 2 : 1);
                   }}
-                  className="h-8 w-20 rounded-md border border-input bg-background px-2 text-xs outline-none"
+                  className="w-20"
                 >
-                  <option value="1">1 轮</option>
-                  <option value="2">2 轮</option>
-                </select>
+                  <SelectItem value="1">1 轮</SelectItem>
+                  <SelectItem value="2">2 轮</SelectItem>
+                </SelectField>
               )}
             </div>
           </div>
@@ -398,19 +399,19 @@ function AgentBlogConfigCard() {
           </div>
           <div className="space-y-1">
             <Label className="text-xs">成文推送通道</Label>
-            <select
+            <SelectField
               value={deliverChannelDraft}
               disabled={disabled || busy}
-              onChange={e => {
+              onValueChange={choice => {
                 setDirty(true);
-                setDeliverChannelDraft(e.target.value);
+                setDeliverChannelDraft(choice);
               }}
-              className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+              className="w-full"
             >
-              <option value="wechat">微信（未激活时自动 Telegram 兜底）</option>
-              <option value="telegram">Telegram</option>
-              <option value="local">仅本地 Web 端</option>
-            </select>
+              <SelectItem value="wechat">微信（未激活时自动 Telegram 兜底）</SelectItem>
+              <SelectItem value="telegram">Telegram</SelectItem>
+              <SelectItem value="local">仅本地 Web 端</SelectItem>
+            </SelectField>
           </div>
         </div>
 
@@ -771,41 +772,41 @@ function ModelsTabPanel() {
           <div className="grid gap-2 sm:grid-cols-2">
             <div className="space-y-1">
               <Label className="text-xs">主控提供方</Label>
-              <select
+              <SelectField
                 value={routerProv}
                 disabled={disabled || routerBusy}
-                onChange={e => {
-                  const nextProv = e.target.value;
+                onValueChange={choice => {
+                  const nextProv = choice;
                   setRouterProv(nextProv);
                   const provObj = providers.find(p => p.id === nextProv);
                   setRouterModel(provObj?.defaultBalanced ?? provObj?.models[0]?.id ?? '');
                 }}
-                className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="w-full"
               >
                 {providers.map(p => (
-                  <option key={p.id} value={p.id} disabled={p.enabled === false || p.id === 'antigravity'}>
+                  <SelectItem key={p.id} value={p.id} disabled={p.enabled === false || p.id === 'antigravity'}>
                     {p.name}{p.id === 'antigravity' ? ' (仅 Worker)' : p.enabled === false ? ' (已禁用)' : p.configured ? ' ✓' : ''}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </SelectField>
             </div>
             <div className="space-y-1">
               <Label className="text-xs">主控模型 ID</Label>
-              <select
+              <SelectField
                 value={routerModel}
                 disabled={disabled || routerBusy}
-                onChange={e => setRouterModel(e.target.value)}
-                className="h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onValueChange={choice => setRouterModel(choice)}
+                className="w-full"
               >
                 {(routerProvObj?.models ?? []).map(m => (
-                  <option key={m.id} value={m.id}>
+                  <SelectItem key={m.id} value={m.id}>
                     {m.id} · {Math.round(m.contextWindow / 1000)}K
-                  </option>
+                  </SelectItem>
                 ))}
                 {routerModel && !(routerProvObj?.models ?? []).some(m => m.id === routerModel) && (
-                  <option value={routerModel}>{routerModel}</option>
+                  <SelectItem value={routerModel}>{routerModel}</SelectItem>
                 )}
-              </select>
+              </SelectField>
             </div>
           </div>
 
@@ -962,16 +963,16 @@ function ModelsTabPanel() {
                 )}
                 <div className="space-y-1">
                   <Label className="text-xs">探针测试模型</Label>
-                  <select
+                  <SelectField
                     value={testModelId}
                     disabled={disabled}
-                    onChange={e => setTestModelId(e.target.value)}
-                    className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs outline-none"
+                    onValueChange={choice => setTestModelId(choice)}
+                    className="w-full"
                   >
                     {activeProv.models.map(m => (
-                      <option key={m.id} value={m.id}>{m.id}</option>
+                      <SelectItem key={m.id} value={m.id}>{m.id}</SelectItem>
                     ))}
-                  </select>
+                  </SelectField>
                 </div>
               </div>
 
