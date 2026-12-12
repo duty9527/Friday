@@ -337,6 +337,12 @@ function parseSegmentStartMinutes(filename: string): number | null {
   return hh * 60 + mm + ss / 60;
 }
 
+function playbackClock(second: number) {
+  const time = Math.min(86400, Math.max(0, Math.floor(second)));
+  return [Math.floor(time / 3600), Math.floor(time / 60) % 60, time % 60]
+    .map(part => String(part).padStart(2, '0')).join(':');
+}
+
 function formatClockMin(totalMin: number): string {
   const clamped = Math.max(0, Math.min(1440, Math.round(totalMin)));
   const hh = Math.floor(clamped / 60);
@@ -424,7 +430,11 @@ export default function CameraSurface() {
   const [recPlayNonce, setRecPlayNonce] = useState(1);
   const [recStatus, setRecStatus] = useState<'loading' | 'playing' | 'error'>('loading');
   const [playbackRate, setPlaybackRate] = useState<0.5 | 1 | 2 | 4>(1);
-  const [autoContinue, setAutoContinue] = useState(true);
+  const [elapsed, setElapsed] = useState(0);
+  const [preview, setPreview] = useState<number | null>(null);
+  const [paused, setPaused] = useState(true);
+  const [muted, setMuted] = useState(false);
+  const playerPanel = useRef<HTMLDivElement>(null);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
   const recVideoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -1356,6 +1366,8 @@ export default function CameraSurface() {
   const dayBytes = useMemo(() => recItems.reduce((total, item) => total + item.sizeBytes, 0), [recItems]);
   const activeIndex = activeRec ? recItems.findIndex(i => i.relPath === activeRec.relPath) : -1;
   const periodIndex = activeRec ? periods.findIndex(p => p.first.relPath <= activeRec.relPath && activeRec.relPath <= p.last.relPath) : -1;
+  const period = activeRec?.bucket === 'raw' ? periods[periodIndex] : undefined;
+  const position = period && activeRec ? Math.min(period.end - 1, startSecond(activeRec) + elapsed) : 0;
   const earlierRec = periodIndex >= 0 ? periods[periodIndex + 1]?.first : undefined;
   const newerRec = periods[periodIndex - 1]?.first;
   const nextClip = activeIndex > 0 ? recItems[activeIndex - 1] : undefined;
@@ -1379,6 +1391,8 @@ export default function CameraSurface() {
   }, [playbackRate, activeRecSrc]);
 
   const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0) => {
+    setElapsed(offset);
+    setPreview(null);
     seekOffset.current = offset;
     setActiveRec(item);
     setRecStatus('loading');
@@ -1393,9 +1407,32 @@ export default function CameraSurface() {
     void loadRecordings(recBucket, recDate);
   };
 
+  const seekPeriod = (second: number) => {
+    if (!period) return;
+    setPreview(null);
+    const target = Math.max(period.start, Math.min(period.end - 1, second));
+    const hit = locateRecording(recItems, target, segmentSeconds);
+    if (!hit) return;
+    const video = recVideoRef.current;
+    if (video && video.readyState >= 1 && hit.clip.relPath === activeRec?.relPath) {
+      video.currentTime = hit.offset;
+      setElapsed(hit.offset);
+    } else {
+      selectRecording(hit.clip, true, hit.offset);
+    }
+  };
+
+  const togglePlayback = () => {
+    const video = recVideoRef.current;
+    if (!video) return;
+    if (video.paused) void video.play().catch(() => setPaused(true));
+    else video.pause();
+  };
+
   const seekRecordingBy = (deltaSec: number) => {
     const el = recVideoRef.current;
     if (!el || !Number.isFinite(el.currentTime)) return;
+    if (period && activeRec) return seekPeriod(startSecond(activeRec) + el.currentTime + deltaSec);
     const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
     el.currentTime = Math.max(0, Math.min(maxDur, el.currentTime + deltaSec));
   };
@@ -1909,13 +1946,13 @@ export default function CameraSurface() {
       {tab === 'recordings' && (
         <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden">
           {/* Left recording player + timeline strip */}
-          <div className="flex min-h-64 flex-col overflow-hidden rounded-xl border bg-card lg:min-h-0">
+          <div ref={playerPanel} className="flex min-h-[360px] flex-col overflow-hidden rounded-xl border bg-card lg:min-h-0">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs">
               <div className="flex min-w-0 items-center gap-2">
                 <FilmIcon className="size-3.5 shrink-0 text-primary" />
                 {activeRec && activeRecMeta ? (
                   <>
-                    <span className="truncate font-medium">{activeRecMeta.title}</span>
+                    <span className="truncate font-medium">{period && '当前片段 '}{activeRecMeta.title}</span>
                     <span className="shrink-0 text-muted-foreground">{activeRecMeta.subtitle}</span>
                     {activeRec.recordingActive ? (
                       <Badge variant="default" className="shrink-0 gap-1 px-1.5 py-0 text-[10px]">
@@ -1999,12 +2036,20 @@ export default function CameraSurface() {
                 <>
                   <video
                     ref={recVideoRef}
-                    key={activeRecSrc}
                     src={activeRecSrc}
-                    controls
+                    controls={!period}
+                    muted={muted}
+                    onClick={period ? togglePlayback : undefined}
+                    onPlay={() => setPaused(false)}
+                    onPause={() => setPaused(true)}
+                    onTimeUpdate={e => setElapsed(Math.floor(e.currentTarget.currentTime))}
                     autoPlay
                     playsInline
-                    onLoadStart={() => setRecStatus('loading')}
+                    onLoadStart={() => {
+                      setRecStatus('loading');
+                      setElapsed(seekOffset.current);
+                      setPaused(true);
+                    }}
                     onLoadedMetadata={() => {
                       if (recVideoRef.current) {
                         recVideoRef.current.playbackRate = playbackRate;
@@ -2016,7 +2061,7 @@ export default function CameraSurface() {
                     onPlaying={() => setRecStatus('playing')}
                     onError={() => setRecStatus('error')}
                     onEnded={() => {
-                      if (recBucket === 'raw' && nextClip && (autoContinue || activeRec.relPath !== periods[periodIndex]?.last.relPath)) {
+                      if (recBucket === 'raw' && nextClip) {
                         selectRecording(nextClip);
                       }
                     }}
@@ -2070,6 +2115,37 @@ export default function CameraSurface() {
 
             {activeRec && (
               <div className="flex shrink-0 flex-col gap-2 border-t bg-card px-3 py-2">
+                {period && (
+                  <div className="flex flex-col gap-1 text-xs tabular-nums">
+                    <div className="flex items-center gap-2">
+                      <Button size="xs" onClick={togglePlayback}>{paused ? '播放' : '暂停'}</Button>
+                      <strong className="text-primary">{playbackClock(preview ?? position)}</strong>
+                      <span className="flex-1 text-muted-foreground">拖动查看整个时段</span>
+                      <Button size="xs" variant="ghost" onClick={() => setMuted(v => !v)}>{muted ? '取消静音' : '静音'}</Button>
+                      {document.fullscreenEnabled && (
+                        <Button size="xs" variant="ghost" onClick={() => {
+                          if (document.fullscreenElement) void document.exitFullscreen();
+                          else void playerPanel.current?.requestFullscreen();
+                        }}>切换全屏</Button>
+                      )}
+                    </div>
+                    <input type="range" aria-label="整个时段进度" className="h-6 w-full cursor-pointer accent-primary"
+                      min={period.start} max={period.end - 1} step={1} value={preview ?? position}
+                      aria-valuetext={playbackClock(preview ?? position)}
+                      onChange={e => setPreview(e.currentTarget.valueAsNumber)}
+                      onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
+                      onPointerUp={e => seekPeriod(e.currentTarget.valueAsNumber)}
+                      onPointerCancel={() => setPreview(null)}
+                      onKeyUp={e => { if (preview !== null) seekPeriod(e.currentTarget.valueAsNumber); }}
+                      onBlur={() => setPreview(null)}
+                    />
+                    <div className="flex justify-between text-muted-foreground">
+                      <span>{playbackClock(period.start)}</span>
+                      <span>共 {Math.max(1, Math.round((period.end - period.start) / 60))} 分钟 · 自动跳过空档</span>
+                      <span>{playbackClock(period.end)}</span>
+                    </div>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex flex-wrap items-center gap-1">
                     <Button
@@ -2080,7 +2156,7 @@ export default function CameraSurface() {
                       onClick={() => earlierRec && selectRecording(earlierRec)}
                     >
                       <ChevronLeftIcon className="size-3.5" />
-                      <span>上一段</span>
+                      <span>{period ? '上一时段' : '上一个'}</span>
                     </Button>
                     <Button
                       type="button"
@@ -2105,7 +2181,7 @@ export default function CameraSurface() {
                       disabled={!newerRec}
                       onClick={() => newerRec && selectRecording(newerRec)}
                     >
-                      <span>下一段</span>
+                      <span>{period ? '下一时段' : '下一个'}</span>
                       <ChevronRightIcon className="size-3.5" />
                     </Button>
                   </div>
@@ -2124,16 +2200,6 @@ export default function CameraSurface() {
                         </Button>
                       ))}
                     </div>
-                    {recBucket === 'raw' && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant={autoContinue ? 'secondary' : 'outline'}
-                        onClick={() => setAutoContinue(v => !v)}
-                      >
-                        跨时段连播
-                      </Button>
-                    )}
                   </div>
                 </div>
 
