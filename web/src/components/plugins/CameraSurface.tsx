@@ -435,6 +435,31 @@ export default function CameraSurface() {
   const [paused, setPaused] = useState(true);
   const [muted, setMuted] = useState(false);
   const playerPanel = useRef<HTMLDivElement>(null);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [showControls, setShowControls] = useState(false);
+  const [fitFrame, setFitFrame] = useState(false);
+  const hideControlsTimer = useRef<number | undefined>(undefined);
+
+  const revealControls = () => {
+    if (!fullscreen) return;
+    setShowControls(true);
+    window.clearTimeout(hideControlsTimer.current);
+    hideControlsTimer.current = window.setTimeout(() => setShowControls(false), 2500);
+  };
+
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const active = !!playerPanel.current && document.fullscreenElement === playerPanel.current;
+      setFullscreen(active);
+      setShowControls(false);
+      window.clearTimeout(hideControlsTimer.current);
+    };
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      window.clearTimeout(hideControlsTimer.current);
+    };
+  }, []);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
   const recVideoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -1946,8 +1971,17 @@ export default function CameraSurface() {
       {tab === 'recordings' && (
         <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden">
           {/* Left recording player + timeline strip */}
-          <div ref={playerPanel} className="flex min-h-[360px] flex-col overflow-hidden rounded-xl border bg-card lg:min-h-0">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs">
+          <div
+            ref={playerPanel}
+            onPointerMove={fullscreen ? revealControls : undefined}
+            onPointerDown={fullscreen ? revealControls : undefined}
+            onKeyDown={fullscreen ? revealControls : undefined}
+            onFocus={fullscreen ? revealControls : undefined}
+            className={fullscreen
+              ? `relative flex h-full w-full flex-col overflow-hidden bg-black ${showControls ? '' : 'cursor-none'}`
+              : 'flex min-h-[360px] flex-col overflow-hidden rounded-xl border bg-card lg:min-h-0'}
+          >
+            <div className={fullscreen ? 'hidden' : 'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs'}>
               <div className="flex min-w-0 items-center gap-2">
                 <FilmIcon className="size-3.5 shrink-0 text-primary" />
                 {activeRec && activeRecMeta ? (
@@ -2065,7 +2099,7 @@ export default function CameraSurface() {
                         selectRecording(nextClip);
                       }
                     }}
-                    className="h-full w-full object-contain"
+                    className={fullscreen && !fitFrame ? 'h-full w-full object-cover' : 'h-full w-full object-contain'}
                   />
                   {recStatus === 'loading' && (
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
@@ -2114,19 +2148,28 @@ export default function CameraSurface() {
             </div>
 
             {activeRec && (
-              <div className="flex shrink-0 flex-col gap-2 border-t bg-card px-3 py-2">
+              <div
+                className={fullscreen
+                  ? `absolute inset-x-0 bottom-0 z-10 flex max-h-full flex-col gap-2 overflow-y-auto bg-card/90 px-3 py-2 transition-opacity ${showControls || preview !== null ? 'opacity-100' : 'pointer-events-none opacity-0'}`
+                  : 'flex shrink-0 flex-col gap-2 border-t bg-card px-3 py-2'}
+              >
                 {period && (
                   <div className="flex flex-col gap-1 text-xs tabular-nums">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button size="xs" onClick={togglePlayback}>{paused ? '播放' : '暂停'}</Button>
                       <strong className="text-primary">{playbackClock(preview ?? position)}</strong>
                       <span className="flex-1 text-muted-foreground">拖动查看整个时段</span>
                       <Button size="xs" variant="ghost" onClick={() => setMuted(v => !v)}>{muted ? '取消静音' : '静音'}</Button>
+                      {fullscreen && (
+                        <Button size="xs" variant="ghost" onClick={() => setFitFrame(v => !v)}>
+                          {fitFrame ? '铺满屏幕' : '完整画面'}
+                        </Button>
+                      )}
                       {document.fullscreenEnabled && (
                         <Button size="xs" variant="ghost" onClick={() => {
                           if (document.fullscreenElement) void document.exitFullscreen();
                           else void playerPanel.current?.requestFullscreen();
-                        }}>切换全屏</Button>
+                        }}>{fullscreen ? '退出全屏' : '切换全屏'}</Button>
                       )}
                     </div>
                     <input type="range" aria-label="整个时段进度" className="h-6 w-full cursor-pointer accent-primary"
