@@ -33,7 +33,7 @@ import {
   VideoIcon,
   WifiIcon,
 } from 'lucide-react';
-import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -435,6 +435,7 @@ export default function CameraSurface() {
   const [playbackRate, setPlaybackRate] = useState<0.5 | 1 | 2 | 4>(1);
   const [elapsed, setElapsed] = useState(0);
   const [preview, setPreview] = useState<number | null>(null);
+  const [savedDuration, setSavedDuration] = useState(0);
   const [paused, setPaused] = useState(true);
   const [muted, setMuted] = useState(false);
   const playerPanel = useRef<HTMLDivElement>(null);
@@ -1438,8 +1439,11 @@ export default function CameraSurface() {
   };
 
   const seekPeriod = (second: number) => {
-    if (!period) return;
     setPreview(null);
+    if (!period) {
+      if (activeRec?.bucket === 'saved' && recVideoRef.current) recVideoRef.current.currentTime = second;
+      return;
+    }
     const target = Math.max(period.start, Math.min(period.end - 1, second));
     const hit = locateRecording(recItems, target, segmentSeconds);
     if (!hit) return;
@@ -1471,27 +1475,25 @@ export default function CameraSurface() {
     if (tab === 'recordings') playbackArea.current?.focus({ preventScroll: true });
   }, [tab]);
 
-  useEffect(() => {
-    if (tab !== 'recordings' || !activeRec) return;
-    const handlePlaybackKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const target = event.target;
-      if (!(target instanceof HTMLElement) || (target !== document.body && !playbackArea.current?.contains(target))) return;
-      if (target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="dialog"]')) return;
-      const toggle = event.key === ' ' || event.key === 'Enter';
-      if (!toggle && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-      // Preserve normal activation for buttons reached with Tab.
-      if (toggle && target.closest('button, a, [role="button"]')) return;
-      event.preventDefault();
-      if (toggle) {
-        if (!event.repeat) togglePlayback();
-      } else {
-        seekRecordingBy(event.key === 'ArrowLeft' ? -10 : 10);
-      }
-    };
-    document.addEventListener('keydown', handlePlaybackKey);
-    return () => document.removeEventListener('keydown', handlePlaybackKey);
-  }, [tab, activeRec, seekRecordingBy]);
+  const handlePlaybackKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!activeRec || event.defaultPrevented || event.nativeEvent.isComposing ||
+        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const target = event.target;
+    // The plugin itself lives in a dialog. Exclude only nested dialogs and portalled controls.
+    if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target) ||
+        target.closest('[role="dialog"], [role="alertdialog"]') !== event.currentTarget.closest('[role="dialog"], [role="alertdialog"]') ||
+        target.isContentEditable || target.closest('input:not([type="range"]), textarea, select')) return;
+    const toggle = event.code === 'Space' || event.key === ' ' || event.key === 'Enter';
+    if (!toggle && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    if (toggle && target.closest('button, a, [role="button"]')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (toggle) {
+      if (!event.repeat) togglePlayback();
+    } else {
+      seekRecordingBy(event.key === 'ArrowLeft' ? -10 : 10);
+    }
+  };
 
   if (loading && !data) {
     return (
@@ -2002,6 +2004,7 @@ export default function CameraSurface() {
       {tab === 'recordings' && (
         <div
           ref={playbackArea}
+          onKeyDownCapture={handlePlaybackKey}
           tabIndex={-1}
           className="grid min-h-0 flex-1 gap-3 outline-none lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden"
           onClick={event => {
@@ -2114,9 +2117,7 @@ export default function CameraSurface() {
                   <video
                     ref={recVideoRef}
                     src={activeRecSrc}
-                    controls={!period}
                     muted={muted}
-                    onClick={period ? togglePlayback : undefined}
                     onPlay={() => setPaused(false)}
                     onPause={() => setPaused(true)}
                     onTimeUpdate={e => setElapsed(Math.floor(e.currentTarget.currentTime))}
@@ -2125,7 +2126,13 @@ export default function CameraSurface() {
                     onLoadStart={() => {
                       setRecStatus('loading');
                       setElapsed(seekOffset.current);
+                      setSavedDuration(0);
                       setPaused(true);
+                    }}
+                    onDurationChange={e => {
+                      if (activeRec.bucket === 'saved' && Number.isFinite(e.currentTarget.duration)) {
+                        setSavedDuration(Math.ceil(e.currentTarget.duration));
+                      }
                     }}
                     onLoadedMetadata={() => {
                       if (recVideoRef.current) {
@@ -2145,14 +2152,13 @@ export default function CameraSurface() {
                     className={fullscreen && !fitFrame ? 'h-full w-full object-cover' : 'h-full w-full object-contain'}
                   />
                   {paused && recStatus === 'playing' && (
-                    <button
-                      type="button"
-                      aria-label="已暂停，点击继续播放"
-                      onClick={togglePlayback}
-                      className="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/30 bg-black/60 text-white shadow-lg hover:bg-black/80 focus-visible:ring-2 focus-visible:ring-white"
+                    <span
+                      role="img"
+                      aria-label="已暂停"
+                      className="pointer-events-none absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/30 bg-black/60 text-white shadow-lg"
                     >
                       <PauseIcon className="size-8 fill-current" />
-                    </button>
+                    </span>
                   )}
                   {recStatus === 'loading' && (
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
@@ -2206,11 +2212,11 @@ export default function CameraSurface() {
                   ? `absolute inset-x-0 bottom-0 z-10 flex max-h-full flex-col gap-2 overflow-y-auto bg-card/90 px-3 py-2 transition-opacity ${showControls || preview !== null ? 'opacity-100' : 'pointer-events-none opacity-0'}`
                   : 'flex shrink-0 flex-col gap-2 border-t bg-card px-3 py-2'}
               >
-                {period && (
+                {(period || activeRec.bucket === 'saved') && (
                   <div className="flex flex-col gap-1 text-xs tabular-nums">
                     <div className="flex flex-wrap items-center gap-2">
                       <Button size="xs" onClick={togglePlayback}>{paused ? '播放' : '暂停'}</Button>
-                      <strong className="text-primary">{playbackClock(preview ?? position)}</strong>
+                      <strong className="text-primary">{playbackClock(preview ?? (period ? position : elapsed))}</strong>
                       <span className="flex-1 text-muted-foreground">拖动查看整个时段</span>
                       <Button size="xs" variant="ghost" onClick={() => setMuted(v => !v)}>{muted ? '取消静音' : '静音'}</Button>
                       {fullscreen && (
@@ -2226,8 +2232,8 @@ export default function CameraSurface() {
                       )}
                     </div>
                     <input type="range" aria-label="整个时段进度" className="h-6 w-full cursor-pointer accent-primary"
-                      min={period.start} max={period.end - 1} step={1} value={preview ?? position}
-                      aria-valuetext={playbackClock(preview ?? position)}
+                      min={period?.start ?? 0} max={period ? period.end - 1 : savedDuration} step={1} value={preview ?? (period ? position : elapsed)}
+                      aria-valuetext={playbackClock(preview ?? (period ? position : elapsed))}
                       onChange={e => setPreview(e.currentTarget.valueAsNumber)}
                       onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
                       onPointerUp={e => seekPeriod(e.currentTarget.valueAsNumber)}
@@ -2236,9 +2242,9 @@ export default function CameraSurface() {
                       onBlur={() => setPreview(null)}
                     />
                     <div className="flex justify-between text-muted-foreground">
-                      <span>{playbackClock(period.start)}</span>
-                      <span>共 {Math.max(1, Math.round((period.end - period.start) / 60))} 分钟 · 自动跳过空档</span>
-                      <span>{playbackClock(period.end)}</span>
+                      <span>{playbackClock(period?.start ?? 0)}</span>
+                      {period && <span>共 {Math.max(1, Math.round((period.end - period.start) / 60))} 分钟 · 自动跳过空档</span>}
+                      <span>{playbackClock(period?.end ?? savedDuration)}</span>
                     </div>
                   </div>
                 )}
