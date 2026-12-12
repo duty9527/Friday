@@ -81,7 +81,7 @@ const EDITOR_TEXTAREA_CLASS =
   'block size-full resize-none overflow-y-auto rounded-lg border border-input bg-background px-3 py-2.5 font-mono text-sm leading-relaxed text-foreground shadow-xs/5 outline-none placeholder:text-muted-foreground/72 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/24 disabled:opacity-64 dark:bg-input/32';
 
 const BRAIN_STAGE_BTN_CLASS =
-  'inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-amber-400/25 bg-neutral-950/80 px-2 text-[11px] font-medium text-amber-100 backdrop-blur-sm transition-colors hover:border-amber-400/50 hover:bg-neutral-900 hover:text-amber-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60';
+  'inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-amber-400/25 bg-neutral-950/80 px-2 text-[11px] font-medium text-amber-100 backdrop-blur-sm transition-colors hover:border-amber-400/50 hover:bg-neutral-900 hover:text-amber-50 action-focus';
 
 function MemoryMatrixPanel({ active }: { active: boolean }) {
   const { view, ready, authExpired, api, refreshView, selectTrace, setActiveHub, setMobilePanel, jumpMessage } = useFriday();

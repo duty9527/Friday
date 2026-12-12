@@ -32,8 +32,8 @@ import {
   BikeIcon,
   BluetoothIcon,
   CheckIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
   CopyIcon,
   HomeIcon,
   LayoutGridIcon,
@@ -277,16 +277,24 @@ export function PluginHub() {
         }`}
       >
         <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-hidden">
-          <div className="flex items-center justify-between px-1">
+          <div className={`flex shrink-0 items-center ${sidebarCollapsed ? 'justify-center' : 'justify-between pl-1'}`}>
             {!sidebarCollapsed && <span className="text-[11px] font-medium text-muted-foreground">专属硬件与应用</span>}
             <div className="flex items-center gap-0.5">
               {!sidebarCollapsed && hasCustomOrder && (
-                <Button size="icon-xs" variant="ghost" onClick={resetOrder} title="恢复默认排序" aria-label="恢复默认排序">
+                <Button size="icon-sm" variant="ghost" className="text-muted-foreground hover:text-foreground focus-visible:text-foreground" onClick={resetOrder} title="恢复默认排序" aria-label="恢复默认排序">
                   <RotateCcwIcon className="size-3" />
                 </Button>
               )}
-              <Button size="icon-xs" variant="ghost" onClick={toggleSidebar} title={sidebarCollapsed ? '展开侧栏' : '折叠侧栏'} aria-label="切换插件侧栏">
-                {sidebarCollapsed ? <ChevronRightIcon className="size-3.5" /> : <ChevronLeftIcon className="size-3.5" />}
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                className="text-muted-foreground hover:text-foreground focus-visible:text-foreground"
+                onClick={toggleSidebar}
+                title={sidebarCollapsed ? '展开侧栏' : '折叠侧栏'}
+                aria-label="切换插件侧栏"
+                aria-expanded={!sidebarCollapsed}
+              >
+                {sidebarCollapsed ? <PanelLeftOpenIcon className="size-4" /> : <PanelLeftCloseIcon className="size-4" />}
               </Button>
             </div>
           </div>
@@ -306,6 +314,7 @@ export function PluginHub() {
                     variant={isSelected ? 'default' : 'ghost'}
                     className={`flex-1 justify-start gap-2 ${sidebarCollapsed ? 'px-2 justify-center' : ''}`}
                     title={meta.label}
+                    aria-label={meta.label}
                     onClick={() => {
                       setDetailPluginName(null);
                       setPluginSurface(name);
@@ -338,6 +347,7 @@ export function PluginHub() {
         <div className="shrink-0 border-t pt-2">
           <Button
             size="xs"
+            aria-label="插件目录"
             variant={pluginSurface === 'catalog' || !activeSurfaceMeta ? 'default' : 'outline'}
             className={`w-full justify-start gap-2 ${sidebarCollapsed ? 'px-2 justify-center' : ''}`}
             onClick={() => {
