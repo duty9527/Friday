@@ -584,3 +584,35 @@ test('PluginRefreshScheduler runs 8m passive apple keepalive without waking GPS,
     assert.equal(calls.length, countBeforeBackoff + 1);
   });
 });
+
+test('Apple passive worker heartbeat suppresses duplicate refresh and stale heartbeat restores fallback', async () => {
+  await withTmpHome(async home => {
+    let now = Date.now();
+    const dir = join(home, 'plugins', 'apple-devices');
+    const session = { state: 'authenticated', fmipServerContext: { sessionLifespan: 900_000 }, fmipContextUpdatedAt: now - 500_000 };
+    writeJson(join(dir, 'session.json'), session);
+    writeJson(join(dir, 'devices-cache.json'), { locatedAt: now - 100_000 });
+    writeJson(join(dir, 'keepalive.json'), { heartbeatAt: now });
+    const calls: unknown[] = [];
+    const scheduler = new PluginRefreshScheduler({
+      home, mode: 'real', enabled: true, closingSignal: new AbortController().signal,
+      isClosing: () => false, nowFn: () => now, initialDelayMs: 0, checkIntervalMs: 0, staggerMs: 0,
+      listPluginsFn: h => makeManifests(h, ['apple-devices']),
+      runPluginFn: async (_h, plugin, action = 'status', args = {}) => {
+        calls.push(args);
+        return { ok: true, notify: false, message: '', plugin, action };
+      },
+    });
+    scheduler.tick();
+    await scheduler.awaitSettled();
+    assert.equal(calls.length, 0);
+    now += 110_000;
+    scheduler.tick();
+    await scheduler.awaitSettled();
+    assert.deepEqual(calls, [{ refresh: true, locate: false, silent: true }]);
+    writeJson(join(dir, 'session.json'), { ...session, fmipRecovery: { exhaustedAt: now } });
+    assert.equal(scheduler.appleNeedsLogin(), true);
+    writeJson(join(dir, 'session.json'), { state: 'pending_2fa' });
+    assert.equal(scheduler.appleNeedsLogin(), false);
+  });
+});

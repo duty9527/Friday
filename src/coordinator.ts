@@ -765,6 +765,7 @@ export class Coordinator {
       ...(this.factory.modelTiers ? { modelTiers: this.factory.modelTiers } : {}),
       timers: this.store.listTimers(),
       plugins: listPluginViews(this.home),
+      ...(this.pluginRefresh.appleNeedsLogin() ? { appleNeedsLogin: true } : {}),
       imChannels: this.store.listImChannelViews(),
       voiceprint: {
         enabled: vp.enabled,

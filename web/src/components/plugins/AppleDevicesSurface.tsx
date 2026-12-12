@@ -77,6 +77,10 @@ interface ApplePluginConfig {
 }
 
 interface ApplePluginStatusData {
+  findMyState?: 'ready' | 'inactive' | 'recovering' | 'needs_login';
+  lastFindMySuccessAt?: number | null;
+  nextRetryAt?: number | null;
+  lastError?: { stage?: string; status?: number; at: number };
   authState: 'unauthenticated' | 'pending_2fa' | 'authenticated' | 'expired';
   region: 'cn' | 'global';
   appleId: string;
@@ -187,7 +191,7 @@ function resolveBatteryVisual(
 let cachedAppleStatus: ApplePluginStatusData | null = null;
 
 export default function AppleDevicesSurface() {
-  const { authExpired, api, openSystemHub } = useFriday();
+  const { authExpired, api, openSystemHub, refreshView } = useFriday();
   const [data, setData] = useState<ApplePluginStatusData | null>(() => cachedAppleStatus);
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -236,7 +240,7 @@ export default function AppleDevicesSurface() {
       cachedAppleStatus = d;
       setData(d);
       if (!cfgDirty || forceConfig) {
-        if (d.appleId) setAppleId(prev => prev || d.appleId);
+        if (d.appleId && !d.appleId.includes('*')) setAppleId(prev => prev || d.appleId);
         setRegion(d.config?.region === 'global' ? 'global' : d.region === 'global' ? 'global' : 'cn');
         if (d.config) {
           setCfgIncludeFamily(Boolean(d.config.includeFamily));
@@ -267,7 +271,7 @@ export default function AppleDevicesSurface() {
           const cached = cacheRes.data;
           const ttl = cached?.config?.cacheTtlSec ?? 120;
           const staleOrEmpty =
-            cached?.authState === 'authenticated'
+            cached?.authState === 'authenticated' && !cached?.nextRetryAt && cached?.findMyState !== 'needs_login'
             && (!(cached.devices?.length) || cached.cacheAgeSec === null || cached.cacheAgeSec === undefined || cached.cacheAgeSec > ttl);
 
           if (!staleOrEmpty) {
@@ -302,7 +306,7 @@ export default function AppleDevicesSurface() {
       try {
         const res =
           mode === 'refresh'
-            ? await callApple('devices', { refresh: true })
+            ? await callApple('status', { refresh: true })
             : await callApple('status', { cacheOnly: true });
         if (!mountedRef.current || seq !== seqRef.current || authExpired) return;
         if (res.data) applyData(res.data);
@@ -338,6 +342,7 @@ export default function AppleDevicesSurface() {
       const res = await callApple('auth-login', { appleId: appleId.trim(), password: pwd, region });
       if (!mountedRef.current) return;
       if (res.data) applyData(res.data, true);
+      if (res.ok) void refreshView();
       notify(
         res.ok ? (res.data?.authState === 'pending_2fa' ? 'warn' : 'ok') : 'err',
         res.message,
@@ -363,6 +368,7 @@ export default function AppleDevicesSurface() {
       if (!mountedRef.current) return;
       if (res.ok) setTwoFaCode('');
       if (res.data) applyData(res.data, true);
+      if (res.ok) void refreshView();
       notify(res.ok ? 'ok' : 'err', res.message);
     } catch (err) {
       if (mountedRef.current) notify('err', `2FA 验证失败：${errorText(err)}`);
@@ -396,6 +402,12 @@ export default function AppleDevicesSurface() {
     }
   };
 
+  useEffect(() => {
+    if (data?.findMyState !== 'recovering' || busy) return;
+    const timer = window.setInterval(() => void loadStatus('cache', true), 30_000);
+    return () => window.clearInterval(timer);
+  }, [busy, data?.findMyState, loadStatus]);
+
   const authBadge =
     data?.authState === 'authenticated'
       ? { label: `已登录 · ${data.appleId || ''}`, variant: 'success' as const }
@@ -412,6 +424,8 @@ export default function AppleDevicesSurface() {
           <SmartphoneIcon className="size-4 text-primary" />
           <h3 className="text-sm font-semibold">苹果生态 · Find My 设备定位与电控</h3>
           <Badge variant={authBadge.variant}>{authBadge.label}</Badge>
+          {data?.findMyState === 'recovering' && <Badge variant="warning">查找服务恢复中</Badge>}
+          {data?.findMyState === 'needs_login' && <Badge variant="error">查找服务需重新授权</Badge>}
           {syncing && <Badge variant="secondary">后台同步中…</Badge>}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -435,8 +449,15 @@ export default function AppleDevicesSurface() {
         </div>
       </div>
 
-      {/* Auth Section when not authenticated */}
-      {data?.authState !== 'authenticated' && (
+      {data && (data.lastFindMySuccessAt || data.lastError) && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          {data.lastFindMySuccessAt && <span>查找上次成功同步 {timestamp(data.lastFindMySuccessAt)}</span>}
+          {data.lastError && <span>上次失败 {data.lastError.stage ?? '网络请求'} {data.lastError.status && `HTTP ${data.lastError.status}`}</span>}
+          {data.nextRetryAt && <span>计划重试 {timestamp(data.nextRetryAt)}，当前显示缓存</span>}
+        </div>
+      )}
+
+      {(data?.authState !== 'authenticated' || data.findMyState === 'needs_login') && (
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="flex items-center gap-1.5 text-sm">
@@ -515,6 +536,7 @@ export default function AppleDevicesSurface() {
                     try {
                       const res = await callApple('auth-verify', { bypass2fa: true });
                       if (res.data) applyData(res.data, true);
+                      if (res.ok) void refreshView();
                       notify(res.ok ? 'ok' : 'err', res.message);
                     } finally {
                       setBusy(false);
@@ -695,6 +717,7 @@ export default function AppleDevicesSurface() {
           setBusy(true);
           try {
             const res = await callApple('logout', {});
+            if (res.ok) void refreshView();
             notify(res.ok ? 'ok' : 'err', res.message);
             await loadStatus('cache', true);
           } finally {

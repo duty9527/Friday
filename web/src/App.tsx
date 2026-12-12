@@ -15,6 +15,8 @@ import { cn } from '@/lib/utils';
 export function App() {
   const {
     authExpired,
+    view,
+    openPluginHub,
     connectionStale,
     connectionText,
     reconnect,
@@ -87,6 +89,15 @@ export function App() {
       </div>
 
       <Topbar />
+      {view?.appleNeedsLogin && !authExpired && (
+        <Alert variant="warning" className="mx-auto w-full max-w-4xl shrink-0 py-2">
+          <AlertCircleIcon />
+          <AlertDescription className="text-xs">Apple 查找服务未能自动恢复，设备数据已停止更新。</AlertDescription>
+          <AlertAction>
+            <Button size="xs" variant="outline" onClick={() => openPluginHub('apple-devices')}>重新登录</Button>
+          </AlertAction>
+        </Alert>
+      )}
 
       <div id="connection-banner" hidden={!connectionStale} className="shrink-0 border-b px-3 py-2">
         <Alert variant={authExpired ? 'error' : 'warning'} className="mx-auto max-w-4xl py-2">

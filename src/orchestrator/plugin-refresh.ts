@@ -526,10 +526,27 @@ export class PluginRefreshScheduler {
     };
   }
 
+  appleNeedsLogin(): boolean {
+    if (!this.enabled) return false;
+    const session = readJsonRecordSafe(join(this.home, 'plugins', 'apple-devices', 'session.json'));
+    return session?.state === 'expired' || Boolean((session?.fmipRecovery as { exhaustedAt?: number } | undefined)?.exhaustedAt);
+  }
+
   private prepareAppleDevicesPlan(now: number): RefreshPlan | null {
     const dir = join(this.home, 'plugins', 'apple-devices');
     const sess = readJsonRecordSafe(join(dir, 'session.json'));
     if (sess?.state !== 'authenticated') return null;
+    const worker = readJsonRecordSafe(join(dir, 'keepalive.json'));
+    const age = now - toFiniteTs(worker?.heartbeatAt);
+    const maintained = age >= 0 && age < 100_000 && Boolean(worker?.heartbeatAt);
+    const recovery = sess.fmipRecovery as { nextRetryAt?: number; exhaustedAt?: number } | undefined;
+    if (recovery) {
+      if (maintained || recovery.exhaustedAt || !recovery.nextRetryAt || now < recovery.nextRetryAt) return null;
+      return {
+        plugin: 'apple-devices', action: 'status', args: { refresh: true, locate: false, silent: true },
+        timeoutMs: 60_000, intervalMs: 60_000,
+      };
+    }
 
     const cache = readJsonRecordSafe(join(dir, 'devices-cache.json'));
     const diskActiveTs = toFiniteTs(cache?.locatedAt ?? cache?.fetchedAt);
@@ -548,6 +565,7 @@ export class PluginRefreshScheduler {
       };
     }
 
+    if (maintained) return null;
     if (sess.fmipServerContext && typeof sess.fmipServerContext === 'object' && !Array.isArray(sess.fmipServerContext)) {
       const fmipUpdatedTs = toFiniteTs(sess.fmipContextUpdatedAt);
       const keepaliveLast = Math.max(

@@ -15,6 +15,7 @@ import {
   createSrpClientEphemeral,
 } from '../plugins/apple-devices/icloud-srp.mjs';
 import { saveSystemGeoConfig, wgs84ToGcj02 } from '../plugins/_shared/amap-geo.mjs';
+import { keepaliveTick } from '../plugins/apple-devices/keepalive.mjs';
 import { runAction as runAppleAction, maskAppleId } from '../plugins/apple-devices/index.mjs';
 import { listPluginsSync, runPlugin, tryPluginVoiceFastpath } from '../src/plugin.js';
 import { serve } from '../src/server.js';
@@ -1549,8 +1550,20 @@ test('10. FMiP recovery after 15m sessionLifespan, /setup/ws/1/validate renewal,
       // Confirmed 421 on both /accountLogin and /validate marks expired + records expiredAt & redacted error.log
       now += 60_000;
       mode = 'dead421';
-      const deadRes = await runAppleAction('status', { refresh: true }, { dataDir, fetchFn: mock.fetchFn, nowFn: () => now });
+      let deadRes = await runAppleAction('status', { refresh: true }, { dataDir, fetchFn: mock.fetchFn, nowFn: () => now });
       assert.equal(deadRes.ok, false);
+      for (const delay of [60_000, 180_000, 480_000]) {
+        assert.equal(deadRes.data.authState, 'authenticated');
+        assert.equal(deadRes.data.findMyState, 'recovering');
+        assert.equal(deadRes.data.nextRetryAt, now + delay);
+        const count = mock.calls.length;
+        const patrol = await runAppleAction('patrol', {}, { dataDir, fetchFn: mock.fetchFn, nowFn: () => now });
+        assert.equal(patrol.ok, true);
+        assert.equal(patrol.notify, false);
+        assert.equal(mock.calls.length, count);
+        now += delay;
+        deadRes = await runAppleAction('status', { refresh: true, locate: false }, { dataDir, fetchFn: mock.fetchFn, nowFn: () => now });
+      }
       assert.equal(deadRes.data.authState, 'expired');
       assert.equal(deadRes.data.expiredAt, now);
 
@@ -1712,7 +1725,7 @@ test('11. Native HTTP transport avoids 421 retry, failed accountLogin preserves 
     assert.equal(token400Session.cookies['X-APPLE-WEBAUTH-TOKEN'], 'KEEP_WEBAUTH', 'failed accountLogin must not wipe webauth cookie');
     assert.equal(token400Session.cookies.DES5162f8ffe76c, 'KEEP_DES', 'failed accountLogin must not wipe DES trust cookie');
 
-    // Also test full initClient 450 -> accountLogin HTML 400 Bad Request -> validate 200 -> initClient 450 => state='expired'
+    // Also test full initClient 450 -> accountLogin HTML 400 Bad Request -> validate 200 -> initClient 450 keeps the account and schedules Find My recovery
     const dataDir = mkdtempSync(join(tmpdir(), 'friday-apple-html400-'));
     let now = 1_760_600_000_000;
     let rejectExpired = false;
@@ -1773,13 +1786,48 @@ test('11. Native HTTP transport avoids 421 retry, failed accountLogin preserves 
       const callsBefore = mock.calls.length;
       const expiredRes = await runAppleAction('status', { refresh: true }, { dataDir, fetchFn: mock.fetchFn, nowFn: () => now });
       assert.equal(expiredRes.ok, false);
-      assert.equal(expiredRes.data.authState, 'expired');
+      assert.equal(expiredRes.data.authState, 'authenticated');
+      assert.equal(expiredRes.data.findMyState, 'recovering');
       const slice = mock.calls.slice(callsBefore);
       assert.ok(slice.some(c => c.url.includes('/setup/ws/1/accountLogin')));
       assert.ok(slice.some(c => c.url.includes('/setup/ws/1/validate')), 'HTML 400 Bad Request must fall back to Stage B /validate before marking expired');
       const persistedSess = JSON.parse(readFileSync(join(dataDir, 'session.json'), 'utf8'));
-      assert.equal(persistedSess.state, 'expired');
+      assert.equal(persistedSess.state, 'authenticated');
       assert.equal(persistedSess.cookies['X-APPLE-WEBAUTH-TOKEN'], 'TOKEN_SECRET_COOKIE');
+      const deps = { dataDir, fetchFn: mock.fetchFn, nowFn: () => now };
+      assert.equal((await keepaliveTick(dataDir, deps)).result, 'idle');
+      rejectExpired = false;
+      now += 60_000;
+      assert.equal((await keepaliveTick(dataDir, deps)).result, 'refreshed');
+      const restored = await runAppleAction('status', { cacheOnly: true }, deps);
+      assert.equal(restored.data.findMyState, 'ready');
+      assert.equal(restored.data.lastFindMySuccessAt, now);
+      assert.equal(restored.data.nextRetryAt, null);
+      const log = readFileSync(join(dataDir, 'renewal.log'), 'utf8');
+      assert.match(log, /stage=account_login http=400/);
+      assert.match(log, /stage=validate http=200/);
+      assert.match(log, /stage=fmip_init http=450/);
+      assert.doesNotMatch(log, /TOKEN_SECRET_COOKIE|@|Password|dsid|https:/);
+      now += 480_000;
+      const offline = { ...deps, fetchFn: async () => { throw new Error('offline'); } };
+      const failed = await keepaliveTick(dataDir, offline);
+      assert.equal(failed.result, 'transient_failure');
+      assert.equal(failed.needsLoginAt, null);
+      assert.equal((await keepaliveTick(dataDir, deps)).result, 'idle');
+      now += 60_000;
+      const before = mock.calls.length;
+      await Promise.all([keepaliveTick(dataDir, deps), keepaliveTick(dataDir, deps)]);
+      assert.equal(mock.calls.length - before, 1);
+      rejectExpired = true;
+      for (const delay of [480_000, 60_000, 180_000, 480_000]) {
+        now += delay;
+        assert.equal((await keepaliveTick(dataDir, deps)).result, 'auth_rejected');
+      }
+      const terminal = await runAppleAction('status', { cacheOnly: true }, deps);
+      assert.equal(terminal.data.authState, 'authenticated');
+      assert.equal(terminal.data.findMyState, 'needs_login');
+      now += 900_000;
+      assert.equal((await keepaliveTick(dataDir, deps)).result, 'idle');
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }

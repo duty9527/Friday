@@ -1,3 +1,4 @@
+import { logRenewalStep } from './maintenance.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { createHash, randomUUID } from 'node:crypto';
@@ -476,6 +477,19 @@ function nodeHttpRequest(url, options = {}) {
  * }} [options]
  */
 export async function httpJson(fetchFn, url, options = {}) {
+  try {
+    const result = await requestJson(fetchFn, url, options);
+    logRenewalStep(url, result.status);
+    return result;
+  } catch (err) {
+    logRenewalStep(url, 0);
+    throw err;
+  }
+}
+
+/** @param {typeof fetch | undefined} fetchFn @param {string} url
+ * @param {{method?:string; headers?:Record<string,string>; body?:unknown; signal?:AbortSignal; timeoutMs?:number}} [options] */
+async function requestJson(fetchFn, url, options = {}) {
   if (!fetchFn || fetchFn === NATIVE_FETCH) {
     return await nodeHttpRequest(url, options);
   }
@@ -1198,7 +1212,7 @@ function clearFmipSubsession(session) {
 }
 
 /**
- * Mark an Apple session as definitively expired (requiring fresh login/2FA) and throw `AUTH_EXPIRED`.
+ * Schedule bounded recovery after the immediate renewal paths have failed.
  * @param {Record<string, any>} session
  * @param {() => number} nowFn
  * @param {string} message
@@ -1206,11 +1220,24 @@ function clearFmipSubsession(session) {
  * @param {string} stage
  * @returns {never}
  */
-function markSessionExpired(session, nowFn, message, status, stage) {
-  session.state = 'expired';
+function recordAuthRejection(session, nowFn, message, status, stage) {
   clearFmipSubsession(session);
-  session.expiredAt = nowFn();
-  throw new AppleClientError(message, 'AUTH_EXPIRED', status, stage);
+  const now = nowFn();
+  const failures = (session.fmipRecovery?.failures ?? 0) + 1;
+  const wait = [60_000, 180_000, 480_000][failures - 1];
+  const scope = stage.startsWith('fmip_') ? 'findmy' : 'account';
+  session.fmipRecovery = {
+    failures, scope, since: session.fmipRecovery?.since ?? now,
+    ...(wait ? { nextRetryAt: now + wait } : { exhaustedAt: now }),
+  };
+  if (wait) {
+    throw new AppleClientError('查找服务暂时无法验证，正在自动恢复，请稍后查看。', 'FMIP_RECOVERING', status, stage);
+  }
+  if (scope === 'account') {
+    session.state = 'expired';
+    session.expiredAt = now;
+  }
+  throw new AppleClientError(scope === 'account' ? message : '查找服务多次授权失败，请重新登录。', 'AUTH_EXPIRED', status, stage);
 }
 
 /**
@@ -1368,7 +1395,7 @@ async function initFmipSession({
 
     // Stage C: exhausted all renewal paths with explicit auth rejections
     if (sawAuthRejection) {
-      markSessionExpired(
+      recordAuthRejection(
         session,
         nowFn,
         'Apple 会话已过期，请重新登录绑定（30～60 天信任期内可免 2FA 验证码）',
@@ -1582,7 +1609,7 @@ export async function fetchFindMyDevices({
     });
     if (resp.status === 401 || resp.status === 450) {
       if (!allowReinit) {
-        markSessionExpired(
+        recordAuthRejection(
           session,
           nowFn,
           'Apple 会话已过期，请重新登录绑定（30～60 天信任期内可免 2FA 验证码）',
@@ -1692,6 +1719,8 @@ export async function fetchFindMyDevices({
     }
   }
 
+  session.fmipRecovery = undefined;
+  session.lastFindMySuccessAt = nowFn();
   const content = Array.isArray(payload?.content) ? payload.content : [];
   const entries = [];
   for (const item of content) {
@@ -1787,7 +1816,7 @@ export async function playFindMySound({ session, rawDeviceId, subject, fetchFn =
   }
 
   if (resp.status === 401 || resp.status === 450) {
-    markSessionExpired(
+    recordAuthRejection(
       session,
       nowFn,
       'Apple 会话已过期，请重新登录绑定（30～60 天信任期内可免 2FA 验证码）',
@@ -1803,6 +1832,8 @@ export async function playFindMySound({ session, rawDeviceId, subject, fetchFn =
       'fmip_play_sound',
     );
   }
+  session.fmipRecovery = undefined;
+  session.lastFindMySuccessAt = nowFn();
   return {
     statusCode: String(resp.data?.statusCode ?? '200'),
     ok: true,

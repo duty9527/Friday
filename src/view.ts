@@ -588,6 +588,7 @@ export interface MainView {
   modelHub?: ModelHubView;
   timers?: TimerView[];
   plugins?: PluginView[];
+  appleNeedsLogin?: boolean;
   imChannels?: ImChannelView[];
   voiceprint?: VoiceprintStatusView;
   usageToday?: UsageTodaySummary;

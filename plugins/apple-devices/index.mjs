@@ -37,6 +37,7 @@ import {
   reverseGeocodeWithCache,
   wgs84ToGcj02,
 } from '../_shared/amap-geo.mjs';
+import { diagnosticDirectory, withAppleSessionLock, passiveRefreshDue } from './maintenance.mjs';
 import { handleAppleVoiceFastpath } from './fastpath.mjs';
 
 export const ACTIONS = [
@@ -440,6 +441,9 @@ function loadDeviceCache(cachePath) {
  *   appleId: string;
  *   authenticatedAt: number | null;
  *   trustedSession: boolean;
+ *   findMyState: string;
+ *   lastFindMySuccessAt: number | null;
+ *   nextRetryAt: number | null;
  *   trustedPhones: Array<{ id: number; numberWithDialCode: string; pushMode: string }>;
  * }}
  */
@@ -454,6 +458,10 @@ function buildPublicAuthSummary(session, config) {
     appleId: maskAppleId(session?.appleId),
     authenticatedAt: typeof session?.authenticatedAt === 'number' ? session.authenticatedAt : null,
     trustedSession: Boolean(session?.trustedSession),
+    findMyState: session?.fmipRecovery?.exhaustedAt ? 'needs_login'
+      : session?.fmipRecovery ? 'recovering' : authState === 'authenticated' ? 'ready' : 'inactive',
+    lastFindMySuccessAt: session?.lastFindMySuccessAt ?? session?.fmipContextUpdatedAt ?? null,
+    nextRetryAt: session?.fmipRecovery?.nextRetryAt ?? null,
     trustedPhones: authState === 'pending_2fa' && Array.isArray(session?.trustedPhones)
       ? session.trustedPhones.map(p => ({
           id: Number(p.id),
@@ -751,6 +759,16 @@ async function getDevicesWithCache(opts) {
   const cache = loadDeviceCache(paths.cachePath);
   const now = nowFn();
   const cacheAgeMs = cache && cache.fetchedAt > 0 ? Math.max(0, now - cache.fetchedAt) : Infinity;
+  const recovery = session.fmipRecovery;
+  if (recovery?.exhaustedAt || recovery?.nextRetryAt > now) {
+    const terminal = Boolean(recovery.exhaustedAt);
+    return {
+      ok: false, auth: buildPublicAuthSummary(session, config),
+      errorCode: terminal ? 'AUTH_EXPIRED' : 'FMIP_RECOVERING',
+      message: terminal ? '查找服务多次授权失败，请重新登录。' : '查找服务正在自动恢复，请稍后查看。',
+      entries: cache?.entries ?? [], fetchedAt: cache?.fetchedAt ?? null, fromCache: true, cooldownActive: true,
+    };
+  }
   const familyChanged = hasFamilyModeChanged(session, config.includeFamily);
   const incompleteCache = isCacheIncomplete(cache?.entries);
 
@@ -773,7 +791,7 @@ async function getDevicesWithCache(opts) {
     return { ...extra, entries: enriched.entries, geoConfigured: enriched.configured };
   };
 
-  if (!refresh && !familyChanged && cache && cache.entries.length > 0 && !incompleteCache && cacheAgeMs <= config.cacheTtlSec * 1000) {
+  if (!recovery && !refresh && !familyChanged && cache && cache.entries.length > 0 && !incompleteCache && cacheAgeMs <= config.cacheTtlSec * 1000) {
     return await finalizeCachedEntries(cache.entries, {
       ok: true,
       auth: buildPublicAuthSummary(session, config),
@@ -787,7 +805,7 @@ async function getDevicesWithCache(opts) {
   const allowBypassCooldown = familyChanged || (incompleteCache && cacheAgeMs >= 3_000);
   const cooldownBaseTs = locate ? (cache?.locatedAt ?? cache?.fetchedAt ?? 0) : (cache?.fetchedAt ?? 0);
   const cooldownAgeMs = cooldownBaseTs > 0 ? Math.max(0, now - cooldownBaseTs) : Infinity;
-  if (refresh && !allowBypassCooldown && cache && cache.entries.length > 0 && cooldownAgeMs < config.minRefreshIntervalSec * 1000) {
+  if (!recovery && refresh && !allowBypassCooldown && cache && cache.entries.length > 0 && cooldownAgeMs < config.minRefreshIntervalSec * 1000) {
     const remainingSec = Math.ceil((config.minRefreshIntervalSec * 1000 - cooldownAgeMs) / 1000);
     return await finalizeCachedEntries(cache.entries, {
       ok: true,
@@ -891,6 +909,25 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
   });
   ensurePrivateDir(paths.pluginDataDir);
 
+  const execute = async () => {
+    if (deps.passiveWorker === true && !passiveRefreshDue(loadSession(paths.sessionPath), (deps.nowFn ?? Date.now)())) {
+      return { ok: true, notify: false, title: '无需保活', message: '', data: { skipped: true } };
+    }
+    return await executeAction(action, args, deps, paths);
+  };
+  if (action === 'status' && args.cacheOnly === true && args.refresh !== true) return await execute();
+  return await withAppleSessionLock(paths.pluginDataDir, deps.signal, () =>
+    diagnosticDirectory.run(paths.pluginDataDir, execute));
+}
+
+/**
+ * @param {string} action
+ * @param {Record<string, unknown>} args
+ * @param {NonNullable<Parameters<typeof runAction>[2]>} deps
+ * @param {import('../_shared/types.d.ts').PluginPaths} paths
+ * @returns {Promise<import('../_shared/types.d.ts').PluginActionResult>}
+ */
+async function executeAction(action, args, deps, paths) {
   const fetchFn = typeof deps?.fetchFn === 'function' ? deps.fetchFn : undefined;
   const nowFn = typeof deps?.nowFn === 'function' ? deps.nowFn : Date.now;
   const locatePollDelayMs = typeof deps?.locatePollDelayMs === 'number' && Number.isFinite(deps.locatePollDelayMs)
@@ -1054,6 +1091,7 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
         }, { mode: 0o600 }));
         devices = enriched.entries.map(e => sanitizeDeviceForOutput(e.device, config.places));
       } catch (pullErr) {
+        if (session.fmipRecovery) saveSession(paths.sessionPath, session);
         logAppleError(paths.pluginDataDir, 'auth-login-devices', pullErr, [paths.pluginDataDir, paths.homeDir], nowFn());
       }
       return {
@@ -1061,7 +1099,7 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
         notify: true,
         title: '✅ Apple ID 登录成功',
         message: `已通过信任票据免码登录 ${auth.appleId}（${region === 'cn' ? '国区' : '国际区'}），共发现 ${devices.length} 台设备。`,
-        data: { ...auth, requires2fa: false, fetchedAt, devices, geoConfigured },
+        data: { ...buildPublicAuthSummary(session, config), requires2fa: false, fetchedAt, devices, geoConfigured },
       };
     } catch (err) {
       logAppleError(paths.pluginDataDir, 'auth-login', err, [paths.pluginDataDir, paths.homeDir], nowFn());
@@ -1128,6 +1166,7 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
         const phoneId = clampInt(args.phoneId, 1, 999);
         await verify2faCode({ session, code, mode, phoneId, fetchFn, signal, nowFn });
       }
+      session.fmipRecovery = undefined;
       await withFileLock(paths.sessionPath, () => saveSession(paths.sessionPath, session));
       const auth = buildPublicAuthSummary(session, config);
 
@@ -1160,6 +1199,7 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
         }, { mode: 0o600 }));
         devices = enriched.entries.map(e => sanitizeDeviceForOutput(e.device, config.places));
       } catch (pullErr) {
+        if (session.fmipRecovery) saveSession(paths.sessionPath, session);
         logAppleError(paths.pluginDataDir, 'auth-verify-devices', pullErr, [paths.pluginDataDir, paths.homeDir], nowFn());
       }
       return {
@@ -1169,7 +1209,7 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
         message: bypass2fa
           ? `已使用单因素查找直通通道绑定 ${auth.appleId}，共发现 ${devices.length} 台设备（仅限查找/电量/响铃，不含长期信任票据）。`
           : `已完成 ${auth.appleId} 长期受信任会话绑定，共发现 ${devices.length} 台设备。`,
-        data: { ...auth, fetchedAt, devices, geoConfigured },
+        data: { ...buildPublicAuthSummary(session, config), fetchedAt, devices, geoConfigured },
       };
     } catch (err) {
       logAppleError(paths.pluginDataDir, 'auth-verify', err, [paths.pluginDataDir, paths.homeDir], nowFn());
@@ -1292,7 +1332,11 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
     const cacheAgeSec = fetchedAt ? Math.max(0, Math.round((nowFn() - fetchedAt) / 1000)) : null;
 
     let msg;
-    if (auth.authState === 'authenticated') {
+    if (auth.findMyState === 'recovering') {
+      msg = '查找服务正在自动恢复，下方为上次缓存。';
+    } else if (auth.findMyState === 'needs_login') {
+      msg = '查找服务多次授权失败，请重新登录。';
+    } else if (auth.authState === 'authenticated') {
       msg = devices.length > 0
         ? `已绑定 ${auth.appleId}（${auth.region === 'cn' ? '国区' : '国际区'}），缓存 ${devices.length} 台设备：\n${formatDevicesSummaryText(devices)}`
         : `已绑定 ${auth.appleId}（${auth.region === 'cn' ? '国区' : '国际区'}），暂无设备缓存，请执行 devices 拉取。`;
@@ -1567,9 +1611,9 @@ export async function runAction(action = 'status', rawArgs = {}, rawDeps = {}) {
     });
     if (!res.ok) {
       return {
-        ok: false,
-        notify: true,
-        title: '🍎 Apple 设备巡检需重新登录',
+        ok: res.errorCode === 'FMIP_RECOVERING',
+        notify: res.errorCode === 'AUTH_EXPIRED',
+        title: res.errorCode === 'AUTH_EXPIRED' ? '🍎 Apple 设备巡检需重新登录' : 'Apple 设备巡检暂未完成',
         message: res.message || 'Apple ID 会话不可用，请重新授权。',
         data: { ...res.auth, errorCode: res.errorCode },
       };

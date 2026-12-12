@@ -1,0 +1,16 @@
+[Unit]
+Description=F.R.I.D.A.Y. Apple Find My passive session maintenance
+
+[Service]
+Type=simple
+WorkingDirectory=%h/project/Friday
+EnvironmentFile=-%h/.config/friday/friday.env
+ExecStart=/usr/bin/node %h/project/Friday/scripts/apple-keepalive.mjs
+Restart=always
+RestartSec=10
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
