@@ -17,6 +17,7 @@ import {
   FilmIcon,
   HardDriveIcon,
   LightbulbIcon,
+  PauseIcon,
   PlayIcon,
   PlusIcon,
   RadioIcon,
@@ -423,6 +424,8 @@ export default function CameraSurface() {
   const [recBucket, setRecBucket] = useState<'raw' | 'saved'>('raw');
   const requestId = useRef(0);
   const seekOffset = useRef(0);
+  const [pauseAfterSeek, setPauseAfterSeek] = useState(false);
+  const playbackArea = useRef<HTMLDivElement>(null);
   const [jumpTime, setJumpTime] = useState('');
   const [recDate, setRecDate] = useState('');
   const [recItems, setRecItems] = useState<RecordingItemView[]>([]);
@@ -644,6 +647,7 @@ export default function CameraSurface() {
         setActiveRec(null);
         setJumpTime('');
         seekOffset.current = 0;
+        setPauseAfterSeek(false);
       }
       setBusyAction('recordings');
       try {
@@ -1415,7 +1419,8 @@ export default function CameraSurface() {
     }
   }, [playbackRate, activeRecSrc]);
 
-  const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0) => {
+  const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0, stayPaused = false) => {
+    setPauseAfterSeek(stayPaused);
     setElapsed(offset);
     setPreview(null);
     seekOffset.current = offset;
@@ -1443,7 +1448,7 @@ export default function CameraSurface() {
       video.currentTime = hit.offset;
       setElapsed(hit.offset);
     } else {
-      selectRecording(hit.clip, true, hit.offset);
+      selectRecording(hit.clip, true, hit.offset, video?.paused && !video.ended);
     }
   };
 
@@ -1461,6 +1466,32 @@ export default function CameraSurface() {
     const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
     el.currentTime = Math.max(0, Math.min(maxDur, el.currentTime + deltaSec));
   };
+
+  useEffect(() => {
+    if (tab === 'recordings') playbackArea.current?.focus({ preventScroll: true });
+  }, [tab]);
+
+  useEffect(() => {
+    if (tab !== 'recordings' || !activeRec) return;
+    const handlePlaybackKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || (target !== document.body && !playbackArea.current?.contains(target))) return;
+      if (target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="dialog"]')) return;
+      const toggle = event.key === ' ' || event.key === 'Enter';
+      if (!toggle && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      // Preserve normal activation for buttons reached with Tab.
+      if (toggle && target.closest('button, a, [role="button"]')) return;
+      event.preventDefault();
+      if (toggle) {
+        if (!event.repeat) togglePlayback();
+      } else {
+        seekRecordingBy(event.key === 'ArrowLeft' ? -10 : 10);
+      }
+    };
+    document.addEventListener('keydown', handlePlaybackKey);
+    return () => document.removeEventListener('keydown', handlePlaybackKey);
+  }, [tab, activeRec, seekRecordingBy]);
 
   if (loading && !data) {
     return (
@@ -1969,10 +2000,22 @@ export default function CameraSurface() {
       )}
 
       {tab === 'recordings' && (
-        <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden">
+        <div
+          ref={playbackArea}
+          tabIndex={-1}
+          className="grid min-h-0 flex-1 gap-3 outline-none lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden"
+          onClick={event => {
+            if (event.detail > 0 && event.target instanceof Element && event.target.closest('button, video')) {
+              playerPanel.current?.focus({ preventScroll: true });
+            }
+          }}
+        >
           {/* Left recording player + timeline strip */}
           <div
             ref={playerPanel}
+            tabIndex={-1}
+            aria-label="录像播放器"
+            aria-keyshortcuts="ArrowLeft ArrowRight Space Enter"
             onPointerMove={fullscreen ? revealControls : undefined}
             onPointerDown={fullscreen ? revealControls : undefined}
             onKeyDown={fullscreen ? revealControls : undefined}
@@ -2077,7 +2120,7 @@ export default function CameraSurface() {
                     onPlay={() => setPaused(false)}
                     onPause={() => setPaused(true)}
                     onTimeUpdate={e => setElapsed(Math.floor(e.currentTarget.currentTime))}
-                    autoPlay
+                    autoPlay={!pauseAfterSeek}
                     playsInline
                     onLoadStart={() => {
                       setRecStatus('loading');
@@ -2101,6 +2144,16 @@ export default function CameraSurface() {
                     }}
                     className={fullscreen && !fitFrame ? 'h-full w-full object-cover' : 'h-full w-full object-contain'}
                   />
+                  {paused && recStatus === 'playing' && (
+                    <button
+                      type="button"
+                      aria-label="已暂停，点击继续播放"
+                      onClick={togglePlayback}
+                      className="absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-white/30 bg-black/60 text-white shadow-lg hover:bg-black/80 focus-visible:ring-2 focus-visible:ring-white"
+                    >
+                      <PauseIcon className="size-8 fill-current" />
+                    </button>
+                  )}
                   {recStatus === 'loading' && (
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
                       <div className="inline-flex items-center gap-2 rounded-lg bg-black/75 px-3 py-1.5 text-xs text-white">

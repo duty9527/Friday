@@ -268,7 +268,7 @@ export function PluginHub() {
   const detailSpecs = detailPlugin ? getPluginSpecs(detailPlugin) : [];
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden md:flex-row">
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden md:flex-row [&_button]:select-none [&_[role=button]]:select-none">
       {/* Left Collapsible Sidebar */}
       <aside
         className={`shrink-0 rounded-xl border bg-muted/20 p-2 flex flex-col justify-between gap-2 transition-[width] max-md:max-h-36 md:h-full md:min-h-0 md:overflow-hidden ${
