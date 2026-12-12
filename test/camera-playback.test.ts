@@ -23,3 +23,15 @@ test('a full day has one continuous period and every minute is addressable', () 
   assert.equal(playbackPeriods(items, 60).length, 1);
   for (let i = 0; i < 1440; i++) assert.equal(locateRecording(items, i * 60, 60)?.clip, items[1439 - i]);
 });
+
+test('17:00 through 17:20 is one row, removing 17:09 splits it into two exact file lists', () => {
+  const items = Array.from({ length: 20 }, (_, i) => clip(`17-${String(i).padStart(2, '0')}-00`)).reverse();
+  const periods = playbackPeriods(items, 60);
+  assert.equal(periods.length, 1);
+  assert.deepEqual(periods[0]?.clips, [...items].reverse());
+  assert.equal(periods[0]?.end, 17 * 3600 + 1200);
+  const split = playbackPeriods(items.filter(item => item.filename !== '17-09-00.mp4'), 60);
+  assert.deepEqual(split.map(p => p.clips.length), [10, 9]);
+  assert.equal(split[0]?.first.filename, '17-10-00.mp4');
+  assert.equal(split[1]?.last.filename, '17-08-00.mp4');
+});

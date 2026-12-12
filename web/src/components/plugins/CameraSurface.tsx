@@ -430,7 +430,7 @@ export default function CameraSurface() {
   const [recBucket, setRecBucket] = useState<'raw' | 'saved'>('raw');
   const requestId = useRef(0);
   const seekOffset = useRef(0);
-  const [pauseAfterSeek, setPauseAfterSeek] = useState(false);
+  const playOnReady = useRef(true);
   const playbackArea = useRef<HTMLDivElement>(null);
   const [jumpTime, setJumpTime] = useState('');
   const [recDate, setRecDate] = useState('');
@@ -470,6 +470,7 @@ export default function CameraSurface() {
       window.clearTimeout(hideControlsTimer.current);
     };
   }, []);
+  const [rawDeletion, setRawDeletion] = useState<{ files: RecordingItemView[]; description: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
   const recVideoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -654,7 +655,7 @@ export default function CameraSurface() {
         setActiveRec(null);
         setJumpTime('');
         seekOffset.current = 0;
-        setPauseAfterSeek(false);
+        playOnReady.current = true;
       }
       setBusyAction('recordings');
       try {
@@ -670,9 +671,13 @@ export default function CameraSurface() {
           if (bucket === 'raw' && !date) setRecDate(res.data.dates[0] ?? '');
           setRecItems(items);
           setData(prev => prev ? { ...prev, recordings: { ...prev.recordings, dates: res.data!.dates } } : prev);
+          if (!activeRec || !items.some(i => i.relPath === activeRec.relPath && i.bucket === activeRec.bucket)) {
+            playOnReady.current = true;
+          }
           setActiveRec(prev => {
             if (prev && res.data!.items.some(i => i.relPath === prev.relPath && i.bucket === prev.bucket)) {
-              return res.data!.items.find(i => i.relPath === prev.relPath && i.bucket === prev.bucket) ?? null;
+              const match = items.find(i => i.relPath === prev.relPath && i.bucket === prev.bucket)!;
+              return prev.recordingActive ? match : { ...match, playUrl: prev.playUrl };
             }
             return playbackPeriods(items, data?.config.segmentSeconds ?? 60)[0]?.first ?? null;
           });
@@ -685,7 +690,7 @@ export default function CameraSurface() {
         if (mountedRef.current && id === requestId.current) setBusyAction('');
       }
     },
-    [callCamera, data?.selectedCamera?.id, selectedCamId, data?.config.segmentSeconds, recBucket, recDate],
+    [callCamera, data?.selectedCamera?.id, selectedCamId, data?.config.segmentSeconds, recBucket, recDate, activeRec],
   );
 
   const recordingDates = data?.recordings.dates ?? [];
@@ -1437,7 +1442,7 @@ export default function CameraSurface() {
   }, [playbackRate, activeRecSrc]);
 
   const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0, stayPaused = false) => {
-    setPauseAfterSeek(stayPaused);
+    playOnReady.current = !stayPaused;
     setElapsed(offset);
     setPreview(null);
     seekOffset.current = offset;
@@ -1448,7 +1453,52 @@ export default function CameraSurface() {
     }
   }, [activeRec]);
 
+  const requestRawDeletion = (clips: RecordingItemView[]) => {
+    const cutoff = Date.now() - 120_000;
+    const files = clips.filter(clip => !clip.recordingActive && clip.mtimeMs < cutoff);
+    const first = files[0];
+    const last = files.at(-1);
+    if (!first || !last) {
+      notify('err', '录制中或刚结束的片段受保护，请两分钟后刷新再试');
+      return;
+    }
+    const from = playbackClock(startSecond(first));
+    const to = playbackClock(startSecond(last) + (last.durationSec ?? segmentSeconds));
+    const bytes = files.reduce((sum, clip) => sum + clip.sizeBytes, 0);
+    const skipped = clips.length - files.length;
+    setRawDeletion({
+      files,
+      description: `${first.date} ${from} – ${to}，共 ${files.length} 个片段（${formatBytes(bytes)}）。` +
+        (skipped ? `保留正在录制或刚结束的 ${skipped} 个片段。` : '') +
+        '删除后无法恢复，已收藏的副本不受影响。',
+    });
+  };
+
+  const deleteRaw = async () => {
+    if (!rawDeletion || busyAction) return;
+    const { files } = rawDeletion;
+    const first = files[0]!;
+    setBusyAction('delete-raw');
+    try {
+      const res = await callCamera('delete-raw', {
+        cameraId: first.cameraId, date: first.date, confirm: true,
+        files: files.map(item => [item.filename, item.sizeBytes, item.mtimeMs]),
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) {
+        setRawDeletion(null);
+        await loadRecordings('raw', first.date, first.cameraId);
+        void loadDashboard(false, false);
+      }
+    }
+  };
+
   const handleRefreshActiveRecording = () => {
+    playOnReady.current = true;
     setRecPlayNonce(n => n + 1);
     setRecStatus('loading');
     void loadRecordings(recBucket, recDate);
@@ -1475,6 +1525,7 @@ export default function CameraSurface() {
   const togglePlayback = () => {
     const video = recVideoRef.current;
     if (!video) return;
+    playOnReady.current = false;
     if (video.paused) void video.play().catch(() => setPaused(true));
     else video.pause();
   };
@@ -1488,7 +1539,10 @@ export default function CameraSurface() {
   };
 
   useEffect(() => {
-    if (tab === 'recordings') playbackArea.current?.focus({ preventScroll: true });
+    if (tab === 'recordings') {
+      playOnReady.current = true;
+      playbackArea.current?.focus({ preventScroll: true });
+    }
   }, [tab]);
 
   const handlePlaybackKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -2101,6 +2155,14 @@ export default function CameraSurface() {
                     <DownloadIcon className="size-3.5" />
                     <span>{activeRec.bucket === 'raw' ? '下载当前片段' : '下载原片'}</span>
                   </a>
+                  {activeRec.bucket === 'raw' && (
+                    <Button size="xs" variant="ghost" disabled={Boolean(busyAction) || activeRec.recordingActive}
+                      className="text-muted-foreground hover:text-destructive"
+                      onClick={() => requestRawDeletion([activeRec])}>
+                      <Trash2Icon className="size-3.5" />
+                      删除当前片段
+                    </Button>
+                  )}
                   {activeRec.bucket === 'raw' ? (
                     <Button
                       type="button"
@@ -2138,7 +2200,7 @@ export default function CameraSurface() {
                     onPlay={() => setPaused(false)}
                     onPause={() => setPaused(true)}
                     onTimeUpdate={e => setElapsed(Math.floor(e.currentTarget.currentTime))}
-                    autoPlay={!pauseAfterSeek}
+                    preload="auto"
                     playsInline
                     onLoadStart={() => {
                       setRecStatus('loading');
@@ -2158,7 +2220,26 @@ export default function CameraSurface() {
                         seekOffset.current = 0;
                       }
                     }}
-                    onCanPlay={() => setRecStatus('playing')}
+                    onCanPlay={event => {
+                      setRecStatus('playing');
+                      const video = event.currentTarget;
+                      // Consume once per source: buffering must not undo a manual pause.
+                      if (!playOnReady.current) return;
+                      playOnReady.current = false;
+                      const source = video.currentSrc;
+                      void video.play().catch(async error => {
+                        if (video !== recVideoRef.current || video.currentSrc !== source || error.name === 'AbortError') return;
+                        if (error.name === 'NotAllowedError' && !video.muted) {
+                          video.muted = true;
+                          setMuted(true);
+                          try {
+                            await video.play();
+                            return;
+                          } catch { /* Show the manual control if muted playback is also blocked. */ }
+                        }
+                        if (video === recVideoRef.current && video.currentSrc === source) setPaused(video.paused);
+                      });
+                    }}
                     onPlaying={() => setRecStatus('playing')}
                     onError={() => setRecStatus('error')}
                     onEnded={() => {
@@ -2410,19 +2491,27 @@ export default function CameraSurface() {
                       {periods.length} 个时段 · 当日留存 {formatBytes(dayBytes)}
                     </div>
                   )}
-                  {periods.map(({ first, last, start, end }, index) => {
+                  {periods.map(({ first, last, clips, start, end }, index) => {
                     const saved = first.bucket === 'saved';
                     const title = saved ? formatSegmentRange(first, segmentSeconds).title
                       : `${formatClockMin(Math.floor(start / 60))} – ${last.recordingActive ? '现在' : formatClockMin(end / 60)}`;
                     return (
-                      <Button key={first.relPath} type="button" variant={index === periodIndex ? 'secondary' : 'ghost'}
-                        className="w-full justify-between gap-2 tabular-nums" onClick={() => selectRecording(first)}>
-                        <PlayIcon className="size-3 shrink-0 text-primary" />
-                        <span className="flex-1 truncate text-left">{title}</span>
-                        <span className="text-xs text-muted-foreground">
-                          {saved ? formatBytes(first.sizeBytes) : `${Math.max(1, Math.round((end - start) / 60))} 分钟`}
-                        </span>
-                      </Button>
+                      <div key={first.relPath} className={`flex items-center rounded-lg ${index === periodIndex ? 'bg-secondary' : 'hover:bg-muted/60'}`}>
+                        <Button type="button" variant="ghost" className="min-w-0 flex-1 justify-between gap-2 px-2 tabular-nums"
+                          onClick={() => selectRecording(first)}>
+                          <PlayIcon className="size-3 shrink-0 text-primary" />
+                          <span className="flex-1 truncate text-left">{title}</span>
+                          <span className="text-xs text-muted-foreground">
+                            {saved ? formatBytes(first.sizeBytes) : `${Math.max(1, Math.round((end - start) / 60))} 分钟`}
+                          </span>
+                        </Button>
+                        <Button type="button" size="icon-sm" variant="ghost" disabled={Boolean(busyAction)}
+                          className="mr-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                          aria-label={`删除${saved ? '收藏' : '时段'} ${title}`} title={saved ? '删除收藏' : '删除此时段'}
+                          onClick={() => saved ? setDeleteTarget(first) : requestRawDeletion(clips)}>
+                          <Trash2Icon className="size-3.5" />
+                        </Button>
+                      </div>
                     );
                   })}
                 </div>
@@ -3090,6 +3179,14 @@ export default function CameraSurface() {
         </div>
       )}
 
+      <ConfirmActionDialog
+        open={Boolean(rawDeletion)}
+        onOpenChange={open => { if (!open && busyAction !== 'delete-raw') setRawDeletion(null); }}
+        title={rawDeletion?.files.length === 1 ? '永久删除这个片段？' : '永久删除这个时段的原片？'}
+        description={rawDeletion?.description ?? ''}
+        busy={busyAction === 'delete-raw'}
+        onConfirm={deleteRaw}
+      />
       <ConfirmActionDialog
         open={Boolean(deleteTarget)}
         onOpenChange={open => {

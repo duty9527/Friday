@@ -276,6 +276,53 @@ export function deleteRawRecordingSegment(storageDir, cameraId, relPath, options
 }
 
 /**
+ * Delete only the exact files confirmed in the player. Validate the entire
+ * snapshot before touching disk, then clean the label index in one write.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {string} date
+ * @param {unknown} files
+ * @param {number} nowMs
+ */
+export function deleteConfirmedRecordings(storageDir, cameraId, date, files, nowMs) {
+  if (!CAM_ID_RE.test(cameraId) || !DATE_DIR_RE.test(date) ||
+      !Array.isArray(files) || !files.length || files.length > 2000) {
+    throw new Error('请选择同一天的录像片段');
+  }
+  let dir = storageDir;
+  for (const part of [cameraId, 'raw', date]) {
+    dir = join(dir, part);
+    if (!lstatSync(dir).isDirectory()) throw new Error('录像目录无效');
+  }
+  const names = new Set();
+  const targets = files.map(file => {
+    if (!Array.isArray(file) || file.length !== 3 || typeof file[0] !== 'string' ||
+        !RAW_FILE_RE.test(file[0]) || names.has(file[0])) throw new Error('录像文件名无效或重复');
+    const [filename, size, mtime] = file;
+    names.add(filename);
+    const path = join(dir, filename);
+    const st = lstatSync(path);
+    if (!st.isFile() || st.size !== size || st.mtimeMs !== mtime || nowMs - st.mtimeMs <= 120_000) {
+      throw new Error('录像仍在写入或已变化，请刷新后重试');
+    }
+    return { path, relPath: date + '/' + filename, size };
+  });
+  const deleted = [];
+  let freedBytes = 0;
+  for (const target of targets) {
+    try {
+      unlinkSync(target.path);
+      deleted.push(target.relPath);
+      freedBytes += target.size;
+    } catch {
+      break;
+    }
+  }
+  if (deleted.length) removeSegmentLabels(storageDir, cameraId, deleted);
+  return { deletedCount: deleted.length, requestedCount: targets.length, freedBytes };
+}
+
+/**
  * Scan raw/ and saved/ recordings for one camera.
  * @param {string} storageDir
  * @param {string} cameraId

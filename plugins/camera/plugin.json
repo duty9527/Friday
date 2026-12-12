@@ -24,6 +24,7 @@
     "greeter",
     "recordings",
     "archive",
+    "delete-raw",
     "delete-saved",
     "clip",
     "ntp-sync",
@@ -139,6 +140,12 @@
       "name": "archive",
       "label": "锁定归档原片",
       "description": "将指定 raw 分片（relPath）无损复制到 saved/ 目录永久保留，避免被自动循环配额清理。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "delete-raw",
+      "label": "删除已确认的录像原片",
+      "description": "需用户明确确认，按摄像头、日期和文件清单删除已结束的原片，不影响收藏。",
       "defaultArgs": {}
     },
     {

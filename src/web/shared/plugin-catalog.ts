@@ -84,6 +84,7 @@ const INTERNAL_ACTION_NAMES: ReadonlySet<string> = new Set([
   'delete-track',
   'search-online',
   'archive',
+  'delete-raw',
   'delete-saved',
 ]);
 
@@ -171,6 +172,7 @@ const ACTION_FALLBACK_LABELS: Record<string, string> = {
   presets: '预置位管理',
   recordings: '原片录像',
   archive: '锁定归档',
+  'delete-raw': '删除原片',
   'delete-saved': '删除归档',
   clip: '截取短片',
   'ntp-sync': '本地校时',

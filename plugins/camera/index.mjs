@@ -38,6 +38,7 @@ import {
   archiveRecording,
   CAM_ID_RE,
   DATE_DIR_RE,
+  deleteConfirmedRecordings,
   deleteRawRecordingSegment,
   deleteSavedRecording,
   extractClipFromRecording,
@@ -110,6 +111,7 @@ export const ACTIONS = [
   'greeter',
   'recordings',
   'archive',
+  'delete-raw',
   'delete-saved',
   'clip',
   'ntp-sync',
@@ -1631,6 +1633,17 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       const label = String(args?.label ?? '').trim();
       const archived = archiveRecording(cfg.storageDir, cam.id, relPath, label);
       return success('已锁定归档', `原片已永久保存到 saved/${archived.filename}`, archived);
+    }
+
+    if (action === 'delete-raw') {
+      if (args.cameraId !== cam.id || args.confirm !== true || typeof args.date !== 'string') {
+        return failure('未删除录像', '请确认摄像头、日期和待删除文件');
+      }
+      const result = deleteConfirmedRecordings(cfg.storageDir, cam.id, args.date, args.files, nowMs);
+      if (result.deletedCount !== result.requestedCount) {
+        return failure('部分录像未删除', `已删除 ${result.deletedCount}/${result.requestedCount} 个片段，请刷新确认`, result);
+      }
+      return success('原片已删除', `已删除 ${result.deletedCount} 个片段，释放 ${(result.freedBytes / 1024 ** 2).toFixed(1)} MB`, result);
     }
 
     if (action === 'delete-saved') {

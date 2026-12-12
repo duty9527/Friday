@@ -12,7 +12,7 @@ export function startSecond(clip: Clip) {
 
 // API order is newest first. Allow for keyframe alignment and filesystem timestamp jitter.
 export function playbackPeriods<T extends Clip>(clips: T[], fallback: number) {
-  const periods: { first: T; last: T; start: number; end: number }[] = [];
+  const periods: { first: T; last: T; clips: T[]; start: number; end: number }[] = [];
   for (const clip of [...clips].reverse()) {
     const start = clip.bucket === 'raw' ? startSecond(clip) : 0;
     const end = start + (clip.durationSec ?? fallback);
@@ -20,9 +20,10 @@ export function playbackPeriods<T extends Clip>(clips: T[], fallback: number) {
     if (previous && clip.bucket === 'raw' && previous.last.bucket === 'raw' &&
         previous.last.date === clip.date && start <= previous.end + 5) {
       previous.last = clip;
+      previous.clips.push(clip);
       previous.end = Math.max(previous.end, end);
     } else {
-      periods.push({ first: clip, last: clip, start, end });
+      periods.push({ first: clip, last: clip, clips: [clip], start, end });
     }
   }
   return periods.reverse();
