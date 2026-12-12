@@ -1,3 +1,4 @@
+import { locateRecording, playbackPeriods, startSecond } from '@friday/web/shared/camera-playback.js';
 import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/auth-http.js';
 import { errorText } from '@friday/web/shared/format.js';
 import {
@@ -66,6 +67,7 @@ interface RecordingItemView {
   sizeBytes: number;
   mtimeMs: number;
   recordingActive: boolean;
+  durationSec?: number;
   personLabel?: 'person' | 'empty' | 'unknown';
   personScore?: number | null;
   personCount?: number | null;
@@ -279,6 +281,7 @@ interface CameraDashboardPayload {
     savedBytes: number;
     totalBytes: number;
     maxBytes: number;
+    estimatedDays?: number | null;
     maxStorageGb: number;
     minFreeGb: number;
     fsFreeBytes: number | null;
@@ -349,7 +352,7 @@ function formatSegmentRange(
     const startMin = parseSegmentStartMinutes(item.filename);
     if (startMin !== null) {
       const startClock = formatClockMin(Math.floor(startMin));
-      const endMin = Math.floor(startMin) + Math.max(1, Math.round(segmentSeconds / 60));
+      const endMin = Math.floor(startMin) + Math.max(1, Math.round((item.durationSec ?? segmentSeconds) / 60));
       const title = item.recordingActive
         ? `${startClock} – 现在`
         : `${startClock} – ${formatClockMin(endMin)}`;
@@ -388,30 +391,6 @@ function formatDateChip(dateStr: string): string {
   return dateStr.slice(5);
 }
 
-function buildTimelineSlots(
-  items: RecordingItemView[],
-  segmentSeconds: number,
-): Array<RecordingItemView | null> {
-  const slots: Array<RecordingItemView | null> = Array.from({ length: 144 }, () => null);
-  const segMin = Math.max(10, Math.round(segmentSeconds / 60));
-  // Iterate oldest -> newest so newer/recordingActive segment takes precedence on overlap
-  const ordered = [...items].reverse();
-  for (const item of ordered) {
-    if (item.bucket !== 'raw') continue;
-    const startMin = parseSegmentStartMinutes(item.filename);
-    if (startMin === null) continue;
-    const startSlot = Math.max(0, Math.min(143, Math.floor(startMin / 10)));
-    const endSlot = Math.max(
-      startSlot,
-      Math.min(143, Math.floor((startMin + segMin - 0.001) / 10)),
-    );
-    for (let s = startSlot; s <= endSlot; s += 1) {
-      slots[s] = item;
-    }
-  }
-  return slots;
-}
-
 export default function CameraSurface() {
   const { api, token } = useFriday();
 
@@ -436,7 +415,9 @@ export default function CameraSurface() {
 
   // Recordings state
   const [recBucket, setRecBucket] = useState<'raw' | 'saved'>('raw');
-  const [personFilter, setPersonFilter] = useState<'all' | 'person' | 'empty' | 'unknown'>('all');
+  const requestId = useRef(0);
+  const seekOffset = useRef(0);
+  const [jumpTime, setJumpTime] = useState('');
   const [recDate, setRecDate] = useState('');
   const [recItems, setRecItems] = useState<RecordingItemView[]>([]);
   const [activeRec, setActiveRec] = useState<RecordingItemView | null>(null);
@@ -451,7 +432,7 @@ export default function CameraSurface() {
   const [cfgStorageDir, setCfgStorageDir] = useState('/mnt/data/camera');
   const [cfgMaxGb, setCfgMaxGb] = useState('75');
   const [cfgMinFreeGb, setCfgMinFreeGb] = useState('10');
-  const [cfgSegMin, setCfgSegMin] = useState('10');
+  const [cfgSegMin, setCfgSegMin] = useState('1');
   const [cfgVisionModel, setCfgVisionModel] = useState('gemini-3.8-flash');
   const [camFormId, setCamFormId] = useState('living-room');
   const [camFormName, setCamFormName] = useState('客厅摄像头');
@@ -529,7 +510,7 @@ export default function CameraSurface() {
         setCfgStorageDir(d.config.storageDir || '/mnt/data/camera');
         setCfgMaxGb(String(d.config.maxStorageGb ?? 75));
         setCfgMinFreeGb(String(d.config.minFreeGb ?? 10));
-        setCfgSegMin(String(Math.max(1, Math.round((d.config.segmentSeconds ?? 600) / 60))));
+        setCfgSegMin(String(Math.max(1, Math.round((d.config.segmentSeconds ?? 60) / 60))));
         setCfgVisionModel(d.config.visionModel || 'gemini-3.8-flash');
         if (d.selectedCamera) {
           setCamFormId(d.selectedCamera.id);
@@ -598,8 +579,6 @@ export default function CameraSurface() {
           return;
         }
         applyDashboard(res.data, syncForm);
-        const initialRecs = recBucket === 'saved' ? res.data.recordings.saved : res.data.recordings.raw;
-        setRecItems(initialRecs);
         if (!recDate && res.data.recordings.dates.length > 0) {
           setRecDate(res.data.recordings.dates[0]!);
         }
@@ -624,38 +603,52 @@ export default function CameraSurface() {
     async (bucket: 'raw' | 'saved', date: string, camId?: string) => {
       const targetCam = camId || selectedCamId || data?.selectedCamera?.id;
       if (!targetCam) return;
+      const id = ++requestId.current;
+      if (bucket !== recBucket || (bucket === 'raw' && date !== recDate)) {
+        setRecItems([]);
+        setActiveRec(null);
+        setJumpTime('');
+        seekOffset.current = 0;
+      }
       setBusyAction('recordings');
       try {
         const res = await callCamera<{ items: RecordingItemView[]; dates: string[] }>('recordings', {
           cameraId: targetCam,
           bucket,
-          ...(bucket === 'raw' && date ? { date } : {}),
-          limit: 200,
+          ...(bucket === 'raw' ? (date ? { date } : { latestDay: true }) : {}),
+          limit: 2000,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || id !== requestId.current) return;
         if (res.ok && res.data) {
-          setRecItems(res.data.items);
+          const items = res.data.items;
+          if (bucket === 'raw' && !date) setRecDate(res.data.dates[0] ?? '');
+          setRecItems(items);
+          setData(prev => prev ? { ...prev, recordings: { ...prev.recordings, dates: res.data!.dates } } : prev);
           setActiveRec(prev => {
             if (prev && res.data!.items.some(i => i.relPath === prev.relPath && i.bucket === prev.bucket)) {
               return res.data!.items.find(i => i.relPath === prev.relPath && i.bucket === prev.bucket) ?? null;
             }
-            return res.data!.items[0] ?? null;
+            return playbackPeriods(items, data?.config.segmentSeconds ?? 60)[0]?.first ?? null;
           });
         } else {
           notify('err', res.message || '加载录像列表失败');
         }
       } catch (err) {
-        if (mountedRef.current) notify('err', errorText(err));
+        if (mountedRef.current && id === requestId.current) notify('err', errorText(err));
       } finally {
-        if (mountedRef.current) setBusyAction('');
+        if (mountedRef.current && id === requestId.current) setBusyAction('');
       }
     },
-    [callCamera, data?.selectedCamera?.id, selectedCamId],
+    [callCamera, data?.selectedCamera?.id, selectedCamId, data?.config.segmentSeconds, recBucket, recDate],
   );
 
   const handleCameraSwitch = (id: string) => {
+    requestId.current++;
     setSelectedCamId(id);
     setActiveRec(null);
+    setRecItems([]);
+    setRecDate('');
+    if (tab === 'recordings') void loadRecordings(recBucket, '', id);
     void loadDashboard(false, true, id);
   };
 
@@ -838,7 +831,7 @@ export default function CameraSurface() {
         storageDir: cfgStorageDir.trim(),
         maxStorageGb: Number(cfgMaxGb) || 75,
         minFreeGb: Number(cfgMinFreeGb) || 10,
-        segmentSeconds: (Number(cfgSegMin) || 10) * 60,
+        segmentSeconds: (Number(cfgSegMin) || 1) * 60,
         visionModel: cfgVisionModel.trim() || 'gemini-3.8-flash',
       });
       if (!mountedRef.current) return;
@@ -1334,6 +1327,8 @@ export default function CameraSurface() {
   };
 
   const selectedCam = data?.selectedCamera ?? null;
+  const classifier = data?.personClassifier;
+  const classified = (classifier?.classifiedPersonCount ?? 0) + (classifier?.classifiedEmptyCount ?? 0);
   const recorderCamState = selectedCam ? data?.recorder?.cameras?.[selectedCam.id] : undefined;
   const currentLiveSrc = useMemo(() => {
     if (!data?.streamUrls) return '';
@@ -1352,37 +1347,18 @@ export default function CameraSurface() {
     return `${activeRec.playUrl}${sep}_r=${recPlayNonce}`;
   }, [activeRec, recPlayNonce]);
 
-  const segmentSeconds = data?.config.segmentSeconds ?? 600;
+  const segmentSeconds = data?.config.segmentSeconds ?? 60;
   const activeRecMeta = useMemo(
     () => (activeRec ? formatSegmentRange(activeRec, segmentSeconds) : null),
     [activeRec, segmentSeconds],
   );
-  const filteredRecItems = useMemo(() => {
-    if (recBucket !== 'raw' || personFilter === 'all') return recItems;
-    return recItems.filter(item => (item.personLabel ?? 'unknown') === personFilter);
-  }, [personFilter, recBucket, recItems]);
-  const recFilterCounts = useMemo(() => {
-    let person = 0;
-    let empty = 0;
-    let unknown = 0;
-    for (const item of recItems) {
-      const lbl = item.personLabel ?? 'unknown';
-      if (lbl === 'person') person += 1;
-      else if (lbl === 'empty') empty += 1;
-      else unknown += 1;
-    }
-    return { all: recItems.length, person, empty, unknown };
-  }, [recItems]);
-  const timelineSlots = useMemo(
-    () => buildTimelineSlots(recBucket === 'raw' ? recItems : [], segmentSeconds),
-    [recBucket, recItems, segmentSeconds],
-  );
-  const activeRecIndex = useMemo(
-    () => (activeRec ? filteredRecItems.findIndex(i => i.bucket === activeRec.bucket && i.relPath === activeRec.relPath) : -1),
-    [activeRec, filteredRecItems],
-  );
-  const earlierRec = activeRecIndex >= 0 && activeRecIndex + 1 < filteredRecItems.length ? filteredRecItems[activeRecIndex + 1]! : null;
-  const newerRec = activeRecIndex > 0 ? filteredRecItems[activeRecIndex - 1]! : null;
+  const periods = useMemo(() => playbackPeriods(recItems, segmentSeconds), [recItems, segmentSeconds]);
+  const dayBytes = useMemo(() => recItems.reduce((total, item) => total + item.sizeBytes, 0), [recItems]);
+  const activeIndex = activeRec ? recItems.findIndex(i => i.relPath === activeRec.relPath) : -1;
+  const periodIndex = activeRec ? periods.findIndex(p => p.first.relPath <= activeRec.relPath && activeRec.relPath <= p.last.relPath) : -1;
+  const earlierRec = periodIndex >= 0 ? periods[periodIndex + 1]?.first : undefined;
+  const newerRec = periods[periodIndex - 1]?.first;
+  const nextClip = activeIndex > 0 ? recItems[activeIndex - 1] : undefined;
 
   useEffect(() => {
     if (liveMode !== 'snapshot' && currentLiveSrc) {
@@ -1402,7 +1378,8 @@ export default function CameraSurface() {
     }
   }, [playbackRate, activeRecSrc]);
 
-  const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false) => {
+  const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0) => {
+    seekOffset.current = offset;
     setActiveRec(item);
     setRecStatus('loading');
     if (forceRefresh || item.recordingActive || (activeRec?.relPath === item.relPath && activeRec?.bucket === item.bucket)) {
@@ -1514,6 +1491,7 @@ export default function CameraSurface() {
               <HardDriveIcon className="size-3.5" />
               <span>
                 {formatBytes(data.storage.totalBytes)}/{data.storage.maxStorageGb}GB
+                {data.storage.estimatedDays != null && ` · 按配额估算可回看 ${data.storage.estimatedDays.toFixed(1)} 天`}
                 {data.storage.fsFreeBytes !== null ? ` · 余 ${formatBytes(data.storage.fsFreeBytes)}` : ''}
               </span>
             </span>
@@ -1533,7 +1511,10 @@ export default function CameraSurface() {
             size="xs"
             variant="outline"
             disabled={Boolean(busyAction)}
-            onClick={() => void loadDashboard(true, false)}
+            onClick={() => {
+              void loadDashboard(true, false);
+              if (tab === 'recordings') void loadRecordings(recBucket, recDate);
+            }}
           >
             <RefreshCwIcon className={busyAction.startsWith('refresh') ? 'size-3.5 animate-spin' : 'size-3.5'} />
             <span>刷新</span>
@@ -1984,7 +1965,7 @@ export default function CameraSurface() {
                     className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-accent"
                   >
                     <DownloadIcon className="size-3.5" />
-                    <span>下载原片</span>
+                    <span>{activeRec.bucket === 'raw' ? '下载当前片段' : '下载原片'}</span>
                   </a>
                   {activeRec.bucket === 'raw' ? (
                     <Button
@@ -1995,7 +1976,7 @@ export default function CameraSurface() {
                       onClick={() => void handleArchive(activeRec)}
                     >
                       <BookmarkCheckIcon className="size-3.5" />
-                      <span>锁定归档</span>
+                      <span>收藏当前片段</span>
                     </Button>
                   ) : (
                     <Button
@@ -2025,14 +2006,18 @@ export default function CameraSurface() {
                     playsInline
                     onLoadStart={() => setRecStatus('loading')}
                     onLoadedMetadata={() => {
-                      if (recVideoRef.current) recVideoRef.current.playbackRate = playbackRate;
+                      if (recVideoRef.current) {
+                        recVideoRef.current.playbackRate = playbackRate;
+                        if (seekOffset.current) recVideoRef.current.currentTime = seekOffset.current;
+                        seekOffset.current = 0;
+                      }
                     }}
                     onCanPlay={() => setRecStatus('playing')}
                     onPlaying={() => setRecStatus('playing')}
                     onError={() => setRecStatus('error')}
                     onEnded={() => {
-                      if (autoContinue && recBucket === 'raw' && newerRec) {
-                        selectRecording(newerRec);
+                      if (recBucket === 'raw' && nextClip && (autoContinue || activeRec.relPath !== periods[periodIndex]?.last.relPath)) {
+                        selectRecording(nextClip);
                       }
                     }}
                     className="h-full w-full object-contain"
@@ -2070,7 +2055,7 @@ export default function CameraSurface() {
                           className="inline-flex h-7 items-center gap-1 rounded-md border border-white/30 px-2.5 text-xs font-medium text-white hover:bg-white/15"
                         >
                           <DownloadIcon className="size-3.5" />
-                          <span>下载原片</span>
+                          <span>{activeRec.bucket === 'raw' ? '下载当前片段' : '下载原片'}</span>
                         </a>
                       </div>
                     </div>
@@ -2078,7 +2063,7 @@ export default function CameraSurface() {
                 </>
               ) : (
                 <span className="text-sm text-muted-foreground">
-                  {busyAction === 'recordings' ? '正在加载录像分片…' : '暂无可回放的原片分片'}
+                  {busyAction === 'recordings' ? '正在加载录像…' : '暂无录像'}
                 </span>
               )}
             </div>
@@ -2146,61 +2131,12 @@ export default function CameraSurface() {
                         variant={autoContinue ? 'secondary' : 'outline'}
                         onClick={() => setAutoContinue(v => !v)}
                       >
-                        自动连播
+                        跨时段连播
                       </Button>
                     )}
                   </div>
                 </div>
 
-                {recBucket === 'raw' && (
-                  <div className="flex flex-col gap-1">
-                    <div className="flex h-6 w-full items-stretch gap-px rounded-md bg-muted/50 p-0.5">
-                      {timelineSlots.map((slotRec, idx) => {
-                        if (!slotRec) {
-                          return <span key={idx} className="flex-1 rounded-[1px] bg-transparent" />;
-                        }
-                        const isSelected = activeRec?.relPath === slotRec.relPath && activeRec?.bucket === slotRec.bucket;
-                        const range = formatSegmentRange(slotRec, segmentSeconds);
-                        const lbl = slotRec.personLabel ?? 'unknown';
-                        const lblText = slotRec.recordingActive
-                          ? '录制中'
-                          : lbl === 'person'
-                            ? '有人'
-                            : lbl === 'empty'
-                              ? '无人'
-                              : '待分类';
-                        const slotClass = isSelected
-                          ? 'bg-primary'
-                          : slotRec.recordingActive
-                            ? 'bg-rose-500/85 hover:bg-rose-500'
-                            : lbl === 'person'
-                              ? 'bg-emerald-500/75 hover:bg-emerald-500'
-                              : lbl === 'empty'
-                                ? 'bg-muted-foreground/30 hover:bg-muted-foreground/50'
-                                : 'bg-primary/45 hover:bg-primary/75';
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
-                            title={`${range.title} · ${lblText} · ${formatBytes(slotRec.sizeBytes)}`}
-                            aria-label={`${range.title} ${lblText}`}
-                            onClick={() => selectRecording(slotRec, slotRec.recordingActive)}
-                            className={`flex-1 rounded-[1px] transition-colors ${slotClass}`}
-                          />
-                        );
-                      })}
-                    </div>
-                    <div className="flex justify-between text-[10px] text-muted-foreground">
-                      <span>00:00</span>
-                      <span>04:00</span>
-                      <span>08:00</span>
-                      <span>12:00</span>
-                      <span>16:00</span>
-                      <span>20:00</span>
-                      <span>24:00</span>
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>
@@ -2219,7 +2155,7 @@ export default function CameraSurface() {
                     void loadRecordings('raw', recDate);
                   }}
                 >
-                  循环原片 ({data?.storage.rawCount ?? 0})
+                  按时间回看
                 </Button>
                 <Button
                   type="button"
@@ -2231,11 +2167,11 @@ export default function CameraSurface() {
                     void loadRecordings('saved', recDate);
                   }}
                 >
-                  锁定归档 ({data?.storage.savedCount ?? 0})
+                  我的收藏
                 </Button>
               </div>
               {recBucket === 'raw' && data?.recordings.dates && data.recordings.dates.length > 0 && (
-                <div className="flex flex-wrap gap-1">
+                <div className="flex gap-1 overflow-x-auto">
                   {data.recordings.dates.map(d => (
                     <Button
                       key={d}
@@ -2253,80 +2189,41 @@ export default function CameraSurface() {
                 </div>
               )}
               {recBucket === 'raw' && (
-                <div className="flex flex-wrap items-center gap-1">
-                  {([
-                    { id: 'all', label: `全部 (${recFilterCounts.all})` },
-                    { id: 'person', label: `有人 (${recFilterCounts.person})` },
-                    { id: 'empty', label: `无人 (${recFilterCounts.empty})` },
-                    { id: 'unknown', label: `待分类 (${recFilterCounts.unknown})` },
-                  ] as const).map(opt => (
-                    <Button
-                      key={opt.id}
-                      type="button"
-                      size="xs"
-                      variant={personFilter === opt.id ? 'secondary' : 'ghost'}
-                      onClick={() => setPersonFilter(opt.id)}
-                    >
-                      {opt.label}
-                    </Button>
-                  ))}
+                <div className="flex items-center gap-2">
+                  <Input type="time" aria-label="回看时间" value={jumpTime} onChange={e => setJumpTime(e.target.value)} />
+                  <Button size="sm" disabled={!jumpTime || !recItems.length} onClick={() => {
+                    const [h, m] = jumpTime.split(':').map(Number);
+                    const second = h! * 3600 + m! * 60;
+                    const hit = locateRecording(recItems, second, segmentSeconds);
+                    if (!hit) return notify('err', '当天此后没有录像');
+                    if (startSecond(hit.clip) > second + 5) notify('ok', '该时间没有录像，已跳至下一段');
+                    selectRecording(hit.clip, true, hit.offset);
+                  }}>跳转</Button>
                 </div>
               )}
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto p-2">
-              {filteredRecItems.length === 0 ? (
-                <div className="py-8 text-center text-xs text-muted-foreground">当前筛选条件下暂无录像</div>
+              {periods.length === 0 ? (
+                <div className="py-8 text-center text-xs text-muted-foreground">暂无录像</div>
               ) : (
                 <div className="flex flex-col gap-1">
-                  {filteredRecItems.map(item => {
-                    const selected = activeRec?.relPath === item.relPath && activeRec?.bucket === item.bucket;
-                    const range = formatSegmentRange(item, segmentSeconds);
-                    const lbl = item.personLabel ?? 'unknown';
+                  {recBucket === 'raw' && (
+                    <div className="px-2 py-1 text-xs text-muted-foreground">
+                      {periods.length} 个时段 · 当日留存 {formatBytes(dayBytes)}
+                    </div>
+                  )}
+                  {periods.map(({ first, last, start, end }, index) => {
+                    const saved = first.bucket === 'saved';
+                    const title = saved ? formatSegmentRange(first, segmentSeconds).title
+                      : `${formatClockMin(Math.floor(start / 60))} – ${last.recordingActive ? '现在' : formatClockMin(end / 60)}`;
                     return (
-                      <Button
-                        key={`${item.bucket}:${item.relPath}`}
-                        type="button"
-                        variant={selected ? 'secondary' : 'ghost'}
-                        size="xs"
-                        className="h-auto w-full justify-between gap-2 px-2.5 py-2 text-left"
-                        onClick={() => selectRecording(item, item.recordingActive)}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <PlayIcon className="size-3 shrink-0 text-primary" />
-                          <span className="flex min-w-0 flex-col">
-                            <span className="flex items-center gap-1.5">
-                              <span className="truncate font-medium">{range.title}</span>
-                              {item.recordingActive ? (
-                                <Badge variant="default" className="gap-1 px-1 py-0 text-[10px]">
-                                  <span className="size-1.5 animate-pulse rounded-full bg-current" />
-                                  <span>录制中·可回看</span>
-                                </Badge>
-                              ) : item.bucket === 'raw' && lbl === 'person' ? (
-                                <Badge
-                                  variant="default"
-                                  title={item.personScore ? `最高置信度 ${Math.round(item.personScore * 100)}%` : '检测到人物'}
-                                  className="bg-emerald-600 px-1 py-0 text-[10px] text-white"
-                                >
-                                  有人
-                                </Badge>
-                              ) : item.bucket === 'raw' && lbl === 'empty' ? (
-                                <Badge variant="secondary" className="px-1 py-0 text-[10px]">
-                                  无人
-                                </Badge>
-                              ) : item.bucket === 'raw' ? (
-                                <Badge variant="outline" className="px-1 py-0 text-[10px] text-muted-foreground">
-                                  待分类
-                                </Badge>
-                              ) : null}
-                            </span>
-                            <span className="truncate text-[10px] text-muted-foreground">
-                              {item.filename}
-                            </span>
-                          </span>
-                        </span>
-                        <span className="shrink-0 text-[11px] text-muted-foreground">
-                          {formatBytes(item.sizeBytes)}
+                      <Button key={first.relPath} type="button" variant={index === periodIndex ? 'secondary' : 'ghost'}
+                        className="w-full justify-between gap-2 tabular-nums" onClick={() => selectRecording(first)}>
+                        <PlayIcon className="size-3 shrink-0 text-primary" />
+                        <span className="flex-1 truncate text-left">{title}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {saved ? formatBytes(first.sizeBytes) : `${Math.max(1, Math.round((end - start) / 60))} 分钟`}
                         </span>
                       </Button>
                     );
@@ -2871,6 +2768,7 @@ export default function CameraSurface() {
                       有人 {data?.personClassifier?.personCount ?? 0} 片 ({formatBytes(data?.personClassifier?.personBytes)})
                     </Badge>
                     <Badge variant="outline" className="text-[10px]">
+                      {classified > 0 && `累计过滤 ${Math.round(100 * (classifier?.deletedEmptyCount ?? 0) / classified)}% · `}
                       已删无人 {data?.personClassifier?.deletedEmptyCount ?? 0} 片 (省 {formatBytes(data?.personClassifier?.freedEmptyBytes)})
                     </Badge>
                     <Badge variant="secondary" className="text-[10px]">

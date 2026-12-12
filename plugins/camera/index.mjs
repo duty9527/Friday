@@ -86,6 +86,7 @@ import {
   getPersonDetectorModelInfo,
   loadPersonClassifierState,
   normalizePersonClassifierConfig,
+  parseRawRelPathLocalMs,
   recordPersonClassifierEvent,
   runLocalPersonDetection,
   shouldSkipAutoBackfillSegment,
@@ -124,7 +125,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   storageDir: '',
   maxStorageGb: 75,
   minFreeGb: 10,
-  segmentSeconds: 600,
+  segmentSeconds: 60,
   go2rtcUrl: 'http://127.0.0.1:1984',
   go2rtcConfigPath: '',
   visionModel: 'gemini-3.8-flash',
@@ -292,7 +293,7 @@ export function loadCameraConfig(paths) {
     storageDir,
     maxStorageGb: clampInt(raw.maxStorageGb, 1, 20_000) ?? 75,
     minFreeGb: clampInt(raw.minFreeGb, 1, 2_000) ?? 10,
-    segmentSeconds: clampInt(raw.segmentSeconds, 60, 3600) ?? 600,
+    segmentSeconds: clampInt(raw.segmentSeconds, 60, 3600) ?? 60,
     go2rtcUrl,
     go2rtcConfigPath,
     visionModel: String(raw.visionModel || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash',
@@ -879,7 +880,10 @@ export async function analyzeImageWithGemini(params) {
  * @param {number} nowSec
  */
 function signRecordingItems(items, secret, nowSec) {
-  return items.map(seg => {
+  return items.map((seg, index) => {
+    // Estimate on the recorder's local clock so old ten-minute clips keep their range.
+    const start = parseRawRelPathLocalMs(seg.relPath);
+    const elapsed = start === null ? 0 : Math.round((seg.mtimeMs - start) / 1000);
     const scope = `rec:${seg.cameraId}:${seg.bucket}:${seg.relPath}`;
     const basePath = `/media/camera/recording/${seg.cameraId}/${seg.bucket}/${seg.relPath}`;
     return {
@@ -890,7 +894,8 @@ function signRecordingItems(items, secret, nowSec) {
       filename: seg.filename,
       sizeBytes: seg.sizeBytes,
       mtimeMs: seg.mtimeMs,
-      recordingActive: seg.recordingActive,
+      durationSec: elapsed > 0 && elapsed <= 3610 ? elapsed : undefined,
+      recordingActive: index === 0 && seg.recordingActive,
       personLabel: seg.personLabel,
       personScore: seg.personScore,
       personCount: seg.personCount,
@@ -1115,6 +1120,12 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         : null;
 
       const maxBytes = cfg.maxStorageGb * 1024 * 1024 * 1024;
+      // The newest day may be incomplete and quota eviction trims the oldest.
+      const sampleDays = new Set(scan.dates.slice(1, -1).slice(0, 7));
+      const sampleBytes = scan.raw.reduce((sum, seg) => sum + (sampleDays.has(seg.date) ? seg.sizeBytes : 0), 0);
+      const estimatedDays = sampleBytes && overview.rawBytes === scan.rawBytes
+        ? Math.max(0, maxBytes - overview.savedBytes) * sampleDays.size / sampleBytes
+        : null;
       const usedGb = (overview.totalBytes / (1024 ** 3)).toFixed(2);
       const freeGb = overview.fsFreeBytes !== null ? (overview.fsFreeBytes / (1024 ** 3)).toFixed(1) : '?';
 
@@ -1143,6 +1154,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           savedBytes: overview.savedBytes,
           totalBytes: overview.totalBytes,
           maxBytes,
+          estimatedDays,
           maxStorageGb: cfg.maxStorageGb,
           minFreeGb: cfg.minFreeGb,
           fsFreeBytes: overview.fsFreeBytes,
@@ -1580,9 +1592,11 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       const personFilter = personFilterRaw === 'person' || personFilterRaw === 'empty' || personFilterRaw === 'unknown'
         ? personFilterRaw
         : 'all';
-      const limit = clampInt(args?.limit, 1, 500) ?? 100;
+      const latestDay = bucket === 'raw' && args?.latestDay === true && !dateFilter;
+      const limit = clampInt(args?.limit, 1, dateFilter || latestDay ? 2000 : 500) ?? 100;
       const scan = scanCameraRecordings(cfg.storageDir, cam.id, { nowMs, dateFilter, personFilter });
-      const list = bucket === 'saved' ? scan.saved : scan.raw;
+      const list = bucket === 'saved' ? scan.saved
+        : latestDay ? scan.raw.filter(seg => seg.date === scan.dates[0]) : scan.raw;
       return success(
         '录像原片列表',
         `${cam.name} ${bucket === 'saved' ? '锁定归档' : '循环原片'} 共 ${list.length} 个分片`,
