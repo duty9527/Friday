@@ -8,6 +8,7 @@ import {
   ArrowRightIcon,
   ArrowUpIcon,
   BookmarkCheckIcon,
+  CalendarDaysIcon,
   CameraIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -387,7 +388,7 @@ function formatSegmentRange(
   };
 }
 
-function formatDateChip(dateStr: string): string {
+function formatRecordingDate(dateStr: string): string {
   const now = new Date();
   const toKey = (d: Date) =>
     `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -395,7 +396,9 @@ function formatDateChip(dateStr: string): string {
   const yesterday = toKey(new Date(now.getTime() - 86_400_000));
   if (dateStr === today) return `今天 ${dateStr.slice(5)}`;
   if (dateStr === yesterday) return `昨天 ${dateStr.slice(5)}`;
-  return dateStr.slice(5);
+  const date = new Date(dateStr + 'T12:00:00');
+  const day = date.getFullYear() === now.getFullYear() ? dateStr.slice(5) : dateStr;
+  return `${day} 周${'日一二三四五六'[date.getDay()]}`;
 }
 
 export default function CameraSurface() {
@@ -681,6 +684,16 @@ export default function CameraSurface() {
     },
     [callCamera, data?.selectedCamera?.id, selectedCamId, data?.config.segmentSeconds, recBucket, recDate],
   );
+
+  const recordingDates = data?.recordings.dates ?? [];
+  const dateIndex = recordingDates.indexOf(recDate);
+  const olderDate = recordingDates[dateIndex + 1];
+  const newerDate = recordingDates[dateIndex - 1];
+  const changeRecordingDate = (date: string | undefined) => {
+    if (!date || date === recDate) return;
+    setRecDate(date);
+    void loadRecordings('raw', date);
+  };
 
   const handleCameraSwitch = (id: string) => {
     requestId.current++;
@@ -2338,22 +2351,34 @@ export default function CameraSurface() {
                   我的收藏
                 </Button>
               </div>
-              {recBucket === 'raw' && data?.recordings.dates && data.recordings.dates.length > 0 && (
-                <div className="flex gap-1 overflow-x-auto">
-                  {data.recordings.dates.map(d => (
-                    <Button
-                      key={d}
-                      type="button"
-                      size="xs"
-                      variant={recDate === d ? 'secondary' : 'ghost'}
-                      onClick={() => {
-                        setRecDate(d);
-                        void loadRecordings('raw', d);
-                      }}
+              {recBucket === 'raw' && recordingDates.length > 0 && (
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Button type="button" size="icon" variant="outline"
+                    aria-label="上一个录像日期" disabled={!olderDate}
+                    title={olderDate ? formatRecordingDate(olderDate) : '已是最早录像'}
+                    onClick={() => changeRecordingDate(olderDate)}>
+                    <ChevronLeftIcon />
+                  </Button>
+                  <label className="relative flex min-w-0 flex-1 items-center">
+                    <CalendarDaysIcon aria-hidden="true" className="pointer-events-none absolute left-2 size-4 text-muted-foreground" />
+                    <select
+                      aria-label="回看日期"
+                      className="h-9 w-full min-w-0 cursor-pointer rounded-lg border bg-background pl-7 pr-1 text-center text-sm font-medium tabular-nums hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+                      value={recDate}
+                      onChange={event => changeRecordingDate(event.target.value)}
                     >
-                      {formatDateChip(d)}
-                    </Button>
-                  ))}
+                      {dateIndex < 0 && <option value={recDate} disabled>选择录像日期</option>}
+                      {recordingDates.map(date => (
+                        <option key={date} value={date}>{formatRecordingDate(date)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <Button type="button" size="icon" variant="outline"
+                    aria-label="下一个录像日期" disabled={!newerDate}
+                    title={newerDate ? formatRecordingDate(newerDate) : '已是最新录像'}
+                    onClick={() => changeRecordingDate(newerDate)}>
+                    <ChevronRightIcon />
+                  </Button>
                 </div>
               )}
               {recBucket === 'raw' && (
