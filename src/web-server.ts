@@ -1,3 +1,4 @@
+import { library } from './library.js';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -567,6 +568,11 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
         const authorization = incoming.headers.authorization;
         const supplied = Buffer.from(typeof authorization === 'string' ? authorization : '');
         if (supplied.length !== credential.length || !timingSafeEqual(supplied, credential)) throw new HttpFailure(401, '请使用 web 命令输出的本地访问链接；访问令牌缺失或已失效。');
+      }
+      if (url.pathname === "/api/library" || url.pathname.startsWith("/api/library/")) {
+        try { await library(incoming, response, url); }
+        catch { if (!response.headersSent) send(response, 503, { error: "资料库离线" }); else response.destroy(); }
+        return;
       }
       const search = url.searchParams;
       const numeric = (name: string) => {

@@ -1,3 +1,4 @@
+import { PrivateLibrary } from './PrivateLibrary';
 import { activeStatus } from '@friday/web/model.js';
 import { deriveCompanionStatus } from '@friday/web/shared/chat-view.js';
 import {
@@ -285,6 +286,7 @@ export function Topbar() {
 
         {/* Right: Command Palette, System Base, Theme, Trace Fold */}
         <div className="flex items-center gap-1.5">
+          <PrivateLibrary/>
           <Button
             type="button"
             variant="outline"
