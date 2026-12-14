@@ -2,10 +2,13 @@ import { SelectField, SelectItem } from '@/components/ui/select-field';
 import {
   buildRecordingSrc,
   clipKey,
+  formatClipClockRange,
+  isStandbySlotReady,
   locateRecording,
   playbackClock,
   playbackPeriods,
   type PlaybackSlot,
+  resolveEffectiveClipTime,
   resolveSlotSelection,
   shouldPreloadNextClip,
   startSecond,
@@ -439,12 +442,19 @@ export default function CameraSurface() {
   const [recBucket, setRecBucket] = useState<'raw' | 'saved'>('raw');
   const requestId = useRef(0);
   const seekOffset = useRef(0);
+  const logicalClipTimeRef = useRef(0);
+  const pendingSeekRef = useRef<number | null>(null);
+  const previewRef = useRef<number | null>(null);
   const playOnReady = useRef(true);
   const playbackArea = useRef<HTMLDivElement>(null);
   const [jumpTime, setJumpTime] = useState('');
   const [recDate, setRecDate] = useState('');
   const [recItems, setRecItems] = useState<RecordingItemView[]>([]);
+  const recItemsRef = useRef(recItems);
+  recItemsRef.current = recItems;
   const [activeRec, setActiveRec] = useState<RecordingItemView | null>(null);
+  const activeRecRef = useRef(activeRec);
+  activeRecRef.current = activeRec;
   const [recStatus, setRecStatus] = useState<'loading' | 'playing' | 'error'>('loading');
   const [playbackRate, setPlaybackRate] = useState<0.5 | 1 | 2 | 4>(1);
   const [elapsed, setElapsed] = useState(0);
@@ -489,8 +499,10 @@ export default function CameraSurface() {
     { clip: null, src: '', nonce: 0 },
   ]);
   const videoSlotsRef = useRef(videoSlots);
+  const slotLoadedSrcRef = useRef<[string, string]>(['', '']);
   const standbyFailedRef = useRef(false);
   const nonceRef = useRef(1);
+  const markingRelPathsRef = useRef<Set<string>>(new Set());
 
   // Config editor state
   const [cfgStorageDir, setCfgStorageDir] = useState('/mnt/data/camera');
@@ -1437,7 +1449,9 @@ export default function CameraSurface() {
 
   const getActiveVideo = useCallback(() => slotVideoRefs.current[activeSlotRef.current], []);
 
-  const releaseVideoElement = useCallback((el: HTMLVideoElement | null) => {
+  const releaseVideoElement = useCallback((slot: 0 | 1) => {
+    slotLoadedSrcRef.current[slot] = '';
+    const el = slotVideoRefs.current[slot];
     if (!el) return;
     el.pause();
     el.muted = true;
@@ -1486,8 +1500,8 @@ export default function CameraSurface() {
   // Keep slots synced when activeRec is changed externally (e.g. loadRecordings initial pick / date switch)
   useEffect(() => {
     if (!activeRec) {
-      releaseVideoElement(slotVideoRefs.current[0]);
-      releaseVideoElement(slotVideoRefs.current[1]);
+      releaseVideoElement(0);
+      releaseVideoElement(1);
       const cleared: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
         { clip: null, src: '', nonce: 0 },
         { clip: null, src: '', nonce: 0 },
@@ -1495,6 +1509,8 @@ export default function CameraSurface() {
       videoSlotsRef.current = cleared;
       setVideoSlots(cleared);
       standbyFailedRef.current = false;
+      logicalClipTimeRef.current = 0;
+      pendingSeekRef.current = null;
       return;
     }
     const curSlot = activeSlotRef.current;
@@ -1508,7 +1524,8 @@ export default function CameraSurface() {
       return;
     }
     const standbySlot = (1 - curSlot) as 0 | 1;
-    releaseVideoElement(slotVideoRefs.current[standbySlot]);
+    releaseVideoElement(curSlot);
+    releaseVideoElement(standbySlot);
     const useNonce = activeRec.recordingActive ? ++nonceRef.current : 0;
     const nextSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
       { clip: null, src: '', nonce: 0 },
@@ -1522,6 +1539,8 @@ export default function CameraSurface() {
     videoSlotsRef.current = nextSlots;
     setVideoSlots(nextSlots);
     standbyFailedRef.current = false;
+    logicalClipTimeRef.current = 0;
+    pendingSeekRef.current = null;
     setRecStatus('loading');
   }, [activeRec, releaseVideoElement]);
 
@@ -1531,7 +1550,7 @@ export default function CameraSurface() {
     const clearStandbySlot = () => {
       const sb = videoSlotsRef.current[standby];
       if (!sb.clip && !sb.src) return;
-      releaseVideoElement(slotVideoRefs.current[standby]);
+      releaseVideoElement(standby);
       const nextSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
         { ...videoSlotsRef.current[0] },
         { ...videoSlotsRef.current[1] },
@@ -1551,6 +1570,7 @@ export default function CameraSurface() {
     if (nextClip && shouldPreloadNextClip(activeRec, nextClip, recStatus === 'playing')) {
       const sb = videoSlotsRef.current[standby];
       if (sb.clip && clipKey(sb.clip) === clipKey(nextClip) && sb.src) return;
+      releaseVideoElement(standby);
       standbyFailedRef.current = false;
       const nextSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
         { ...videoSlotsRef.current[0] },
@@ -1569,9 +1589,17 @@ export default function CameraSurface() {
   }, [tab, recBucket, activeSlot, recStatus, activeRec, nextClip, releaseVideoElement]);
 
   const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0, stayPaused = false) => {
+    const clampedOffset = Math.max(0, offset);
+    previewRef.current = null;
+    setPreview(null);
+    logicalClipTimeRef.current = clampedOffset;
+    pendingSeekRef.current = clampedOffset > 0 ? clampedOffset : null;
+    setElapsed(Math.floor(clampedOffset));
+
+    const prevSlot = activeSlotRef.current;
     const res = resolveSlotSelection({
       slots: videoSlotsRef.current,
-      activeSlot: activeSlotRef.current,
+      activeSlot: prevSlot,
       target: item,
       forceRefresh,
       nextNonce: ++nonceRef.current,
@@ -1579,40 +1607,60 @@ export default function CameraSurface() {
     });
 
     if (res.reusedStandby) {
-      const prevVideo = slotVideoRefs.current[activeSlotRef.current];
-      const nextVideo = slotVideoRefs.current[res.activeSlot];
-      // Flip activeSlotRef before pausing prevVideo so prevVideo's onPause is ignored
-      activeSlotRef.current = res.activeSlot;
-      setActiveSlot(res.activeSlot);
-      if (prevVideo) {
-        prevVideo.pause();
-        prevVideo.muted = true;
-      }
+      const nextSlot = res.activeSlot;
+      const nextVideo = slotVideoRefs.current[nextSlot];
+      const expectedSrc = res.slots[nextSlot].src;
+      const standbyReady = Boolean(
+        nextVideo &&
+        isStandbySlotReady({
+          expectedSrc,
+          loadedSrc: slotLoadedSrcRef.current[nextSlot],
+          domSrc: nextVideo.getAttribute('src'),
+          readyState: nextVideo.readyState,
+        }),
+      );
+      // Flip activeSlotRef and release the previous slot immediately so stale frames/events cannot leak
+      activeSlotRef.current = nextSlot;
+      setActiveSlot(nextSlot);
+      releaseVideoElement(prevSlot);
+      videoSlotsRef.current = res.slots;
+      setVideoSlots(res.slots);
+      standbyFailedRef.current = false;
       setActiveRec(item);
-      setElapsed(offset);
-      setPreview(null);
+
       if (nextVideo) {
         nextVideo.muted = muted;
         nextVideo.playbackRate = playbackRate;
         if (nextVideo.readyState >= 1) {
-          if (Math.abs(nextVideo.currentTime - offset) > 0.05) nextVideo.currentTime = offset;
+          const maxSafe = Number.isFinite(nextVideo.duration) && nextVideo.duration > 0.5
+            ? Math.max(0, nextVideo.duration - 0.5)
+            : clampedOffset;
+          const targetSec = Math.min(clampedOffset, maxSafe);
+          logicalClipTimeRef.current = targetSec;
+          if (Math.abs(nextVideo.currentTime - targetSec) > 0.05) {
+            pendingSeekRef.current = targetSec;
+            nextVideo.currentTime = targetSec;
+          } else {
+            pendingSeekRef.current = null;
+          }
           seekOffset.current = 0;
         } else {
-          seekOffset.current = offset;
+          seekOffset.current = clampedOffset;
         }
       } else {
-        seekOffset.current = offset;
+        seekOffset.current = clampedOffset;
       }
+
       if (stayPaused) {
         playOnReady.current = false;
         nextVideo?.pause();
         setPaused(true);
-        setRecStatus(nextVideo && nextVideo.readyState >= 2 ? 'playing' : 'loading');
-      } else if (nextVideo && nextVideo.readyState >= 2) {
+        setRecStatus(standbyReady ? 'playing' : 'loading');
+      } else if (standbyReady && nextVideo) {
         playOnReady.current = false;
         setRecStatus('playing');
         setPaused(false);
-        void attemptPlay(nextVideo, res.activeSlot);
+        void attemptPlay(nextVideo, nextSlot);
       } else {
         playOnReady.current = true;
         setRecStatus('loading');
@@ -1622,14 +1670,22 @@ export default function CameraSurface() {
     }
 
     if (res.unchanged) {
-      const video = slotVideoRefs.current[activeSlotRef.current];
-      setElapsed(offset);
-      setPreview(null);
+      const video = slotVideoRefs.current[prevSlot];
       if (video && video.readyState >= 1) {
+        const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
+          ? Math.max(0, video.duration - 0.5)
+          : clampedOffset;
+        const targetSec = Math.min(clampedOffset, maxSafe);
+        logicalClipTimeRef.current = targetSec;
         seekOffset.current = 0;
-        if (Math.abs(video.currentTime - offset) > 0.05) video.currentTime = offset;
+        if (Math.abs(video.currentTime - targetSec) > 0.05) {
+          pendingSeekRef.current = targetSec;
+          video.currentTime = targetSec;
+        } else {
+          pendingSeekRef.current = null;
+        }
       } else {
-        seekOffset.current = offset;
+        seekOffset.current = clampedOffset;
       }
       if (stayPaused) {
         playOnReady.current = false;
@@ -1639,7 +1695,7 @@ export default function CameraSurface() {
         playOnReady.current = false;
         setRecStatus('playing');
         setPaused(false);
-        void attemptPlay(video, activeSlotRef.current);
+        void attemptPlay(video, prevSlot);
       } else {
         playOnReady.current = true;
         setRecStatus('loading');
@@ -1647,63 +1703,76 @@ export default function CameraSurface() {
       return;
     }
 
-    const standbySlot = (1 - activeSlotRef.current) as 0 | 1;
-    releaseVideoElement(slotVideoRefs.current[standbySlot]);
+    const standbySlot = (1 - prevSlot) as 0 | 1;
+    releaseVideoElement(prevSlot);
+    releaseVideoElement(standbySlot);
     videoSlotsRef.current = res.slots;
     setVideoSlots(res.slots);
     standbyFailedRef.current = false;
     playOnReady.current = !stayPaused;
-    setElapsed(offset);
-    setPreview(null);
-    seekOffset.current = offset;
+    seekOffset.current = clampedOffset;
     setActiveRec(item);
     setRecStatus('loading');
   }, [attemptPlay, muted, playbackRate, releaseVideoElement]);
 
+  const applyClipMarkState = useCallback((relPath: string, marked: boolean, markedAt: number | null) => {
+    setRecItems(prev => prev.map(entry => (
+      entry.bucket === 'raw' && entry.relPath === relPath
+        ? { ...entry, marked, markedAt }
+        : entry
+    )));
+    setActiveRec(prev => (
+      prev && prev.bucket === 'raw' && prev.relPath === relPath
+        ? { ...prev, marked, markedAt }
+        : prev
+    ));
+    const updatedSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
+      videoSlotsRef.current[0].clip?.bucket === 'raw' && videoSlotsRef.current[0].clip.relPath === relPath
+        ? { ...videoSlotsRef.current[0], clip: { ...videoSlotsRef.current[0].clip, marked, markedAt } }
+        : videoSlotsRef.current[0],
+      videoSlotsRef.current[1].clip?.bucket === 'raw' && videoSlotsRef.current[1].clip.relPath === relPath
+        ? { ...videoSlotsRef.current[1], clip: { ...videoSlotsRef.current[1].clip, marked, markedAt } }
+        : videoSlotsRef.current[1],
+    ];
+    videoSlotsRef.current = updatedSlots;
+    setVideoSlots(updatedSlots);
+  }, []);
+
   const handleToggleMark = useCallback(async (item: InspectRecordingItem): Promise<boolean | null> => {
-    if (item.bucket !== 'raw' || busyAction === 'mark-raw') return null;
-    setBusyAction('mark-raw');
+    if (item.bucket !== 'raw' || markingRelPathsRef.current.has(item.relPath)) return null;
+    markingRelPathsRef.current.add(item.relPath);
+    const prevMarked = Boolean(item.marked);
+    const prevMarkedAt = item.markedAt ?? null;
+    const optimisticMarked = !prevMarked;
+    const optimisticAt = optimisticMarked ? Date.now() : null;
+    applyClipMarkState(item.relPath, optimisticMarked, optimisticAt);
     try {
       const res = await callCamera<{ relPath: string; marked: boolean; markedAt: number | null }>('mark-raw', {
         cameraId: item.cameraId,
         relPath: item.relPath,
-        marked: !item.marked,
+        marked: optimisticMarked,
       });
       if (!mountedRef.current) return null;
       if (!res.ok || !res.data) {
+        applyClipMarkState(item.relPath, prevMarked, prevMarkedAt);
         notify('err', res.message || '标记操作失败');
         return null;
       }
       const { marked: nextMarked, markedAt: nextMarkedAt } = res.data;
-      setRecItems(prev => prev.map(entry => (
-        entry.bucket === 'raw' && entry.relPath === item.relPath
-          ? { ...entry, marked: nextMarked, markedAt: nextMarkedAt }
-          : entry
-      )));
-      setActiveRec(prev => (
-        prev && prev.bucket === 'raw' && prev.relPath === item.relPath
-          ? { ...prev, marked: nextMarked, markedAt: nextMarkedAt }
-          : prev
-      ));
-      const updatedSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
-        videoSlotsRef.current[0].clip?.bucket === 'raw' && videoSlotsRef.current[0].clip.relPath === item.relPath
-          ? { ...videoSlotsRef.current[0], clip: { ...videoSlotsRef.current[0].clip, marked: nextMarked, markedAt: nextMarkedAt } }
-          : videoSlotsRef.current[0],
-        videoSlotsRef.current[1].clip?.bucket === 'raw' && videoSlotsRef.current[1].clip.relPath === item.relPath
-          ? { ...videoSlotsRef.current[1], clip: { ...videoSlotsRef.current[1].clip, marked: nextMarked, markedAt: nextMarkedAt } }
-          : videoSlotsRef.current[1],
-      ];
-      videoSlotsRef.current = updatedSlots;
-      setVideoSlots(updatedSlots);
-      notify('ok', nextMarked ? '已标记保护该片段（禁止删除）' : '已取消保护标记');
+      applyClipMarkState(item.relPath, nextMarked, nextMarkedAt);
+      const range = formatClipClockRange(item, segmentSeconds);
+      notify('ok', nextMarked ? `已标记保护 ${range}（禁止删除）` : `已取消保护标记 ${range}`);
       return nextMarked;
     } catch (err) {
-      if (mountedRef.current) notify('err', errorText(err));
+      if (mountedRef.current) {
+        applyClipMarkState(item.relPath, prevMarked, prevMarkedAt);
+        notify('err', errorText(err));
+      }
       return null;
     } finally {
-      if (mountedRef.current) setBusyAction('');
+      markingRelPathsRef.current.delete(item.relPath);
     }
-  }, [busyAction, callCamera]);
+  }, [applyClipMarkState, callCamera, segmentSeconds]);
 
   const requestRawDeletion = (clips: RecordingItemView[]) => {
     const unmarked = clips.filter(clip => !clip.marked);
@@ -1767,6 +1836,7 @@ export default function CameraSurface() {
   };
 
   const seekPeriod = (second: number) => {
+    previewRef.current = null;
     setPreview(null);
     const video = getActiveVideo();
     if (!period) {
@@ -1777,8 +1847,14 @@ export default function CameraSurface() {
     const hit = locateRecording(recItems, target, segmentSeconds);
     if (!hit) return;
     if (video && video.readyState >= 1 && hit.clip.relPath === activeRec?.relPath) {
-      video.currentTime = hit.offset;
-      setElapsed(hit.offset);
+      const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
+        ? Math.max(0, video.duration - 0.5)
+        : hit.offset;
+      const targetSec = Math.min(hit.offset, maxSafe);
+      logicalClipTimeRef.current = targetSec;
+      pendingSeekRef.current = targetSec;
+      video.currentTime = targetSec;
+      setElapsed(Math.floor(targetSec));
     } else {
       selectRecording(hit.clip, false, hit.offset, Boolean(video?.paused && !video.ended));
     }
@@ -1794,10 +1870,22 @@ export default function CameraSurface() {
 
   const seekRecordingBy = (deltaSec: number) => {
     const el = getActiveVideo();
-    if (!el || !Number.isFinite(el.currentTime)) return;
-    if (period && activeRec) return seekPeriod(startSecond(activeRec) + el.currentTime + deltaSec);
+    const curClip = videoSlotsRef.current[activeSlotRef.current].clip ?? activeRecRef.current;
+    if (!curClip) return;
+    const effective = resolveEffectiveClipTime({
+      pendingSeekSec: pendingSeekRef.current,
+      logicalClipSec: logicalClipTimeRef.current,
+      videoCurrentTime: el?.currentTime ?? 0,
+      videoReadyState: el?.readyState ?? 0,
+      videoSeeking: Boolean(el?.seeking),
+    });
+    if (period && curClip.bucket === 'raw') return seekPeriod(startSecond(curClip) + effective + deltaSec);
+    if (!el) return;
     const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
-    el.currentTime = Math.max(0, Math.min(maxDur, el.currentTime + deltaSec));
+    const targetSec = Math.max(0, Math.min(maxDur, effective + deltaSec));
+    logicalClipTimeRef.current = targetSec;
+    pendingSeekRef.current = targetSec;
+    el.currentTime = targetSec;
   };
 
   useEffect(() => {
@@ -1807,6 +1895,34 @@ export default function CameraSurface() {
     }
   }, [tab]);
 
+  // Support B shortcut anywhere in normal recordings tab (even if focus isn't inside playbackArea)
+  useEffect(() => {
+    if (tab !== 'recordings' || inspectOpen) return;
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+        return;
+      }
+      if (event.key.toLowerCase() !== 'b' || event.repeat) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"]'))
+      ) {
+        return;
+      }
+      const rel = videoSlotsRef.current[activeSlotRef.current].clip?.relPath || activeRecRef.current?.relPath;
+      const current = rel
+        ? (recItemsRef.current.find(i => i.relPath === rel) ?? videoSlotsRef.current[activeSlotRef.current].clip ?? activeRecRef.current)
+        : null;
+      if (!current || current.bucket !== 'raw') return;
+      event.preventDefault();
+      event.stopPropagation();
+      void handleToggleMark(current);
+    };
+    window.addEventListener('keydown', onWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDown, true);
+  }, [tab, inspectOpen, handleToggleMark]);
+
   const handlePlaybackKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (inspectOpen || !activeRec || event.defaultPrevented || event.nativeEvent.isComposing ||
         event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -1815,13 +1931,6 @@ export default function CameraSurface() {
     if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target) ||
         target.closest('[role="dialog"], [role="alertdialog"]') !== event.currentTarget.closest('[role="dialog"], [role="alertdialog"]') ||
         target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"]')) return;
-    if (event.key.toLowerCase() === 'b' && activeRec.bucket === 'raw') {
-      if (event.repeat) return;
-      event.preventDefault();
-      event.stopPropagation();
-      void handleToggleMark(activeRec);
-      return;
-    }
     const toggle = event.code === 'Space' || event.key === ' ' || event.key === 'Enter';
     if (!toggle && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     if (toggle && target.closest('button, a, [role="button"]')) return;
@@ -2451,9 +2560,12 @@ export default function CameraSurface() {
                           type="button"
                           size="xs"
                           variant={activeRec.marked ? 'default' : 'outline'}
-                          disabled={busyAction === 'mark-raw'}
                           className={activeRec.marked ? 'bg-amber-500 text-black hover:bg-amber-400' : ''}
-                          onClick={() => void handleToggleMark(activeRec)}
+                          onClick={() => {
+                            const rel = videoSlotsRef.current[activeSlotRef.current].clip?.relPath || activeRec.relPath;
+                            const target = recItemsRef.current.find(i => i.relPath === rel) ?? activeRec;
+                            void handleToggleMark(target);
+                          }}
                         >
                           {activeRec.marked ? <BookmarkCheckIcon className="size-3.5" /> : <BookmarkIcon className="size-3.5" />}
                           <span>{activeRec.marked ? '已标记 (B)' : '标记 (B)'}</span>
@@ -2524,12 +2636,16 @@ export default function CameraSurface() {
                         }}
                         onTimeUpdate={e => {
                           if (slot !== activeSlotRef.current) return;
-                          setElapsed(Math.floor(e.currentTarget.currentTime));
+                          const v = e.currentTarget;
+                          if (v.seeking || pendingSeekRef.current !== null || v.readyState < 2) return;
+                          logicalClipTimeRef.current = v.currentTime;
+                          setElapsed(Math.floor(v.currentTime));
                         }}
                         onLoadStart={() => {
+                          slotLoadedSrcRef.current[slot] = '';
                           if (slot !== activeSlotRef.current) return;
                           setRecStatus('loading');
-                          setElapsed(seekOffset.current);
+                          setElapsed(Math.floor(seekOffset.current));
                           setSavedDuration(0);
                           setPaused(true);
                         }}
@@ -2543,13 +2659,39 @@ export default function CameraSurface() {
                           if (slot !== activeSlotRef.current) return;
                           const video = e.currentTarget;
                           video.playbackRate = playbackRate;
-                          if (seekOffset.current) video.currentTime = seekOffset.current;
+                          const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
+                            ? Math.max(0, video.duration - 0.5)
+                            : seekOffset.current;
+                          const targetSec = Math.min(seekOffset.current, maxSafe);
                           seekOffset.current = 0;
+                          if (targetSec > 0) {
+                            pendingSeekRef.current = targetSec;
+                            logicalClipTimeRef.current = targetSec;
+                            video.currentTime = targetSec;
+                          }
+                        }}
+                        onLoadedData={event => {
+                          const video = event.currentTarget;
+                          const expectedSrc = videoSlotsRef.current[slot].src;
+                          if (expectedSrc && video.getAttribute('src') === expectedSrc && video.readyState >= 2) {
+                            slotLoadedSrcRef.current[slot] = expectedSrc;
+                          }
+                        }}
+                        onSeeked={event => {
+                          if (slot !== activeSlotRef.current) return;
+                          pendingSeekRef.current = null;
+                          const video = event.currentTarget;
+                          logicalClipTimeRef.current = video.currentTime;
+                          setElapsed(Math.floor(video.currentTime));
                         }}
                         onCanPlay={event => {
+                          const video = event.currentTarget;
+                          const expectedSrc = videoSlotsRef.current[slot].src;
+                          if (expectedSrc && video.getAttribute('src') === expectedSrc && video.readyState >= 2) {
+                            slotLoadedSrcRef.current[slot] = expectedSrc;
+                          }
                           if (slot !== activeSlotRef.current) return;
                           setRecStatus('playing');
-                          const video = event.currentTarget;
                           // Consume once per source: buffering must not undo a manual pause.
                           if (!playOnReady.current) return;
                           playOnReady.current = false;
@@ -2659,12 +2801,25 @@ export default function CameraSurface() {
                     <input type="range" aria-label="整个时段进度" className="h-6 w-full cursor-pointer accent-primary"
                       min={period?.start ?? 0} max={period ? period.end - 1 : savedDuration} step={1} value={preview ?? (period ? position : elapsed)}
                       aria-valuetext={playbackClock(preview ?? (period ? position : elapsed))}
-                      onChange={e => setPreview(e.currentTarget.valueAsNumber)}
-                      onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
-                      onPointerUp={e => seekPeriod(e.currentTarget.valueAsNumber)}
-                      onPointerCancel={() => setPreview(null)}
-                      onKeyUp={e => { if (preview !== null) seekPeriod(e.currentTarget.valueAsNumber); }}
-                      onBlur={() => setPreview(null)}
+                      onChange={e => {
+                        const val = e.currentTarget.valueAsNumber;
+                        previewRef.current = val;
+                        setPreview(val);
+                      }}
+                      onPointerUp={e => {
+                        const val = previewRef.current ?? e.currentTarget.valueAsNumber;
+                        seekPeriod(val);
+                        e.currentTarget.blur();
+                      }}
+                      onPointerCancel={() => {
+                        previewRef.current = null;
+                        setPreview(null);
+                      }}
+                      onKeyUp={e => { if (previewRef.current !== null) seekPeriod(e.currentTarget.valueAsNumber); }}
+                      onBlur={() => {
+                        previewRef.current = null;
+                        setPreview(null);
+                      }}
                     />
                     <div className="flex justify-between text-muted-foreground">
                       <span>{playbackClock(period?.start ?? 0)}</span>
@@ -3521,7 +3676,7 @@ export default function CameraSurface() {
         items={recBucket === 'raw' ? recItems : []}
         segmentSeconds={segmentSeconds}
         loading={busyAction === 'recordings'}
-        busyMark={busyAction === 'mark-raw'}
+        busyMark={false}
         onChangeDate={date => changeRecordingDate(date)}
         onToggleMark={handleToggleMark}
       />
@@ -3542,7 +3697,7 @@ export default function CameraSurface() {
         items={recBucket === 'raw' ? recItems : []}
         segmentSeconds={segmentSeconds}
         loading={busyAction === 'recordings'}
-        busyMark={busyAction === 'mark-raw'}
+        busyMark={false}
         onChangeDate={date => changeRecordingDate(date)}
         onToggleMark={handleToggleMark}
       />

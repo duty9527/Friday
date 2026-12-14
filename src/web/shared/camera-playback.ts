@@ -168,7 +168,12 @@ export function resolveSlotSelection<T extends Clip & { relPath: string; playUrl
     clipKey(standby.clip) === targetKey &&
     standby.src
   ) {
-    return { activeSlot: standbySlot, slots, reusedStandby: true, unchanged: false };
+    const nextSlots: [PlaybackSlot<T>, PlaybackSlot<T>] = [
+      { ...slots[0] },
+      { ...slots[1] },
+    ];
+    nextSlots[activeSlot] = { clip: null, src: '', nonce: 0 };
+    return { activeSlot: standbySlot, slots: nextSlots, reusedStandby: true, unchanged: false };
   }
 
   const current = slots[activeSlot];
@@ -194,4 +199,39 @@ export function resolveSlotSelection<T extends Clip & { relPath: string; playUrl
   };
   nextSlots[standbySlot] = { clip: null, src: '', nonce: 0 };
   return { activeSlot, slots: nextSlots, reusedStandby: false, unchanged: false };
+}
+
+export function resolveEffectiveClipTime(params: {
+  pendingSeekSec: number | null;
+  logicalClipSec: number;
+  videoCurrentTime: number;
+  videoReadyState: number;
+  videoSeeking: boolean;
+}): number {
+  const { pendingSeekSec, logicalClipSec, videoCurrentTime, videoReadyState, videoSeeking } = params;
+  if (
+    pendingSeekSec !== null ||
+    videoReadyState < 2 ||
+    videoSeeking ||
+    !Number.isFinite(videoCurrentTime)
+  ) {
+    return Math.max(0, pendingSeekSec ?? logicalClipSec);
+  }
+  return Math.max(0, videoCurrentTime);
+}
+
+export function isStandbySlotReady(params: {
+  expectedSrc: string;
+  loadedSrc: string;
+  domSrc: string | null;
+  readyState: number;
+}): boolean {
+  const { expectedSrc, loadedSrc, domSrc, readyState } = params;
+  return Boolean(expectedSrc && loadedSrc === expectedSrc && domSrc === expectedSrc && readyState >= 2);
+}
+
+export function formatClipClockRange(clip: Clip, fallbackSec: number): string {
+  const start = startSecond(clip);
+  const dur = Math.max(1, Math.round(clip.durationSec ?? fallbackSec));
+  return `${playbackClock(start)} – ${playbackClock(start + dur)}`;
 }

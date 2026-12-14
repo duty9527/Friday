@@ -4,9 +4,12 @@ import {
   buildRecordingSrc,
   chronologicalRawClips,
   clipKey,
+  formatClipClockRange,
+  isStandbySlotReady,
   locateContinuousDayPosition,
   playbackClock,
   type PlaybackSlot,
+  resolveEffectiveClipTime,
   resolveSlotSelection,
   shouldPreloadNextClip,
   startSecond,
@@ -122,12 +125,19 @@ export function CameraInspectDialog({
   const standbyFailedRef = useRef(false);
   const nonceRef = useRef(1);
   const seekOffsetRef = useRef(0);
+  const logicalClipTimeRef = useRef(0);
+  const pendingSeekRef = useRef<number | null>(null);
+  const previewRef = useRef<number | null>(null);
+  const slotLoadedSrcRef = useRef<[string, string]>(['', '']);
   const playOnReadyRef = useRef(true);
   const initializedKeyRef = useRef('');
   const hudTimerRef = useRef<number | undefined>(undefined);
   const hideControlsTimerRef = useRef<number | undefined>(undefined);
 
-  const [activeIndex, setActiveIndex] = useState(-1);
+  const [activeRelPath, setActiveRelPath] = useState('');
+  const activeRelPathRef = useRef('');
+  const chronologicalRef = useRef(chronological);
+  chronologicalRef.current = chronological;
   const [clipElapsed, setClipElapsed] = useState(0);
   const [previewContinuous, setPreviewContinuous] = useState<number | null>(null);
   const [recStatus, setRecStatus] = useState<'loading' | 'playing' | 'error'>('loading');
@@ -140,6 +150,9 @@ export function CameraInspectDialog({
   const [showControls, setShowControls] = useState(true);
   const [markHud, setMarkHud] = useState<{ text: string; marked: boolean } | null>(null);
 
+  const activeIndex = activeRelPath
+    ? chronological.findIndex(c => c.relPath === activeRelPath)
+    : -1;
   const activeEntry = activeIndex >= 0 ? timeline.entries[activeIndex] ?? null : null;
   const activeClip = activeEntry?.clip ?? null;
   const nextClip = activeIndex >= 0 && activeIndex + 1 < chronological.length
@@ -150,7 +163,9 @@ export function CameraInspectDialog({
   const olderDate = dateIndex >= 0 ? dates[dateIndex + 1] : undefined;
   const newerDate = dateIndex > 0 ? dates[dateIndex - 1] : undefined;
 
-  const releaseVideoElement = useCallback((el: HTMLVideoElement | null) => {
+  const releaseVideoElement = useCallback((slot: 0 | 1) => {
+    slotLoadedSrcRef.current[slot] = '';
+    const el = slotVideoRefs.current[slot];
     if (!el) return;
     el.pause();
     el.muted = true;
@@ -220,13 +235,20 @@ export function CameraInspectDialog({
     const target = chronological[index];
     if (!target) return;
 
+    const clampedOffset = Math.max(0, offset);
     setDayCompleted(false);
-    setActiveIndex(index);
+    activeRelPathRef.current = target.relPath;
+    setActiveRelPath(target.relPath);
+    previewRef.current = null;
     setPreviewContinuous(null);
+    logicalClipTimeRef.current = clampedOffset;
+    pendingSeekRef.current = clampedOffset > 0 ? clampedOffset : null;
+    setClipElapsed(Math.floor(clampedOffset));
 
+    const prevSlot = activeSlotRef.current;
     const res = resolveSlotSelection({
       slots: videoSlotsRef.current,
-      activeSlot: activeSlotRef.current,
+      activeSlot: prevSlot,
       target,
       forceRefresh,
       nextNonce: ++nonceRef.current,
@@ -234,37 +256,59 @@ export function CameraInspectDialog({
     });
 
     if (res.reusedStandby) {
-      const prevVideo = slotVideoRefs.current[activeSlotRef.current];
-      const nextVideo = slotVideoRefs.current[res.activeSlot];
-      activeSlotRef.current = res.activeSlot;
-      setActiveSlot(res.activeSlot);
-      if (prevVideo) {
-        prevVideo.pause();
-        prevVideo.muted = true;
-      }
-      setClipElapsed(offset);
+      const nextSlot = res.activeSlot;
+      const nextVideo = slotVideoRefs.current[nextSlot];
+      const expectedSrc = res.slots[nextSlot].src;
+      const standbyReady = Boolean(
+        nextVideo &&
+        isStandbySlotReady({
+          expectedSrc,
+          loadedSrc: slotLoadedSrcRef.current[nextSlot],
+          domSrc: nextVideo.getAttribute('src'),
+          readyState: nextVideo.readyState,
+        }),
+      );
+      // Flip activeSlotRef and release the previous slot immediately so stale frames/events cannot leak
+      activeSlotRef.current = nextSlot;
+      setActiveSlot(nextSlot);
+      releaseVideoElement(prevSlot);
+      videoSlotsRef.current = res.slots;
+      setVideoSlots(res.slots);
+      standbyFailedRef.current = false;
+
       if (nextVideo) {
         nextVideo.muted = muted;
         nextVideo.playbackRate = playbackRate;
         if (nextVideo.readyState >= 1) {
-          if (Math.abs(nextVideo.currentTime - offset) > 0.05) nextVideo.currentTime = offset;
+          const maxSafe = Number.isFinite(nextVideo.duration) && nextVideo.duration > 0.5
+            ? Math.max(0, nextVideo.duration - 0.5)
+            : clampedOffset;
+          const targetSec = Math.min(clampedOffset, maxSafe);
+          logicalClipTimeRef.current = targetSec;
+          if (Math.abs(nextVideo.currentTime - targetSec) > 0.05) {
+            pendingSeekRef.current = targetSec;
+            nextVideo.currentTime = targetSec;
+          } else {
+            pendingSeekRef.current = null;
+          }
           seekOffsetRef.current = 0;
         } else {
-          seekOffsetRef.current = offset;
+          seekOffsetRef.current = clampedOffset;
         }
       } else {
-        seekOffsetRef.current = offset;
+        seekOffsetRef.current = clampedOffset;
       }
+
       if (stayPaused) {
         playOnReadyRef.current = false;
         nextVideo?.pause();
         setPaused(true);
-        setRecStatus(nextVideo && nextVideo.readyState >= 2 ? 'playing' : 'loading');
-      } else if (nextVideo && nextVideo.readyState >= 2) {
+        setRecStatus(standbyReady ? 'playing' : 'loading');
+      } else if (standbyReady && nextVideo) {
         playOnReadyRef.current = false;
         setRecStatus('playing');
         setPaused(false);
-        void attemptPlay(nextVideo, res.activeSlot);
+        void attemptPlay(nextVideo, nextSlot);
       } else {
         playOnReadyRef.current = true;
         setRecStatus('loading');
@@ -274,13 +318,22 @@ export function CameraInspectDialog({
     }
 
     if (res.unchanged) {
-      const video = slotVideoRefs.current[activeSlotRef.current];
-      setClipElapsed(offset);
+      const video = slotVideoRefs.current[prevSlot];
       if (video && video.readyState >= 1) {
+        const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
+          ? Math.max(0, video.duration - 0.5)
+          : clampedOffset;
+        const targetSec = Math.min(clampedOffset, maxSafe);
+        logicalClipTimeRef.current = targetSec;
         seekOffsetRef.current = 0;
-        if (Math.abs(video.currentTime - offset) > 0.05) video.currentTime = offset;
+        if (Math.abs(video.currentTime - targetSec) > 0.05) {
+          pendingSeekRef.current = targetSec;
+          video.currentTime = targetSec;
+        } else {
+          pendingSeekRef.current = null;
+        }
       } else {
-        seekOffsetRef.current = offset;
+        seekOffsetRef.current = clampedOffset;
       }
       if (stayPaused) {
         playOnReadyRef.current = false;
@@ -290,7 +343,7 @@ export function CameraInspectDialog({
         playOnReadyRef.current = false;
         setRecStatus('playing');
         setPaused(false);
-        void attemptPlay(video, activeSlotRef.current);
+        void attemptPlay(video, prevSlot);
       } else {
         playOnReadyRef.current = true;
         setRecStatus('loading');
@@ -298,14 +351,14 @@ export function CameraInspectDialog({
       return;
     }
 
-    const standbySlot = (1 - activeSlotRef.current) as 0 | 1;
-    releaseVideoElement(slotVideoRefs.current[standbySlot]);
+    const standbySlot = (1 - prevSlot) as 0 | 1;
+    releaseVideoElement(prevSlot);
+    releaseVideoElement(standbySlot);
     videoSlotsRef.current = res.slots;
     setVideoSlots(res.slots);
     standbyFailedRef.current = false;
     playOnReadyRef.current = !stayPaused;
-    setClipElapsed(offset);
-    seekOffsetRef.current = offset;
+    seekOffsetRef.current = clampedOffset;
     setRecStatus('loading');
   }, [attemptPlay, chronological, muted, playbackRate, releaseVideoElement]);
 
@@ -313,13 +366,17 @@ export function CameraInspectDialog({
   useEffect(() => {
     if (!open) {
       initializedKeyRef.current = '';
-      releaseVideoElement(slotVideoRefs.current[0]);
-      releaseVideoElement(slotVideoRefs.current[1]);
+      releaseVideoElement(0);
+      releaseVideoElement(1);
       const cleared: [PlaybackSlot<InspectRecordingItem>, PlaybackSlot<InspectRecordingItem>] = [emptySlot(), emptySlot()];
       videoSlotsRef.current = cleared;
       setVideoSlots(cleared);
       standbyFailedRef.current = false;
-      setActiveIndex(-1);
+      activeRelPathRef.current = '';
+      setActiveRelPath('');
+      logicalClipTimeRef.current = 0;
+      pendingSeekRef.current = null;
+      previewRef.current = null;
       setClipElapsed(0);
       setPreviewContinuous(null);
       setDayCompleted(false);
@@ -332,19 +389,18 @@ export function CameraInspectDialog({
     if (loading) return;
     if (chronological.length === 0) {
       initializedKeyRef.current = date;
-      releaseVideoElement(slotVideoRefs.current[0]);
-      releaseVideoElement(slotVideoRefs.current[1]);
+      releaseVideoElement(0);
+      releaseVideoElement(1);
       const cleared: [PlaybackSlot<InspectRecordingItem>, PlaybackSlot<InspectRecordingItem>] = [emptySlot(), emptySlot()];
       videoSlotsRef.current = cleared;
       setVideoSlots(cleared);
-      setActiveIndex(-1);
+      activeRelPathRef.current = '';
+      setActiveRelPath('');
       return;
     }
-    const key = `${date}:${chronological[0]!.relPath}`;
-    if (initializedKeyRef.current !== date) {
+    if (date && chronological[0]!.date !== date) return;
+    if (initializedKeyRef.current !== date || activeIndex < 0) {
       initializedKeyRef.current = date;
-      selectIndex(0, 0, false);
-    } else if (activeIndex < 0 && key) {
       selectIndex(0, 0, false);
     }
   }, [open, loading, date, chronological, activeIndex, releaseVideoElement, selectIndex]);
@@ -356,7 +412,7 @@ export function CameraInspectDialog({
     const clearStandbySlot = () => {
       const sb = videoSlotsRef.current[standby];
       if (!sb.clip && !sb.src) return;
-      releaseVideoElement(slotVideoRefs.current[standby]);
+      releaseVideoElement(standby);
       const nextSlots: [PlaybackSlot<InspectRecordingItem>, PlaybackSlot<InspectRecordingItem>] = [
         { ...videoSlotsRef.current[0] },
         { ...videoSlotsRef.current[1] },
@@ -369,6 +425,7 @@ export function CameraInspectDialog({
     if (nextClip && shouldPreloadNextClip(activeClip, nextClip, recStatus === 'playing')) {
       const sb = videoSlotsRef.current[standby];
       if (sb.clip && clipKey(sb.clip) === clipKey(nextClip) && sb.src) return;
+      releaseVideoElement(standby);
       standbyFailedRef.current = false;
       const nextSlots: [PlaybackSlot<InspectRecordingItem>, PlaybackSlot<InspectRecordingItem>] = [
         { ...videoSlotsRef.current[0] },
@@ -399,6 +456,7 @@ export function CameraInspectDialog({
   }, [attemptPlay, dayCompleted, selectIndex]);
 
   const seekContinuous = useCallback((continuousSec: number) => {
+    previewRef.current = null;
     setPreviewContinuous(null);
     const hit = locateContinuousDayPosition(timeline, continuousSec);
     if (!hit) return;
@@ -408,25 +466,38 @@ export function CameraInspectDialog({
   }, [dayCompleted, selectIndex, timeline]);
 
   const seekContinuousBy = useCallback((deltaSec: number) => {
-    if (!activeEntry) return;
+    const curRel = videoSlotsRef.current[activeSlotRef.current].clip?.relPath || activeRelPathRef.current;
+    const entry = timeline.entries.find(e => e.clip.relPath === curRel);
+    if (!entry) return;
     const video = slotVideoRefs.current[activeSlotRef.current];
-    const currentInClip = video && Number.isFinite(video.currentTime) ? video.currentTime : clipElapsed;
-    const target = Math.max(0, Math.min(Math.max(0, timeline.totalSec - 1), activeEntry.startOffset + currentInClip + deltaSec));
+    const currentInClip = resolveEffectiveClipTime({
+      pendingSeekSec: pendingSeekRef.current,
+      logicalClipSec: logicalClipTimeRef.current,
+      videoCurrentTime: video?.currentTime ?? 0,
+      videoReadyState: video?.readyState ?? 0,
+      videoSeeking: Boolean(video?.seeking),
+    });
+    const target = Math.max(0, Math.min(Math.max(0, timeline.totalSec - 1), entry.startOffset + currentInClip + deltaSec));
     seekContinuous(target);
-  }, [activeEntry, clipElapsed, seekContinuous, timeline.totalSec]);
+  }, [seekContinuous, timeline]);
+
+  const resolveCurrentClip = useCallback((): InspectRecordingItem | null => {
+    const rel = videoSlotsRef.current[activeSlotRef.current].clip?.relPath || activeRelPathRef.current;
+    if (!rel) return null;
+    return chronologicalRef.current.find(c => c.relPath === rel) ?? videoSlotsRef.current[activeSlotRef.current].clip ?? null;
+  }, []);
 
   const triggerToggleMark = useCallback(async (clip: InspectRecordingItem) => {
-    if (busyMark) return;
     const result = await onToggleMark(clip);
     if (result === null) return;
-    const clock = playbackClock(startSecond(clip));
+    const range = formatClipClockRange(clip, segmentSeconds);
     setMarkHud({
       marked: result,
-      text: result ? `已标记保护（禁止删除）· ${clock}` : `已取消保护标记 · ${clock}`,
+      text: result ? `已标记保护（禁止删除）· ${range}` : `已取消保护标记 · ${range}`,
     });
     window.clearTimeout(hudTimerRef.current);
     hudTimerRef.current = window.setTimeout(() => setMarkHud(null), 1800);
-  }, [busyMark, onToggleMark]);
+  }, [onToggleMark, segmentSeconds]);
 
   const toggleFullscreen = useCallback(() => {
     if (!document.fullscreenEnabled) return;
@@ -463,11 +534,13 @@ export function CameraInspectDialog({
         return;
       }
       const lower = event.key.toLowerCase();
-      if (lower === 'b' && !event.repeat && activeClip) {
+      if (lower === 'b' && !event.repeat) {
+        const currentClip = resolveCurrentClip();
+        if (!currentClip) return;
         event.preventDefault();
         event.stopPropagation();
         revealControls();
-        void triggerToggleMark(activeClip);
+        void triggerToggleMark(currentClip);
         return;
       }
       if (lower === 'f' && !event.repeat && document.fullscreenEnabled) {
@@ -511,9 +584,9 @@ export function CameraInspectDialog({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
     open,
-    activeClip,
     activeIndex,
     chronological.length,
+    resolveCurrentClip,
     revealControls,
     seekContinuousBy,
     selectIndex,
@@ -683,25 +756,55 @@ export function CameraInspectDialog({
                       }}
                       onTimeUpdate={e => {
                         if (slot !== activeSlotRef.current) return;
-                        setClipElapsed(Math.floor(e.currentTarget.currentTime));
+                        const v = e.currentTarget;
+                        if (v.seeking || pendingSeekRef.current !== null || v.readyState < 2) return;
+                        logicalClipTimeRef.current = v.currentTime;
+                        setClipElapsed(Math.floor(v.currentTime));
                       }}
                       onLoadStart={() => {
+                        slotLoadedSrcRef.current[slot] = '';
                         if (slot !== activeSlotRef.current) return;
                         setRecStatus('loading');
-                        setClipElapsed(seekOffsetRef.current);
+                        setClipElapsed(Math.floor(seekOffsetRef.current));
                         setPaused(true);
                       }}
                       onLoadedMetadata={e => {
                         if (slot !== activeSlotRef.current) return;
                         const video = e.currentTarget;
                         video.playbackRate = playbackRate;
-                        if (seekOffsetRef.current) video.currentTime = seekOffsetRef.current;
+                        const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
+                          ? Math.max(0, video.duration - 0.5)
+                          : seekOffsetRef.current;
+                        const targetSec = Math.min(seekOffsetRef.current, maxSafe);
                         seekOffsetRef.current = 0;
+                        if (targetSec > 0) {
+                          pendingSeekRef.current = targetSec;
+                          logicalClipTimeRef.current = targetSec;
+                          video.currentTime = targetSec;
+                        }
+                      }}
+                      onLoadedData={event => {
+                        const video = event.currentTarget;
+                        const expectedSrc = videoSlotsRef.current[slot].src;
+                        if (expectedSrc && video.getAttribute('src') === expectedSrc && video.readyState >= 2) {
+                          slotLoadedSrcRef.current[slot] = expectedSrc;
+                        }
+                      }}
+                      onSeeked={event => {
+                        if (slot !== activeSlotRef.current) return;
+                        pendingSeekRef.current = null;
+                        const video = event.currentTarget;
+                        logicalClipTimeRef.current = video.currentTime;
+                        setClipElapsed(Math.floor(video.currentTime));
                       }}
                       onCanPlay={event => {
+                        const video = event.currentTarget;
+                        const expectedSrc = videoSlotsRef.current[slot].src;
+                        if (expectedSrc && video.getAttribute('src') === expectedSrc && video.readyState >= 2) {
+                          slotLoadedSrcRef.current[slot] = expectedSrc;
+                        }
                         if (slot !== activeSlotRef.current) return;
                         setRecStatus('playing');
-                        const video = event.currentTarget;
                         if (!playOnReadyRef.current) return;
                         playOnReadyRef.current = false;
                         void attemptPlay(video, slot);
@@ -896,14 +999,27 @@ export function CameraInspectDialog({
                   step={1}
                   value={sliderPos}
                   aria-valuetext={`${currentWallClock} (${playbackClock(sliderPos)})`}
-                  onChange={e => setPreviewContinuous(e.currentTarget.valueAsNumber)}
-                  onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
-                  onPointerUp={e => seekContinuous(e.currentTarget.valueAsNumber)}
-                  onPointerCancel={() => setPreviewContinuous(null)}
-                  onKeyUp={e => {
-                    if (previewContinuous !== null) seekContinuous(e.currentTarget.valueAsNumber);
+                  onChange={e => {
+                    const val = e.currentTarget.valueAsNumber;
+                    previewRef.current = val;
+                    setPreviewContinuous(val);
                   }}
-                  onBlur={() => setPreviewContinuous(null)}
+                  onPointerUp={e => {
+                    const val = previewRef.current ?? e.currentTarget.valueAsNumber;
+                    seekContinuous(val);
+                    e.currentTarget.blur();
+                  }}
+                  onPointerCancel={() => {
+                    previewRef.current = null;
+                    setPreviewContinuous(null);
+                  }}
+                  onKeyUp={e => {
+                    if (previewRef.current !== null) seekContinuous(e.currentTarget.valueAsNumber);
+                  }}
+                  onBlur={() => {
+                    previewRef.current = null;
+                    setPreviewContinuous(null);
+                  }}
                 />
               </div>
 
@@ -948,9 +1064,11 @@ export function CameraInspectDialog({
                       type="button"
                       size="xs"
                       variant={activeClip.marked ? 'default' : 'outline'}
-                      disabled={busyMark}
                       className={activeClip.marked ? 'bg-amber-500 text-black hover:bg-amber-400' : ''}
-                      onClick={() => void triggerToggleMark(activeClip)}
+                      onClick={() => {
+                        const clip = resolveCurrentClip();
+                        if (clip) void triggerToggleMark(clip);
+                      }}
                     >
                       {activeClip.marked ? <BookmarkCheckIcon className="size-3.5" /> : <BookmarkIcon className="size-3.5" />}
                       <span>{activeClip.marked ? '已标记保护 (B)' : '标记片段 (B)'}</span>

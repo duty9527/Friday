@@ -4,10 +4,13 @@ import {
   buildContinuousDayTimeline,
   buildRecordingSrc,
   chronologicalRawClips,
+  formatClipClockRange,
+  isStandbySlotReady,
   locateContinuousDayPosition,
   locateRecording,
   playbackPeriods,
   type PlaybackSlot,
+  resolveEffectiveClipTime,
   resolveSlotSelection,
   shouldPreloadNextClip,
 } from '../src/web/shared/camera-playback.js';
@@ -96,6 +99,8 @@ test('resolveSlotSelection reuses preloaded standby slot unless forced, active, 
   assert.equal(hitStandby.unchanged, false);
   assert.equal(hitStandby.activeSlot, 1);
   assert.equal(hitStandby.slots[1].src, c2.playUrl);
+  assert.equal(hitStandby.slots[0].clip, null);
+  assert.equal(hitStandby.slots[0].src, '');
 
   // Hit current slot 0 when not forced -> unchanged
   const hitCurrent = resolveSlotSelection({
@@ -198,4 +203,50 @@ test('chronologicalRawClips, buildContinuousDayTimeline, and locateContinuousDay
   assert.equal(locateContinuousDayPosition(tl, 999)?.entry.index, 2);
   assert.equal(locateContinuousDayPosition(tl, 999)?.clipOffset, 44);
   assert.equal(locateContinuousDayPosition(buildContinuousDayTimeline([], 60), 0), null);
+});
+
+test('resolveEffectiveClipTime avoids 0-second snapback while loading or seeking', () => {
+  assert.equal(resolveEffectiveClipTime({
+    pendingSeekSec: 590,
+    logicalClipSec: 590,
+    videoCurrentTime: 0,
+    videoReadyState: 0,
+    videoSeeking: false,
+  }), 590);
+  assert.equal(resolveEffectiveClipTime({
+    pendingSeekSec: null,
+    logicalClipSec: 420,
+    videoCurrentTime: 0,
+    videoReadyState: 1,
+    videoSeeking: false,
+  }), 420);
+  assert.equal(resolveEffectiveClipTime({
+    pendingSeekSec: null,
+    logicalClipSec: 420,
+    videoCurrentTime: 12,
+    videoReadyState: 4,
+    videoSeeking: true,
+  }), 420);
+  assert.equal(resolveEffectiveClipTime({
+    pendingSeekSec: null,
+    logicalClipSec: 420,
+    videoCurrentTime: 425.6,
+    videoReadyState: 4,
+    videoSeeking: false,
+  }), 425.6);
+});
+
+test('isStandbySlotReady requires matching loadedSrc, domSrc, and readyState >= 2', () => {
+  const url = '/media/camera/recording/cam/raw/2026-12-08/19-00-00.mp4';
+  assert.equal(isStandbySlotReady({ expectedSrc: url, loadedSrc: url, domSrc: url, readyState: 4 }), true);
+  assert.equal(isStandbySlotReady({ expectedSrc: url, loadedSrc: '', domSrc: url, readyState: 4 }), false);
+  assert.equal(isStandbySlotReady({ expectedSrc: url, loadedSrc: '/other.mp4', domSrc: url, readyState: 4 }), false);
+  assert.equal(isStandbySlotReady({ expectedSrc: url, loadedSrc: url, domSrc: null, readyState: 4 }), false);
+  assert.equal(isStandbySlotReady({ expectedSrc: url, loadedSrc: url, domSrc: url, readyState: 1 }), false);
+  assert.equal(isStandbySlotReady({ expectedSrc: '', loadedSrc: '', domSrc: '', readyState: 4 }), false);
+});
+
+test('formatClipClockRange formats start and end clock range cleanly', () => {
+  assert.equal(formatClipClockRange(clip('18-50-01', 599), 60), '18:50:01 – 19:00:00');
+  assert.equal(formatClipClockRange(clip('19-30-00', 177), 60), '19:30:00 – 19:32:57');
 });
