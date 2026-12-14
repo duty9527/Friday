@@ -1018,13 +1018,13 @@ export class Coordinator {
             context.message = currentMessage;
             const memoryDirectory = isMemberSpeaker
               ? { totalActive: 0, truncated: false, items: [] }
-              : this.store.memoryDirectory(24);
+              : this.store.memoryDirectory(24,true);
             const bareQuery = currentMessage.text.replace(/[。，,！!？?、；;：\s]+/g, '');
             const skipTrivialRecall = bareQuery.length === 0
               || /^(?:好|好的|好嘞|行|可以|不用了?|不需要|不要了?|算了|对|对啊|是的|没错|嗯|发吧|再来一次|再试一次|试一次吧|继续|开始吧)$/.test(bareQuery)
               || (callerOrigin?.channel === 'xiaoai' && bareQuery.length <= 4);
             const autoRecalled = !isMemberSpeaker && !skipTrivialRecall
-              ? (await this.store.searchContextAsync({ query: currentMessage.text, limit: 3, touch: false }))
+              ? (await this.store.searchContextAsync({ query: currentMessage.text, automatic:true, excludeMessageId:message.id, limit: 3, touch: false }))
                   .hits
                   .filter(hit => hit.score >= 46 && !(hit.kind === 'message' && hit.messageId === message.id))
               : [];
@@ -1171,7 +1171,7 @@ export class Coordinator {
                   .filter(c => c.enabled)
                   .map(({ id, platform, name, loginStatus, defaultTarget }) => ({ id, platform, name, loginStatus, defaultTarget }));
                 const promptMemoryDirectory = compactRouterChatMemoryDirectory(
-                  this.store.memoryDirectory(deliveryChannel === 'xiaoai' ? 10 : 12),
+                  this.store.memoryDirectory(deliveryChannel === 'xiaoai' ? 10 : 12,true),
                 );
                 const promptAutoRecalled = autoRecalled.map(({ synapses: _synapses, neighbors, ...hit }) => ({
                   ...hit,
@@ -2329,7 +2329,7 @@ export class Coordinator {
                     }
                   : {}),
                 autoDispatchesRemaining,
-                memoryDirectory: compactRouterChatMemoryDirectory(this.store.memoryDirectory(10)),
+                memoryDirectory: compactRouterChatMemoryDirectory(this.store.memoryDirectory(10,true)),
               }),
               undefined,
               scope => {

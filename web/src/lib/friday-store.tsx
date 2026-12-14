@@ -39,7 +39,7 @@ import {
 export type Selection = { type: 'all' } | { type: 'task' | 'message'; id: string; label: string };
 export type HubKey = 'memory' | 'timer' | 'plugin' | 'im' | 'system';
 export type SystemHubTab = 'models' | 'usage' | 'services';
-export type MemoryHubTab = 'matrix' | 'notes' | 'diary';
+export type MemoryHubTab = 'matrix' | 'health' | 'notes' | 'diary';
 
 export interface Submission {
   requestId: string;

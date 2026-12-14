@@ -343,7 +343,12 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
               includeSuperseded: Boolean(command.includeSuperseded),
             });
           }
+          case 'memory-health': return command.id ? store.memories.inspect(String(command.id))
+            : command.diff ? store.memories.ledger.diff(Number(command.diff))
+            : command.history ? store.memories.ledger.history(Number(command.before)||undefined) : store.memories.health();
+          case 'memory-govern': return store.memories.govern(command);
           case 'memory-save': return await store.saveMemoryAsync({
+            originKind:'manual',
             id: command.id === undefined ? undefined : text(command.id, 'id', 128),
             topic: text(command.topic, 'topic', 160),
             content: text(command.content, 'content', 8192),

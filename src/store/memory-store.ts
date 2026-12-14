@@ -1,3 +1,5 @@
+import { MemoryLedger } from './memory-ledger.js';
+import { historicalSources, auditCards,categories,classify,common,contradict,entities,protectedCard,relevance,risky,sameScope,sources,taskSources } from './memory-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { Conversation, publicData } from '../conversation.js';
@@ -28,7 +30,8 @@ interface CachedMemoryEmbedding {
   updatedAt: number;
 }
 
-export interface SaveMemoryInput {
+export interface SaveMemoryInput extends Pick<MemoryCard,'originKind'|'sourceMessageIds'|'sourceTaskIds'|'category'|'entities'> {
+  independent?: boolean;
   id?: string;
   topic: string;
   content: string;
@@ -52,6 +55,8 @@ export interface SearchContextOptions {
   limit?: number;
   includeSuperseded?: boolean;
   touch?: boolean;
+  automatic?: boolean;
+  excludeMessageId?: string;
   queryEmbedding?: Float32Array;
 }
 
@@ -167,6 +172,7 @@ function extractLexicalSqlKeywords(rawQuery: string): string[] {
  * across global memory cards, tasks, and chat messages.
  */
 export class MemoryStore {
+  readonly ledger: MemoryLedger;
   private semantic?: SemanticEmbedder;
   private readonly embeddingCache = new Map<string, CachedMemoryEmbedding>();
 
@@ -176,6 +182,7 @@ export class MemoryStore {
     private readonly tasks: TaskStore,
     private readonly conversation: Conversation,
   ) {
+    this.ledger = new MemoryLedger(db, atomic, () => this.hydrateEmbeddingCache());
     this.hydrateEmbeddingCache();
   }
 
@@ -189,14 +196,16 @@ export class MemoryStore {
 
   private hydrateEmbeddingCache(): void {
     this.embeddingCache.clear();
-    const rows = this.db.prepare(
-      `SELECT e.memory_id, e.model_id, e.dim, e.content_hash, e.vector, e.updated_at
+    const rows = this.db
+      .prepare(
+        `SELECT e.memory_id, e.model_id, e.dim, e.content_hash, e.vector, e.updated_at
        FROM memory_embeddings e
        JOIN memories m ON m.id = e.memory_id
        WHERE m.superseded_by IS NULL
        ORDER BY m.updated_at DESC, m.rowid DESC
        LIMIT ?`,
-    ).all(MAX_EMBEDDING_CACHE_SIZE);
+      )
+      .all(MAX_EMBEDDING_CACHE_SIZE);
     for (const row of rows.reverse()) {
       if (!(row.vector instanceof Uint8Array)) continue;
       const vec = deserializeEmbedding(row.vector, Number(row.dim));
@@ -234,8 +243,9 @@ export class MemoryStore {
     const normalized = l2Normalize(vec);
     if (!normalized) return;
     const blob = serializeEmbedding(normalized);
-    this.db.prepare(
-      `INSERT INTO memory_embeddings(memory_id,model_id,dim,content_hash,vector,updated_at)
+    this.db
+      .prepare(
+        `INSERT INTO memory_embeddings(memory_id,model_id,dim,content_hash,vector,updated_at)
        VALUES(?,?,?,?,?,?)
        ON CONFLICT(memory_id) DO UPDATE SET
          model_id=excluded.model_id,
@@ -243,7 +253,8 @@ export class MemoryStore {
          content_hash=excluded.content_hash,
          vector=excluded.vector,
          updated_at=excluded.updated_at`,
-    ).run(memoryId, modelId, normalized.length, contentHash, blob, updatedAt);
+      )
+      .run(memoryId, modelId, normalized.length, contentHash, blob, updatedAt);
     this.setCacheEntry(memoryId, {
       memoryId,
       modelId,
@@ -269,9 +280,9 @@ export class MemoryStore {
       }
     }
     const deduped = [...byTarget.values()];
-    const explicit = deduped.filter(s => s.relation === 'explicit');
+    const explicit = deduped.filter((s) => s.relation === 'explicit');
     const auto = deduped
-      .filter(s => s.relation !== 'explicit')
+      .filter((s) => s.relation !== 'explicit')
       .sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt)
       .slice(0, MAX_AUTO_SYNAPSES_PER_CARD);
     return [...explicit, ...auto].sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt);
@@ -287,10 +298,22 @@ export class MemoryStore {
     mode: 'reinforce' | 'at_least' = 'reinforce',
   ): boolean {
     if (!targetId || targetId === card.id) return false;
-    const rank: Record<SynapseRelation, number> = { explicit: 5, task_chain: 4, semantic: 3, co_activated: 2, shared_tag: 1 };
-    const defaultInit: Record<SynapseRelation, number> = { explicit: 0.85, task_chain: 0.7, semantic: 0.7, co_activated: 0.5, shared_tag: 0.45 };
+    const rank: Record<SynapseRelation, number> = {
+      explicit: 5,
+      task_chain: 4,
+      semantic: 3,
+      co_activated: 2,
+      shared_tag: 1,
+    };
+    const defaultInit: Record<SynapseRelation, number> = {
+      explicit: 0.85,
+      task_chain: 0.7,
+      semantic: 0.7,
+      co_activated: 0.5,
+      shared_tag: 0.45,
+    };
     const list = [...(card.synapses ?? [])];
-    const existing = list.find(s => s.targetId === targetId);
+    const existing = list.find((s) => s.targetId === targetId);
     if (existing) {
       if (mode === 'at_least') {
         const floorW = deltaOrInit ?? defaultInit[relation];
@@ -314,7 +337,7 @@ export class MemoryStore {
     }
     const trimmed = this.trimSynapses(list);
     card.synapses = trimmed.length ? trimmed : undefined;
-    return Boolean(card.synapses?.some(s => s.targetId === targetId));
+    return Boolean(card.synapses?.some((s) => s.targetId === targetId));
   }
 
   linkMemories(
@@ -324,7 +347,7 @@ export class MemoryStore {
     weightDelta?: number,
   ): { source: MemoryCard; target: MemoryCard } {
     if (idA === idB) throw new Error('Cannot link a memory neuron to itself');
-    return this.atomic(() => {
+    const write = () => {
       const cardA = this.getMemory(idA);
       const cardB = this.getMemory(idB);
       const now = Date.now();
@@ -333,7 +356,8 @@ export class MemoryStore {
       this.db.prepare('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify(cardA), cardA.id);
       this.db.prepare('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify(cardB), cardB.id);
       return { source: cardA, target: cardB };
-    });
+    };
+    return relation === 'explicit' ? this.ledger.run('建立关联', write) : this.atomic(write);
   }
 
   reinforceCoActivated(memoryIds: string[], relation: SynapseRelation = 'co_activated', delta = 0.12): void {
@@ -349,33 +373,303 @@ export class MemoryStore {
               if (normalizeCwd(cardA.cwd) !== normalizeCwd(cardB.cwd)) continue;
             }
             this.linkMemories(unique[i]!, unique[j]!, relation, delta);
-          } catch { /* ignore missing or superseded edge errors */ }
+          } catch {
+            /* ignore missing or superseded edge errors */
+          }
         }
       }
     });
+  }
+
+  private similarity = (a: string, b: string) => {
+    const x = this.embeddingCache.get(a),
+      y = this.embeddingCache.get(b);
+    return x && y && x.modelId === y.modelId && x.dim === y.dim ? cosineSimilarity(x.vector, y.vector) : undefined;
+  };
+
+  health(now = Date.now()) {
+    const cards = this.listMemories({ includeSuperseded: true, limit: Number.MAX_SAFE_INTEGER });
+    const report = auditCards(cards, this.similarity, now);
+    const recalls = new Map(
+      this.db
+        .prepare(
+          `SELECT json_extract(h.value,'$.memoryId') AS id,count(*) AS n
+      FROM messages m, json_each(CASE WHEN json_valid(m.body) THEN json_extract(m.body,'$.routing.context.autoRecalled') END) h
+      WHERE json_extract(h.value,'$.kind')='memory' GROUP BY 1`,
+        )
+        .all()
+        .map((r) => [String(r.id), Number(r.n)]),
+    );
+    const uses = new Map(
+      this.db
+        .prepare(
+          `SELECT h.value AS id,count(distinct t.id) AS n
+      FROM tasks t,json_each(CASE WHEN json_valid(t.body) THEN json_extract(t.body,'$.memoryIds') END) h GROUP BY 1`,
+        )
+        .all()
+        .map((r) => [String(r.id), Number(r.n)]),
+    );
+    const lookup = this.db.prepare(
+      "SELECT CASE WHEN json_valid(body) THEN json_extract(body,'$.text') END AS message FROM messages WHERE id=?",
+    );
+    const items = cards.map((c) => {
+      if (!c.supersededBy && c.sourceMessageId && !c.verifiedAt) {
+        const message = lookup.get(c.sourceMessageId)?.message;
+        if (
+          !message ||
+          (!c.originKind &&
+            !c.sourceTaskId &&
+            !computeLexicalConceptOverlap(String(message), c.topic + ' ' + c.content).sharedTerms)
+        )
+          report.issues.push({
+            kind: '来源待核',
+            ids: [c.id],
+            reason: message ? '旧版来源与正文没有共同关键词，请核对原消息' : '找不到原消息',
+          });
+      }
+      return {
+        id: c.id,
+        topic: c.topic,
+        category: classify(c),
+        entities: entities(c),
+        pinned: c.pinned,
+        updatedAt: c.updatedAt,
+        supersededBy: c.supersededBy,
+        recalls: recalls.get(c.id) ?? 0,
+        access: c.accessCount ?? 0,
+        uses: uses.get(c.id) ?? 0,
+        pending: !!c.pendingReview || risky(c),
+        indexed: this.embeddingCache.has(c.id),
+      };
+    });
+    return {
+      ...report,
+      items,
+      categories,
+      weekly: this.conversation.meta('memory_weekly_review'),
+      lastScan: this.conversation.meta<{ at: number; issues: number; merged: number; weekly: boolean }>(
+        'memory_governance_scan',
+      ),
+    };
+  }
+
+  inspect(id: string) {
+    const c = this.getMemory(id);
+    const recalls = this.db
+      .prepare(
+        `SELECT m.id,json_extract(m.body,'$.at') AS at,json_extract(h.value,'$.score') AS score,
+       json_extract(h.value,'$.recallReason') AS reason,json_extract(h.value,'$.activatedVia.topic') AS via
+       FROM messages m,json_each(CASE WHEN json_valid(m.body) THEN json_extract(m.body,'$.routing.context.autoRecalled') END) h
+       WHERE json_extract(h.value,'$.memoryId')=? ORDER BY m.seq DESC LIMIT 30`,
+      )
+      .all(id);
+    const hints = historicalSources(this.listMemories({ includeSuperseded: true, limit: Number.MAX_SAFE_INTEGER }))(c);
+    return { card: c, hints, recalls, messages: sources(c), tasks: taskSources(c) };
+  }
+
+  archive(id: string, automatic = true) {
+    const c = this.getMemory(id);
+    if (c.supersededBy || (automatic && protectedCard(c))) return false;
+    return this.ledger.run(automatic ? '自动归档' : '归档', () => this.deleteMemory(id));
+  }
+
+  govern(input: Record<string, unknown>) {
+    const action = String(input.operation);
+    if (action === 'undo') return this.ledger.undo(Number(input.seq));
+    if (action === 'scan') return this.scan(Date.now(), true);
+    const labels: Record<string, string> = {
+      verify: '确认',
+      correct: '纠正',
+      merge: '合并',
+      split: '拆分',
+      archive: '归档',
+      unlink: '解除关联',
+      hold: '暂停召回',
+      source: '修订来源',
+    };
+    if (!Object.hasOwn(labels, action)) throw new Error('无效操作');
+    const str = (x: unknown, max = 8192) => {
+      if (typeof x !== 'string' || !x.trim() || x.length > max) throw new Error('内容为空或超出长度限制');
+      return x.trim();
+    };
+    const result = this.ledger.run(labels[action]!, () => {
+      const c = this.getMemory(str(input.id, 128));
+      if (c.supersededBy || c.updatedAt !== input.updatedAt) throw new Error('版本已变更，请刷新');
+      if (action === 'archive') {
+        if (c.pinned) throw new Error('请先取消置顶');
+        return this.archive(c.id, false);
+      }
+      const now = Math.max(Date.now(), c.updatedAt + 1);
+      const persist = (card: MemoryCard) => {
+        card.updatedAt = now;
+        this.db.prepare('UPDATE memories SET body=?,updated_at=? WHERE id=?').run(JSON.stringify(card), now, card.id);
+      };
+      if (action === 'verify') {
+        if (risky(c)) throw new Error('请先纠正身份推断内容');
+        c.verifiedAt = now;
+        c.confirmations = (c.confirmations ?? 0) + 1;
+        delete c.pendingReview;
+        persist(c);
+      } else if (action === 'hold') {
+        c.pendingReview = '已手动暂停召回';
+        persist(c);
+      } else if (action === 'source') {
+        const messageIds = String(input.messages ?? '')
+          .split(/[,，\s]+/)
+          .filter(Boolean);
+        const taskIds = String(input.tasks ?? '')
+          .split(/[,，\s]+/)
+          .filter(Boolean);
+        if (messageIds.length + taskIds.length > 50) throw new Error('来源过多');
+        for (const id of messageIds) {
+          const msg = this.conversation.get(id);
+          if (msg.role !== 'user' || msg.origin?.speakerRole === 'member') throw new Error('仅可引用机主消息');
+        }
+        for (const id of taskIds) this.tasks.get(id);
+        c.sourceMessageIds = [...new Set(messageIds)];
+        c.sourceTaskIds = [...new Set(taskIds)];
+        c.sourceMessageId = messageIds[0];
+        c.sourceTaskId = taskIds[0];
+        c.originKind = 'review';
+        persist(c);
+      } else if (action === 'merge' || action === 'unlink') {
+        const other = this.getMemory(str(input.other, 128));
+        if (other.id === c.id || other.supersededBy || other.updatedAt !== input.otherUpdatedAt)
+          throw new Error('关联版本已改变');
+        if (action === 'unlink') {
+          c.synapses = c.synapses?.filter((s) => s.targetId !== other.id);
+          other.synapses = other.synapses?.filter((s) => s.targetId !== c.id);
+          persist(c);
+          persist(other);
+        } else {
+          if (!sameScope(c, other) && input.crossScope !== 'yes') throw new Error('跨目录合并需明确选择范围');
+          this.saveMemory({
+            topic: str(input.topic, 160),
+            content: str(input.content),
+            tags: [...c.tags, ...other.tags],
+            cwd: c.cwd,
+            originKind: 'review',
+            supersedeIds: [c.id, other.id],
+            category: c.category,
+            entities: c.entities,
+          });
+        }
+      } else {
+        const category = categories.find((k) => k === input.category) ?? classify(c);
+        const names =
+          typeof input.entities === 'string'
+            ? input.entities
+                .split(/[,，、]/)
+                .map((t) => String(publicData(t.trim())).slice(0, 60))
+                .filter(Boolean)
+                .slice(0, 12)
+            : entities(c);
+        const topic = str(input.topic, 160),
+          content = str(input.content);
+        if (action === 'split') {
+          this.saveMemory({
+            topic: str(input.secondTopic, 160),
+            content: str(input.secondContent),
+            tags: c.tags,
+            cwd: c.cwd,
+            independent: true,
+            sourceMessageIds: sources(c),
+            sourceTaskIds: taskSources(c),
+            originKind: 'review',
+          });
+        }
+        this.saveMemory({ id: c.id, topic, content, category, entities: names, originKind: 'review' });
+      }
+      return { ok: true };
+    });
+    if (['correct', 'split', 'merge'].includes(action)) void this.backfillEmbeddings(4).catch(() => {});
+    return result;
+  }
+
+  scan(now: number, force = false) {
+    const last = this.conversation.meta<{ at: number }>('memory_governance_scan');
+    if (!force && last && now - last.at < 23 * 3600_000) return;
+    const weekly = now - (this.conversation.meta<number>('memory_weekly_at') ?? 0) >= 7 * 86400000;
+    const cards = this.listMemories({ limit: Number.MAX_SAFE_INTEGER });
+    const exact = new Map<string, MemoryCard>();
+    let merged = 0;
+    for (const c of cards) {
+      if (protectedCard(c) || c.pendingReview || risky(c)) continue;
+      const key = JSON.stringify([normalizeCwd(c.cwd), classify(c), c.topic, c.content]);
+      const prior = exact.get(key);
+      if (!prior) {
+        exact.set(key, c);
+        continue;
+      }
+      const saved = this.ledger.run('夜间合并相同正文', () =>
+        this.saveMemory({
+          topic: prior.topic,
+          content: prior.content,
+          cwd: c.cwd,
+          tags: [...prior.tags, ...c.tags],
+          supersedeIds: [prior.id, c.id],
+          originKind: 'review',
+          category: prior.category,
+          entities: prior.entities,
+        }),
+      );
+      exact.set(key, saved);
+      merged++;
+    }
+    if (merged) void this.backfillEmbeddings(merged).catch(() => {});
+    const report = this.health(now);
+    const result = { at: now, issues: report.issues.length, merged, weekly };
+    this.conversation.setMeta('memory_governance_scan', result);
+    if (weekly) {
+      this.conversation.setMeta('memory_weekly_at', now);
+      this.conversation.setMeta('memory_weekly_review', {
+        at: now,
+        counts: report.issues.reduce<Record<string, number>>((out, i) => {
+          out[i.kind] = (out[i.kind] ?? 0) + 1;
+          return out;
+        }, {}),
+      });
+    }
+    return result;
   }
 
   saveMemory(input: SaveMemoryInput): MemoryCard {
     const topic = String(publicData(input.topic.trim())).slice(0, 160);
     const content = String(publicData(input.content.trim())).slice(0, 8192);
     if (!topic || !content) throw new Error('Memory topic and content must be non-empty');
-    const tags = [...new Set((input.tags ?? []).map(tag => String(publicData(tag.trim())).slice(0, 64)).filter(Boolean))].slice(0, 16);
+    const tags = [
+      ...new Set((input.tags ?? []).map((tag) => String(publicData(tag.trim())).slice(0, 64)).filter(Boolean)),
+    ].slice(0, 16);
     const cwd = input.cwd?.trim() || undefined;
     const normCwd = normalizeCwd(cwd);
-    const now = Date.now();
+    let now = Date.now();
     const normalizedInputVec = input.embedding ? l2Normalize(input.embedding) : undefined;
     const docText = memoryDocumentText({ topic, content, tags });
     const docHash = computeSemanticContentHash(docText);
     const modelId = input.embeddingModelId ?? this.semantic?.modelId ?? 'custom';
     const clampImp = (v: number) => Math.max(0, Math.min(100, Math.round(v)));
 
-    return this.atomic(() => {
+    const automatic = ['dream', 'chat', 'task'].includes(input.originKind ?? '');
+    const incoming = { topic, content, tags };
+    const label = {
+      dream: '夜间整理',
+      task: '任务提炼',
+      chat: '对话提炼',
+      router: '会话保存',
+      manual: '手动编辑',
+      review: '审核',
+    }[input.originKind ?? 'manual'];
+    return this.ledger.run(label, () => {
       let card: MemoryCard | undefined;
       if (input.id) {
         const existingRow = this.db.prepare(`SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id=?`).get(input.id);
         if (existingRow) {
           const prev = parseMemoryRowSafe(existingRow);
           if (prev) {
+            now = Math.max(now, prev.updatedAt + 1);
+            if (input.originKind === 'router' && (protectedCard(prev) || contradict(prev, incoming)))
+              throw new Error('受保护或冲突的记忆需要在记忆健康页核对');
+            if (prev.supersededBy) throw new Error('历史记录不可修改');
             const nextTags = input.tags !== undefined ? tags : prev.tags;
             const nextPinned = input.pinned ?? prev.pinned;
             let nextPrePinImportance = prev.prePinImportance;
@@ -384,7 +678,8 @@ export class MemoryStore {
               nextImportance = clampImp(input.importance);
               if (input.pinned === false) nextPrePinImportance = undefined;
             } else if (input.pinned === true && !prev.pinned) {
-              nextPrePinImportance = prev.importance ?? defaultImportanceFor({ pinned: false, topic: prev.topic, tags: prev.tags });
+              nextPrePinImportance =
+                prev.importance ?? defaultImportanceFor({ pinned: false, topic: prev.topic, tags: prev.tags });
               nextImportance = Math.max(90, prev.importance ?? 90);
             } else if (input.pinned === false && prev.pinned) {
               nextImportance = prev.prePinImportance ?? defaultImportanceFor({ pinned: false, topic, tags: nextTags });
@@ -394,6 +689,18 @@ export class MemoryStore {
             }
             card = {
               ...prev,
+              ...(input.originKind ? { originKind: input.originKind } : {}),
+              ...(input.originKind === 'review'
+                ? {
+                    category: input.category,
+                    entities: input.entities,
+                    corrections: (prev.corrections ?? 0) + 1,
+                    verifiedAt: now,
+                    pendingReview: undefined,
+                  }
+                : {}),
+              sourceMessageIds: [...new Set([...sources(prev), ...(input.sourceMessageId ? [input.sourceMessageId] : [])])],
+              sourceTaskIds: [...new Set([...taskSources(prev), ...(input.sourceTaskId ? [input.sourceTaskId] : [])])],
               topic,
               content,
               tags: nextTags,
@@ -403,27 +710,29 @@ export class MemoryStore {
               pinned: nextPinned || undefined,
               importance: nextImportance,
               prePinImportance: nextPrePinImportance,
-              updatedAt: now,
+              updatedAt: Math.max(now, prev.updatedAt + 1),
             };
             if (!nextPinned) delete card.pinned;
             if (card.prePinImportance === undefined) delete card.prePinImportance;
-            this.db.prepare(
-              `UPDATE memories
+            this.db
+              .prepare(
+                `UPDATE memories
                SET topic=?,cwd=?,superseded_by=?,updated_at=?,access_count=?,last_accessed_at=?,last_reinforced_at=?,importance=?,pinned=?,body=?
                WHERE id=?`,
-            ).run(
-              card.topic,
-              card.cwd ?? null,
-              card.supersededBy ?? null,
-              card.updatedAt,
-              card.accessCount ?? 0,
-              card.lastAccessedAt ?? null,
-              card.lastReinforcedAt ?? null,
-              card.importance ?? null,
-              card.pinned ? 1 : 0,
-              JSON.stringify(card),
-              card.id,
-            );
+              )
+              .run(
+                card.topic,
+                card.cwd ?? null,
+                card.supersededBy ?? null,
+                card.updatedAt,
+                card.accessCount ?? 0,
+                card.lastAccessedAt ?? null,
+                card.lastReinforcedAt ?? null,
+                card.importance ?? null,
+                card.pinned ? 1 : 0,
+                JSON.stringify(card),
+                card.id,
+              );
             const updatedHash = computeSemanticContentHash(memoryDocumentText(card));
             if (normalizedInputVec) {
               this.upsertEmbeddingRecord(card.id, modelId, updatedHash, normalizedInputVec, now);
@@ -432,7 +741,9 @@ export class MemoryStore {
               if (cached) {
                 if (cached.contentHash !== updatedHash) this.deleteEmbeddingRecord(card.id);
               } else {
-                const deleted = this.db.prepare('DELETE FROM memory_embeddings WHERE memory_id=? AND content_hash!=?').run(card.id, updatedHash);
+                const deleted = this.db
+                  .prepare('DELETE FROM memory_embeddings WHERE memory_id=? AND content_hash!=?')
+                  .run(card.id, updatedHash);
                 if (deleted.changes > 0) this.embeddingCache.delete(card.id);
               }
             }
@@ -441,33 +752,44 @@ export class MemoryStore {
       }
       if (!card) {
         const id = input.id ?? randomUUID();
-        const explicitSupersedeIds = [...new Set([
-          ...(input.supersedeId ? [input.supersedeId] : []),
-          ...(input.supersedeIds ?? []),
-        ].map(s => s.trim()).filter(Boolean))];
+        const explicitSupersedeIds = [
+          ...new Set(
+            [...(input.supersedeId ? [input.supersedeId] : []), ...(input.supersedeIds ?? [])]
+              .map((s) => s.trim())
+              .filter(Boolean),
+          ),
+        ];
         let priors: MemoryCard[];
-        if (explicitSupersedeIds.length) {
-          const priorRows = this.db.prepare(
-            `SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id IN (${explicitSupersedeIds.map(() => '?').join(',')}) AND superseded_by IS NULL`,
-          ).all(...explicitSupersedeIds);
+        if (input.independent) priors = [];
+        else if (explicitSupersedeIds.length) {
+          const priorRows = this.db
+            .prepare(
+              `SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id IN (${explicitSupersedeIds.map(() => '?').join(',')}) AND superseded_by IS NULL`,
+            )
+            .all(...explicitSupersedeIds);
           priors = priorRows
-            .map(row => parseMemoryRowSafe(row))
+            .map((row) => parseMemoryRowSafe(row))
             .filter((prior): prior is MemoryCard => Boolean(prior && prior.id !== id));
         } else {
           const canonicalTopicKey = (value: string): string =>
-            normalizeTopicForDedup(value).replace(/(?<=[\u4e00-\u9fff\u3400-\u4dbf])\s+|\s+(?=[\u4e00-\u9fff\u3400-\u4dbf])/g, '');
+            normalizeTopicForDedup(value).replace(
+              /(?<=[\u4e00-\u9fff\u3400-\u4dbf])\s+|\s+(?=[\u4e00-\u9fff\u3400-\u4dbf])/g,
+              '',
+            );
           const normDedupTopic = canonicalTopicKey(topic);
           const isNewStub = isAutoStubCard({ topic, tags });
           const isDedupCandidate = (prior: MemoryCard): boolean => {
+            if (automatic || input.originKind === 'router' || input.originKind === 'manual')
+              return prior.topic === topic && prior.content === content && !protectedCard(prior);
             if (prior.topic === topic) return true;
             if (normDedupTopic.length > 0 && canonicalTopicKey(prior.topic) === normDedupTopic) return true;
             if (prior.pinned) return false;
             const priorCached = this.embeddingCache.get(prior.id);
             const canUseEmbeddings = Boolean(
-              normalizedInputVec
-              && priorCached
-              && priorCached.vector.length === normalizedInputVec.length
-              && (!input.embeddingModelId || priorCached.modelId === modelId),
+              normalizedInputVec &&
+                priorCached &&
+                priorCached.vector.length === normalizedInputVec.length &&
+                (!input.embeddingModelId || priorCached.modelId === modelId),
             );
             if (canUseEmbeddings) {
               return cosineSimilarity(normalizedInputVec, priorCached!.vector) >= 0.86;
@@ -479,9 +801,11 @@ export class MemoryStore {
           priors = [];
           const pageSize = 500;
           for (let offset = 0; ; offset += pageSize) {
-            const rows = this.db.prepare(
-              `SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE superseded_by IS NULL ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
-            ).all(pageSize, offset) as Array<Record<string, unknown>>;
+            const rows = this.db
+              .prepare(
+                `SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE superseded_by IS NULL ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+              )
+              .all(pageSize, offset) as Array<Record<string, unknown>>;
             if (!rows.length) break;
             for (const row of rows) {
               const prior = parseMemoryRowSafe(row);
@@ -491,16 +815,72 @@ export class MemoryStore {
             if (rows.length < pageSize) break;
           }
         }
-        const inheritedPin = input.pinned ?? priors.some(p => p.pinned);
+        let pendingReview: string | undefined;
+        if (automatic || input.originKind === 'router') {
+          const unsafe = priors.some(
+            (c) =>
+              protectedCard(c) ||
+              c.pendingReview ||
+              risky(c) ||
+              contradict(c, incoming) ||
+              (normalizeCwd(c.cwd) !== normCwd && !isAutoStubCard(c)) ||
+              (!isAutoStubCard(c) &&
+                c.topic !== topic &&
+                !common(incoming, c) &&
+                computeLexicalConceptOverlap(c.content, content).sharedTerms < 2),
+          );
+          if (unsafe || risky(incoming) || (explicitSupersedeIds.length && priors.length !== explicitSupersedeIds.length)) {
+            pendingReview = '自动整理涉及受保护、跨范围或可能冲突的记忆';
+            priors = [];
+          }
+          if (!priors.length && !pendingReview) {
+            const related = this.listMemories({ limit: 500 }).filter((c) => normalizeCwd(c.cwd) === normCwd);
+            if (related.some((c) => contradict(c, incoming) || c.topic === topic))
+              pendingReview = '与既有记忆存在分歧，等待核对';
+          }
+        }
+        let msgIds = [
+          ...new Set([
+            ...(input.sourceMessageId ? [input.sourceMessageId] : []),
+            ...(input.sourceMessageIds ?? []),
+            ...priors.flatMap(sources),
+          ]),
+        ];
+        let taskIds = [
+          ...new Set([
+            ...(input.sourceTaskId ? [input.sourceTaskId] : []),
+            ...(input.sourceTaskIds ?? []),
+            ...priors.flatMap(taskSources),
+          ]),
+        ];
+        if (
+          automatic &&
+          !input.sourceMessageId &&
+          !input.sourceMessageIds?.length &&
+          !input.sourceTaskId &&
+          !input.sourceTaskIds?.length &&
+          (!priors.length || input.originKind === 'chat' || (!msgIds.length && !taskIds.length))
+        ) {
+          pendingReview ??= '缺少可核验来源';
+          msgIds = [];
+          taskIds = [];
+          if (input.originKind !== 'dream' || !priors.every(isAutoStubCard)) priors = [];
+        }
+        const inheritedPin = input.pinned ?? priors.some((p) => p.pinned);
         const baseImp = defaultImportanceFor({ pinned: Boolean(inheritedPin), topic, tags });
-        const inheritedImp = input.importance !== undefined
-          ? clampImp(input.importance)
-          : Math.max(baseImp, ...priors.map(p => p.importance ?? baseImp));
+        const inheritedImp =
+          input.importance !== undefined
+            ? clampImp(input.importance)
+            : Math.max(baseImp, ...priors.map((p) => p.importance ?? baseImp));
         const inheritedPrePinImp = inheritedPin
-          ? priors.find(p => p.prePinImportance !== undefined)?.prePinImportance
-            ?? (input.pinned === true && priors.length && priors.every(p => !p.pinned)
-              ? Math.max(...priors.map(p => p.importance ?? defaultImportanceFor({ pinned: false, topic: p.topic, tags: p.tags })))
-              : undefined)
+          ? (priors.find((p) => p.prePinImportance !== undefined)?.prePinImportance ??
+            (input.pinned === true && priors.length && priors.every((p) => !p.pinned)
+              ? Math.max(
+                  ...priors.map(
+                    (p) => p.importance ?? defaultImportanceFor({ pinned: false, topic: p.topic, tags: p.tags }),
+                  ),
+                )
+              : undefined))
           : undefined;
         card = {
           id,
@@ -508,8 +888,15 @@ export class MemoryStore {
           content,
           tags,
           cwd,
-          sourceMessageId: input.sourceMessageId,
-          sourceTaskId: input.sourceTaskId,
+          originKind: input.originKind ?? 'manual',
+          category: input.category,
+          entities: input.entities,
+          pendingReview,
+          predecessors: priors.map((p) => p.id),
+          sourceMessageId: msgIds[0],
+          sourceMessageIds: msgIds,
+          sourceTaskId: taskIds[0],
+          sourceTaskIds: taskIds,
           supersedes: priors[0]?.id,
           pinned: inheritedPin || undefined,
           importance: inheritedImp,
@@ -519,43 +906,56 @@ export class MemoryStore {
           updatedAt: now,
         };
         // Inherit synapses from superseded prior neurons and redirect neighbor pointers.
-        const supersededIdSet = new Set([card.id, ...priors.map(p => p.id)]);
+        const supersededIdSet = new Set([card.id, ...priors.map((p) => p.id)]);
         for (const prior of priors) {
           for (const syn of prior.synapses ?? []) {
             if (supersededIdSet.has(syn.targetId)) continue;
             try {
               const neighbor = this.getMemory(syn.targetId);
               if (neighbor.supersededBy) continue;
-              this.upsertSynapseOnCard(card, syn.targetId, neighbor.topic ?? syn.targetTopic, syn.relation, syn.weight, now, 'at_least');
-              neighbor.synapses = (neighbor.synapses ?? []).filter(s => !supersededIdSet.has(s.targetId));
+              this.upsertSynapseOnCard(
+                card,
+                syn.targetId,
+                neighbor.topic ?? syn.targetTopic,
+                syn.relation,
+                syn.weight,
+                now,
+                'at_least',
+              );
+              neighbor.synapses = (neighbor.synapses ?? []).filter((s) => !supersededIdSet.has(s.targetId));
               this.upsertSynapseOnCard(neighbor, card.id, card.topic, syn.relation, syn.weight, now, 'at_least');
               this.db.prepare('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify(neighbor), neighbor.id);
-            } catch { /* ignore missing or corrupt neighbor */ }
+            } catch {
+              /* ignore missing or corrupt neighbor */
+            }
           }
         }
-        this.db.prepare(
-          `INSERT INTO memories(id,topic,cwd,superseded_by,updated_at,access_count,last_accessed_at,last_reinforced_at,importance,pinned,body)
+        this.db
+          .prepare(
+            `INSERT INTO memories(id,topic,cwd,superseded_by,updated_at,access_count,last_accessed_at,last_reinforced_at,importance,pinned,body)
            VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-        ).run(
-          card.id,
-          card.topic,
-          card.cwd ?? null,
-          null,
-          card.updatedAt,
-          0,
-          null,
-          null,
-          card.importance ?? null,
-          card.pinned ? 1 : 0,
-          JSON.stringify(card),
-        );
+          )
+          .run(
+            card.id,
+            card.topic,
+            card.cwd ?? null,
+            null,
+            card.updatedAt,
+            0,
+            null,
+            null,
+            card.importance ?? null,
+            card.pinned ? 1 : 0,
+            JSON.stringify(card),
+          );
         if (normalizedInputVec) {
           this.upsertEmbeddingRecord(card.id, modelId, docHash, normalizedInputVec, now);
         }
         for (const prior of priors) {
           prior.supersededBy = card.id;
           prior.updatedAt = now;
-          this.db.prepare('UPDATE memories SET superseded_by=?,updated_at=?,body=? WHERE id=?')
+          this.db
+            .prepare('UPDATE memories SET superseded_by=?,updated_at=?,body=? WHERE id=?')
             .run(card.id, now, JSON.stringify(prior), prior.id);
           this.deleteEmbeddingRecord(prior.id);
         }
@@ -567,7 +967,9 @@ export class MemoryStore {
           try {
             this.linkMemories(card.id, linkedId, 'explicit');
             explicitLinked.add(linkedId);
-          } catch { /* ignore unknown ID */ }
+          } catch {
+            /* ignore unknown ID */
+          }
         }
       }
       // Domain-gated, high-threshold auto-wiring across active compatible peers
@@ -575,14 +977,15 @@ export class MemoryStore {
       const cardVec = normalizedInputVec ?? this.embeddingCache.get(card.id)?.vector;
       const cardModelId = normalizedInputVec ? modelId : this.embeddingCache.get(card.id)?.modelId;
       const specificTags = new Set(
-        card.tags.map(t => t.trim().toLowerCase()).filter(t => t && !AUTO_SYNAPSE_STOP_TAGS.has(t)),
+        card.tags.map((t) => t.trim().toLowerCase()).filter((t) => t && !AUTO_SYNAPSE_STOP_TAGS.has(t)),
       );
       if (specificTags.size >= 2 || card.sourceTaskId || cardVec) {
-        const activePeers = this.listMemories({ includeSuperseded: false, limit: 200 })
-          .filter(p => p.id !== card.id && !explicitLinked.has(p.id) && normalizeCwd(p.cwd) === cardNormCwd);
+        const activePeers = this.listMemories({ includeSuperseded: false, limit: 200 }).filter(
+          (p) => p.id !== card.id && !explicitLinked.has(p.id) && normalizeCwd(p.cwd) === cardNormCwd,
+        );
         const candidates: Array<{ peer: MemoryCard; relation: SynapseRelation; weight: number }> = [];
         for (const peer of activePeers) {
-          if (peer.synapses?.some(s => s.targetId === card.id && s.relation === 'explicit')) continue;
+          if (peer.synapses?.some((s) => s.targetId === card.id && s.relation === 'explicit')) continue;
           let best: { relation: SynapseRelation; weight: number } | undefined;
           const consider = (relation: SynapseRelation, weight: number) => {
             if (!best || weight > best.weight) best = { relation, weight };
@@ -592,7 +995,11 @@ export class MemoryStore {
           }
           if (cardVec) {
             const peerCached = this.embeddingCache.get(peer.id);
-            if (peerCached && peerCached.vector.length === cardVec.length && (!cardModelId || peerCached.modelId === cardModelId)) {
+            if (
+              peerCached &&
+              peerCached.vector.length === cardVec.length &&
+              (!cardModelId || peerCached.modelId === cardModelId)
+            ) {
               const sim = cosineSimilarity(cardVec, peerCached.vector);
               if (sim >= 0.68) {
                 consider('semantic', Number(Math.min(0.85, sim).toFixed(2)));
@@ -600,7 +1007,7 @@ export class MemoryStore {
             }
           }
           if (specificTags.size >= 2) {
-            const peerTags = new Set(peer.tags.map(t => t.trim().toLowerCase()).filter(Boolean));
+            const peerTags = new Set(peer.tags.map((t) => t.trim().toLowerCase()).filter(Boolean));
             let sharedCount = 0;
             for (const tag of specificTags) {
               if (peerTags.has(tag)) sharedCount++;
@@ -617,10 +1024,32 @@ export class MemoryStore {
         let freshCard = this.getMemory(card.id);
         for (const cand of candidates) {
           if (wiredCount >= MAX_AUTO_PEERS_PER_SAVE) break;
-          const peerCopy: MemoryCard = { ...cand.peer, synapses: cand.peer.synapses ? cand.peer.synapses.map(s => ({ ...s })) : undefined };
-          const cardCopy: MemoryCard = { ...freshCard, synapses: freshCard.synapses ? freshCard.synapses.map(s => ({ ...s })) : undefined };
-          const keptOnPeer = this.upsertSynapseOnCard(peerCopy, cardCopy.id, cardCopy.topic, cand.relation, cand.weight, now, 'at_least');
-          const keptOnCard = this.upsertSynapseOnCard(cardCopy, peerCopy.id, peerCopy.topic, cand.relation, cand.weight, now, 'at_least');
+          const peerCopy: MemoryCard = {
+            ...cand.peer,
+            synapses: cand.peer.synapses ? cand.peer.synapses.map((s) => ({ ...s })) : undefined,
+          };
+          const cardCopy: MemoryCard = {
+            ...freshCard,
+            synapses: freshCard.synapses ? freshCard.synapses.map((s) => ({ ...s })) : undefined,
+          };
+          const keptOnPeer = this.upsertSynapseOnCard(
+            peerCopy,
+            cardCopy.id,
+            cardCopy.topic,
+            cand.relation,
+            cand.weight,
+            now,
+            'at_least',
+          );
+          const keptOnCard = this.upsertSynapseOnCard(
+            cardCopy,
+            peerCopy.id,
+            peerCopy.topic,
+            cand.relation,
+            cand.weight,
+            now,
+            'at_least',
+          );
           if (!keptOnPeer || !keptOnCard) continue;
           this.db.prepare('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify(peerCopy), peerCopy.id);
           this.db.prepare('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify(cardCopy), cardCopy.id);
@@ -645,9 +1074,13 @@ export class MemoryStore {
       if (effectiveTagsInput === undefined && input.id) {
         try {
           effectiveTagsInput = this.getMemory(input.id).tags;
-        } catch { /* ignore if creating a new memory with explicit id */ }
+        } catch {
+          /* ignore if creating a new memory with explicit id */
+        }
       }
-      const tags = [...new Set((effectiveTagsInput ?? []).map(tag => String(publicData(tag.trim())).slice(0, 64)).filter(Boolean))].slice(0, 16);
+      const tags = [
+        ...new Set((effectiveTagsInput ?? []).map((tag) => String(publicData(tag.trim())).slice(0, 64)).filter(Boolean)),
+      ].slice(0, 16);
       const docText = memoryDocumentText({ topic, content, tags });
       const docHash = computeSemanticContentHash(docText);
       const existing = input.id ? this.embeddingCache.get(input.id) : undefined;
@@ -661,28 +1094,33 @@ export class MemoryStore {
             embedding = vec;
             embeddingModelId = this.semantic.modelId;
           }
-        } catch { /* graceful degradation */ }
+        } catch {
+          /* graceful degradation */
+        }
       }
     }
     return this.saveMemory({ ...input, embedding, embeddingModelId });
   }
 
   pinMemory(id: string, pinned = true): MemoryCard {
-    return this.atomic(() => {
+    return this.ledger.run(pinned ? '置顶' : '取消置顶', () => {
       const card = this.getMemory(id);
       if (pinned) {
         if (!card.pinned) {
-          card.prePinImportance = card.importance ?? defaultImportanceFor({ pinned: false, topic: card.topic, tags: card.tags });
+          card.prePinImportance =
+            card.importance ?? defaultImportanceFor({ pinned: false, topic: card.topic, tags: card.tags });
         }
         card.pinned = true;
         card.importance = Math.max(90, card.importance ?? 90);
       } else {
         delete card.pinned;
-        card.importance = card.prePinImportance ?? defaultImportanceFor({ pinned: false, topic: card.topic, tags: card.tags });
+        card.importance =
+          card.prePinImportance ?? defaultImportanceFor({ pinned: false, topic: card.topic, tags: card.tags });
         delete card.prePinImportance;
       }
       card.updatedAt = Date.now();
-      this.db.prepare('UPDATE memories SET updated_at=?,importance=?,pinned=?,body=? WHERE id=?')
+      this.db
+        .prepare('UPDATE memories SET updated_at=?,importance=?,pinned=?,body=? WHERE id=?')
         .run(card.updatedAt, card.importance, card.pinned ? 1 : 0, JSON.stringify(card), card.id);
       return card;
     });
@@ -694,13 +1132,15 @@ export class MemoryStore {
   touchMemory(id: string, options?: { active?: boolean }): MemoryCard | undefined {
     const now = Date.now();
     if (!options?.active) {
-      const row = this.db.prepare(
-        `UPDATE memories
+      const row = this.db
+        .prepare(
+          `UPDATE memories
          SET access_count = access_count + 1,
              last_accessed_at = ?
          WHERE id = ?
          RETURNING ${MEMORY_SELECT_COLS}`,
-      ).get(now, id);
+        )
+        .get(now, id);
       return row ? decodeMemoryRow(row) : undefined;
     }
     return this.atomic(() => {
@@ -709,21 +1149,24 @@ export class MemoryStore {
       const card = decodeMemoryRow(existing);
       const curImp = card.importance ?? defaultImportanceFor(card);
       const nextImp = curImp >= 75 ? curImp : Math.min(75, Math.max(curImp, 25) + 5);
-      const updated = this.db.prepare(
-        `UPDATE memories
+      const updated = this.db
+        .prepare(
+          `UPDATE memories
          SET access_count = access_count + 1,
              last_accessed_at = ?,
              last_reinforced_at = ?,
              importance = ?
          WHERE id = ?
          RETURNING ${MEMORY_SELECT_COLS}`,
-      ).get(now, now, nextImp, id);
+        )
+        .get(now, now, nextImp, id);
       return updated ? decodeMemoryRow(updated) : undefined;
     });
   }
 
   updateCardFields(id: string, card: MemoryCard): void {
-    this.db.prepare('UPDATE memories SET importance=?,body=? WHERE id=?')
+    this.db
+      .prepare('UPDATE memories SET importance=?,body=? WHERE id=?')
       .run(card.importance ?? null, JSON.stringify(card), id);
   }
 
@@ -737,13 +1180,21 @@ export class MemoryStore {
     const clauses: string[] = [];
     const args: Array<string | number> = [];
     if (!options?.includeSuperseded) clauses.push('superseded_by IS NULL');
-    if (options?.cwd) { clauses.push('(cwd=? OR cwd IS NULL)'); args.push(options.cwd); }
-    if (options?.topic) { clauses.push('topic=?'); args.push(options.topic); }
+    if (options?.cwd) {
+      clauses.push('(cwd=? OR cwd IS NULL)');
+      args.push(options.cwd);
+    }
+    if (options?.topic) {
+      clauses.push('topic=?');
+      args.push(options.topic);
+    }
     const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(0, Math.floor(options?.limit ?? 100));
-    const rows = this.db.prepare(
-      `SELECT ${MEMORY_SELECT_COLS} FROM memories${where} ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?`,
-    ).all(...args, limit) as Array<Record<string, unknown>>;
+    const rows = this.db
+      .prepare(
+        `SELECT ${MEMORY_SELECT_COLS} FROM memories${where} ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
     const cards: MemoryCard[] = [];
     for (const row of rows) {
       const card = parseMemoryRowSafe(row);
@@ -755,13 +1206,20 @@ export class MemoryStore {
   deleteMemory(id: string): boolean {
     return this.atomic(() => {
       let existing: MemoryCard | undefined;
-      try { existing = this.getMemory(id); } catch { /* ignore */ }
-      const incomingRows = this.db.prepare(
-        `SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id != ? AND json_valid(body)=1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(body) THEN body ELSE '{}' END, '$.synapses') WHERE json_extract(value, '$.targetId') = ?)`,
-      ).all(id, id) as Array<Record<string, unknown>>;
+      try {
+        existing = this.getMemory(id);
+      } catch {
+        /* ignore */
+      }
+      const incomingRows = this.db
+        .prepare(
+          `SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id != ? AND json_valid(body)=1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(body) THEN body ELSE '{}' END, '$.synapses') WHERE json_extract(value, '$.targetId') = ?)`,
+        )
+        .all(id, id) as Array<Record<string, unknown>>;
       // memory_embeddings uses ON DELETE CASCADE, so deleting the parent cleans embeddings automatically.
       const deleted = this.db.prepare('DELETE FROM memories WHERE id=?').run(id).changes > 0;
       this.embeddingCache.delete(id);
+      if (deleted) this.ledger.forget(id);
       if (deleted) {
         const remainingOutgoingTargets = new Set<string>();
         for (const syn of existing?.synapses ?? []) {
@@ -771,8 +1229,8 @@ export class MemoryStore {
           const neighbor = parseMemoryRowSafe(row);
           if (!neighbor) continue;
           remainingOutgoingTargets.delete(neighbor.id);
-          if (neighbor.synapses?.some(s => s.targetId === id)) {
-            const nextSynapses = neighbor.synapses.filter(s => s.targetId !== id);
+          if (neighbor.synapses?.some((s) => s.targetId === id)) {
+            const nextSynapses = neighbor.synapses.filter((s) => s.targetId !== id);
             neighbor.synapses = nextSynapses.length ? nextSynapses : undefined;
             this.db.prepare('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify(neighbor), neighbor.id);
           }
@@ -780,32 +1238,37 @@ export class MemoryStore {
         for (const targetId of remainingOutgoingTargets) {
           try {
             const neighbor = this.getMemory(targetId);
-            if (neighbor.synapses?.some(s => s.targetId === id)) {
-              const nextSynapses = neighbor.synapses.filter(s => s.targetId !== id);
+            if (neighbor.synapses?.some((s) => s.targetId === id)) {
+              const nextSynapses = neighbor.synapses.filter((s) => s.targetId !== id);
               neighbor.synapses = nextSynapses.length ? nextSynapses : undefined;
               this.db.prepare('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify(neighbor), neighbor.id);
             }
-          } catch { /* ignore */ }
+          } catch {
+            /* ignore */
+          }
         }
       }
       return deleted;
     });
   }
 
-  memoryDirectory(limit = 24): MemoryDirectory {
+  memoryDirectory(limit = 24, automatic = false): MemoryDirectory {
     const totalRow = this.db.prepare('SELECT count(*) AS total FROM memories WHERE superseded_by IS NULL').get();
     const totalActive = Number(totalRow?.total ?? 0);
-    const items = this.listMemories({ includeSuperseded: false, limit }).map(card => ({
-      id: card.id,
-      topic: card.topic,
-      tags: card.tags,
-      cwd: card.cwd,
-      updatedAt: card.updatedAt,
-      pinned: card.pinned,
-      accessCount: card.accessCount,
-      ...(card.synapses?.length ? { synapses: card.synapses } : {}),
-      preview: card.content.slice(0, 120) + (card.content.length > 120 ? '…' : ''),
-    }));
+    const items = this.listMemories({ includeSuperseded: false, limit: automatic ? Math.max(100, limit) : limit })
+      .filter((c) => !automatic || (!c.pendingReview && !risky(c) && !['历史事件', '未来意向'].includes(classify(c))))
+      .slice(0, limit)
+      .map((card) => ({
+        id: card.id,
+        topic: card.topic,
+        tags: card.tags,
+        cwd: card.cwd,
+        updatedAt: card.updatedAt,
+        pinned: card.pinned,
+        accessCount: card.accessCount,
+        ...(card.synapses?.length ? { synapses: card.synapses } : {}),
+        preview: card.content.slice(0, 120) + (card.content.length > 120 ? '…' : ''),
+      }));
     return { totalActive, truncated: totalActive > items.length, items };
   }
 
@@ -821,7 +1284,7 @@ export class MemoryStore {
       includeSuperseded: options.includeSuperseded,
       limit: 300,
     });
-    const byId = new Map<string, MemoryCard>(baseCards.map(card => [card.id, card]));
+    const byId = new Map<string, MemoryCard>(baseCards.map((card) => [card.id, card]));
     const skippedIds = new Set<string>();
 
     const queryVec = options.queryVec;
@@ -838,15 +1301,15 @@ export class MemoryStore {
       }
       if (vecMatches.length > 0) {
         vecMatches.sort((a, b) => b.sim - a.sim || b.updatedAt - a.updatedAt);
-        const topIds = vecMatches.slice(0, 100).map(item => item.memoryId);
+        const topIds = vecMatches.slice(0, 100).map((item) => item.memoryId);
         const chunkSize = 50;
         const supersededFilter = options.includeSuperseded ? '' : ' AND superseded_by IS NULL';
         for (let offset = 0; offset < topIds.length; offset += chunkSize) {
           const chunk = topIds.slice(offset, offset + chunkSize);
           const placeholders = chunk.map(() => '?').join(',');
-          const rows = this.db.prepare(
-            `SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id IN (${placeholders})${supersededFilter}`,
-          ).all(...chunk);
+          const rows = this.db
+            .prepare(`SELECT ${MEMORY_SELECT_COLS} FROM memories WHERE id IN (${placeholders})${supersededFilter}`)
+            .all(...chunk);
           for (const row of rows) {
             const card = parseMemoryRowSafe(row);
             if (!card) continue;
@@ -883,9 +1346,9 @@ export class MemoryStore {
         }
         clauses.push(`(${likeParts.join(' OR ')})`);
         const where = ` WHERE ${clauses.join(' AND ')}`;
-        const rows = this.db.prepare(
-          `SELECT ${MEMORY_SELECT_COLS} FROM memories${where} ORDER BY updated_at DESC, rowid DESC LIMIT ?`,
-        ).all(...args, 100);
+        const rows = this.db
+          .prepare(`SELECT ${MEMORY_SELECT_COLS} FROM memories${where} ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
+          .all(...args, 100);
         for (const row of rows) {
           const card = parseMemoryRowSafe(row);
           if (!card || byId.has(card.id)) continue;
@@ -911,19 +1374,29 @@ export class MemoryStore {
     const explicitCards: MemoryCard[] = [];
     for (const id of [...new Set(options.memoryIds ?? [])]) {
       try {
+        const candidate = this.getMemory(id);
+        if (candidate.supersededBy || candidate.pendingReview || risky(candidate)) continue;
         const card = this.touchMemory(id, { active: true }) ?? this.getMemory(id);
         selected.set(card.id, card);
         explicitCards.push(card);
-      } catch { /* ignore unknown memory IDs */ }
+      } catch {
+        /* ignore unknown memory IDs */
+      }
     }
     if (explicitCards.length >= 2) {
-      this.reinforceCoActivated(explicitCards.map(c => c.id), 'co_activated', 0.15);
+      this.reinforceCoActivated(
+        explicitCards.map((c) => c.id),
+        'co_activated',
+        0.15,
+      );
       for (let i = 0; i < explicitCards.length; i++) {
         try {
           const refreshed = this.getMemory(explicitCards[i]!.id);
           explicitCards[i] = refreshed;
           selected.set(refreshed.id, refreshed);
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }
     }
     // (a) Up to 2 tightly gated 1-hop synaptic neighbors (weight >= 0.60 in compatible cwd)
@@ -932,14 +1405,22 @@ export class MemoryStore {
     for (const seed of explicitCards) {
       const expectedScope = reqCwd || normalizeCwd(seed.cwd);
       for (const syn of seed.synapses ?? []) {
-        if (syn.weight < 0.60 || selected.has(syn.targetId) || seenNeighborIds.has(syn.targetId)) continue;
+        if (syn.weight < 0.6 || selected.has(syn.targetId) || seenNeighborIds.has(syn.targetId)) continue;
         try {
           const neighbor = this.getMemory(syn.targetId);
-          if (neighbor.supersededBy) continue;
+          if (neighbor.supersededBy || neighbor.pendingReview || risky(neighbor)) continue;
+          if (
+            options.queryText &&
+            !common(seed, neighbor) &&
+            !computeLexicalConceptOverlap(options.queryText, neighbor.topic).sharedTerms
+          )
+            continue;
           if (normalizeCwd(neighbor.cwd) !== expectedScope) continue;
           seenNeighborIds.add(neighbor.id);
           neighborCandidates.push({ card: neighbor, weight: syn.weight });
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }
     }
     neighborCandidates.sort((a, b) => b.weight - a.weight || b.card.updatedAt - a.card.updatedAt);
@@ -953,16 +1434,17 @@ export class MemoryStore {
     // (c) Semantic (cosine >= 0.48) or strong lexical match against queryText/queryEmbedding
     const qText = options.queryText?.trim() ?? '';
     const qVec = options.queryEmbedding ? l2Normalize(options.queryEmbedding) : undefined;
-    const activePool = selected.size < limit
-      ? this.collectExtendedMemoryCandidates({
-          includeSuperseded: false,
-          queryText: qText,
-          queryVec: qVec,
-          semanticThreshold: 0.48,
-          cwd: options.cwd,
-          excludeCwdConflict: true,
-        })
-      : [];
+    const activePool =
+      selected.size < limit
+        ? this.collectExtendedMemoryCandidates({
+            includeSuperseded: false,
+            queryText: qText,
+            queryVec: qVec,
+            semanticThreshold: 0.48,
+            cwd: options.cwd,
+            excludeCwdConflict: true,
+          })
+        : [];
     if (selected.size < limit && (qText || qVec)) {
       const lowerQ = qText.toLowerCase();
       const matched: Array<{ card: MemoryCard; score: number }> = [];
@@ -971,10 +1453,10 @@ export class MemoryStore {
         if (hasCwdConflict(options.cwd, card.cwd)) continue;
         const cached = this.embeddingCache.get(card.id);
         const canCompare = Boolean(
-          qVec
-          && cached
-          && cached.vector.length === qVec.length
-          && (!this.semantic || cached.modelId === this.semantic.modelId),
+          qVec &&
+            cached &&
+            cached.vector.length === qVec.length &&
+            (!this.semantic || cached.modelId === this.semantic.modelId),
         );
         const semSim = canCompare ? cosineSimilarity(qVec, cached!.vector) : 0;
         let strongLex = false;
@@ -987,6 +1469,7 @@ export class MemoryStore {
           lexBonus = (exactSub ? 40 : 0) + overlap.sharedTerms * 12 + overlap.jaccard * 30;
         }
         if (semSim < 0.48 && !strongLex) continue;
+        if (!relevance(card, qText, strongLex ? 12 : 0, semSim)) continue;
         const sameCwdBoost = reqCwd && normalizeCwd(card.cwd) === reqCwd ? 15 : 0;
         const total = (semSim >= 0.48 ? semSim * 100 : 0) + lexBonus + sameCwdBoost + (card.pinned ? 10 : 0);
         matched.push({ card, score: total });
@@ -999,11 +1482,11 @@ export class MemoryStore {
     }
 
     // (b) Same normalized cwd active cards ONLY when non-empty cwd is provided; zero unrelated padding
-    if (selected.size < limit && reqCwd) {
+    if (selected.size < limit && reqCwd && !qText && !qVec) {
       for (const card of activePool) {
         if (selected.size >= limit) break;
         if (selected.has(card.id)) continue;
-        if (normalizeCwd(card.cwd) === reqCwd) {
+        if (!card.pendingReview && !risky(card) && normalizeCwd(card.cwd) === reqCwd) {
           selected.set(card.id, card);
         }
       }
@@ -1022,7 +1505,9 @@ export class MemoryStore {
     if (qText && this.semantic?.isReady()) {
       try {
         queryEmbedding = await this.semantic.embed(qText, 'query');
-      } catch { /* graceful degradation */ }
+      } catch {
+        /* graceful degradation */
+      }
     }
     return this.memoriesForContext({ ...options, queryEmbedding });
   }
@@ -1058,8 +1543,14 @@ export class MemoryStore {
       for (const token of tokens) {
         if (!token) continue;
         let hit = false;
-        if (h.includes(token)) { score += 22; hit = true; }
-        if (b.includes(token)) { score += 12; hit = true; }
+        if (h.includes(token)) {
+          score += 22;
+          hit = true;
+        }
+        if (b.includes(token)) {
+          score += 12;
+          hit = true;
+        }
         if (hit) {
           matchedTokens++;
           if (!firstAnchor) firstAnchor = token;
@@ -1103,30 +1594,42 @@ export class MemoryStore {
         cwd: options.cwd,
         excludeCwdConflict: false,
       });
-      const cardById = new Map(cards.map(c => [c.id, c]));
+      const cardById = new Map(cards.map((c) => [c.id, c]));
       for (const card of cards) {
         const header = `${card.topic} ${card.tags.join(' ')} ${card.cwd ?? ''}`;
         const { score: lexScore, firstAnchor } = scoreText(header, card.content);
         const cached = !card.supersededBy ? this.embeddingCache.get(card.id) : undefined;
         const canCompareVec = Boolean(
-          queryVec
-          && cached
-          && cached.vector.length === queryVec.length
-          && (!this.semantic || cached.modelId === this.semantic.modelId),
+          queryVec &&
+            cached &&
+            cached.vector.length === queryVec.length &&
+            (!this.semantic || cached.modelId === this.semantic.modelId),
         );
         const semSim = canCompareVec ? cosineSimilarity(queryVec, cached!.vector) : 0;
         if (lexScore <= 0 && semSim < 0.42) continue;
+        if (options.automatic && !relevance(card, rawQuery, lexScore, semSim)) continue;
         const base = card.supersededBy ? 5 : 30;
-        const pinBonus = card.pinned ? 15 : 0;
+        const pinBonus = card.pinned ? (options.automatic ? 4 : 15) : 0;
         const ebbinghausBonus = Math.min(12, (card.accessCount ?? 0) * 2);
-        const semScore = semSim >= 0.42 ? Math.max(0, (semSim - 0.30) * 90) : 0;
-        const finalScore = Number((base + pinBonus + ebbinghausBonus + lexScore + semScore + cwdBonus(card.cwd) + recencyBonus(card.updatedAt)).toFixed(2));
+        const semScore = semSim >= 0.42 ? Math.max(0, (semSim - 0.3) * 90) : 0;
+        const finalScore = Number(
+          (
+            base +
+            pinBonus +
+            ebbinghausBonus +
+            lexScore +
+            semScore +
+            cwdBonus(card.cwd) +
+            recencyBonus(card.updatedAt)
+          ).toFixed(2),
+        );
         if (finalScore <= 0) continue;
         const hit: ContextSearchHit = {
           kind: 'memory',
           id: card.id,
           memoryId: card.id,
           score: finalScore,
+          recallReason: `关键词 ${lexScore} · 语义 ${semSim.toFixed(2)} · 置顶加分 ${pinBonus}`,
           at: card.updatedAt,
           title: `记忆卡片${card.pinned ? ' [核心]' : ''} · ${card.topic}${card.supersededBy ? '（已被新记忆替代）' : ''}`,
           snippet: buildSnippet(card.content, firstAnchor, 360),
@@ -1144,7 +1647,7 @@ export class MemoryStore {
       const spreadCandidates = new Map<string, ContextSearchHit>();
       for (const { card: seedCard, hit: seedHit } of topSeeds) {
         for (const syn of seedCard.synapses ?? []) {
-          if (syn.weight < 0.60) continue;
+          if (syn.weight < 0.6) continue;
           let targetCard = cardById.get(syn.targetId);
           if (!targetCard) {
             try {
@@ -1153,7 +1656,9 @@ export class MemoryStore {
                 targetCard = fetched;
                 cardById.set(fetched.id, fetched);
               }
-            } catch { /* ignore missing target */ }
+            } catch {
+              /* ignore missing target */
+            }
           }
           if (!targetCard) continue;
           if (hasCwdConflict(seedCard.cwd, targetCard.cwd) || hasCwdConflict(options.cwd, targetCard.cwd)) continue;
@@ -1162,6 +1667,7 @@ export class MemoryStore {
             directTarget.hit.score = Number((directTarget.hit.score + syn.weight * 8).toFixed(2));
             continue;
           }
+          if (options.automatic) continue;
           const spreadScore = Number((seedHit.score * syn.weight * 0.45 + (targetCard.pinned ? 6 : 0)).toFixed(2));
           if (spreadScore < 32) continue;
           const prevSpread = spreadCandidates.get(targetCard.id);
@@ -1215,6 +1721,7 @@ export class MemoryStore {
     const msgSeqByHitId = new Map<string, number>();
     if (scope === 'all' || scope === 'messages') {
       for (const msg of this.conversation.allMessages(300)) {
+        if (msg.id === options.excludeMessageId) continue;
         const header = `${msg.role} ${msg.paths.join(' ')}`;
         const { score, firstAnchor } = scoreText(header, msg.text);
         if (score <= 0) continue;
@@ -1238,8 +1745,8 @@ export class MemoryStore {
 
     // Fetch neighbors only for final message hits (avoids N+1 queries over discarded hits).
     const topMsgSeqs = topHits
-      .filter(h => h.kind === 'message')
-      .map(h => msgSeqByHitId.get(h.id))
+      .filter((h) => h.kind === 'message')
+      .map((h) => msgSeqByHitId.get(h.id))
       .filter((seq): seq is number => seq !== undefined);
     if (topMsgSeqs.length > 0) {
       const neighborsMap = this.conversation.neighborsBatch(topMsgSeqs, 1);
@@ -1252,7 +1759,7 @@ export class MemoryStore {
 
     if (options.touch) {
       const touchIds = topHits
-        .map(h => (h.kind === 'memory' ? h.memoryId : undefined))
+        .map((h) => (h.kind === 'memory' ? h.memoryId : undefined))
         .filter((id): id is string => Boolean(id));
       if (touchIds.length > 0) {
         this.atomic(() => {
@@ -1278,7 +1785,9 @@ export class MemoryStore {
     if (!queryEmbedding && needsMemorySearch && this.semantic?.isReady()) {
       try {
         queryEmbedding = await this.semantic.embed(rawQuery, 'query');
-      } catch { /* graceful degradation */ }
+      } catch {
+        /* graceful degradation */
+      }
     }
     return this.searchContext({ ...options, queryEmbedding });
   }
@@ -1300,15 +1809,17 @@ export class MemoryStore {
     const pageSize = 200;
     for (let offset = 0; pending.length < maxCount; offset += pageSize) {
       if (signal?.aborted) break;
-      const rows = this.db.prepare(
-        `SELECT m.body, m.access_count, m.last_accessed_at, m.last_reinforced_at, m.importance, m.pinned,
+      const rows = this.db
+        .prepare(
+          `SELECT m.body, m.access_count, m.last_accessed_at, m.last_reinforced_at, m.importance, m.pinned,
                 e.model_id AS emb_model_id, e.content_hash AS emb_hash
          FROM memories m
          LEFT JOIN memory_embeddings e ON e.memory_id = m.id
          WHERE m.superseded_by IS NULL
          ORDER BY m.pinned DESC, m.updated_at DESC, m.rowid DESC
          LIMIT ? OFFSET ?`,
-      ).all(pageSize, offset) as Array<Record<string, unknown>>;
+        )
+        .all(pageSize, offset) as Array<Record<string, unknown>>;
       if (!rows.length) break;
       for (const row of rows) {
         if (pending.length >= maxCount) break;
@@ -1333,7 +1844,10 @@ export class MemoryStore {
       let vectors: Array<Float32Array | undefined>;
       try {
         if (engine.embedBatch) {
-          vectors = await engine.embedBatch(chunk.map(item => item.docText), 'document');
+          vectors = await engine.embedBatch(
+            chunk.map((item) => item.docText),
+            'document',
+          );
         } else {
           vectors = [];
           for (const item of chunk) {

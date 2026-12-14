@@ -8,6 +8,7 @@ import { offlineFactory, type AgentFactory, type AgentOptions, type AgentPort, t
 import { Coordinator } from '../src/coordinator.js';
 import {
   distillCompletedTask,
+  distillIdleConversation,
   parseDistillerOutput,
   shouldSkipTrivialChatBatch,
 } from '../src/distiller.js';
@@ -448,4 +449,26 @@ test('Distiller uses semantic pre-retrieval for supersedeIds merge and handles e
     store.close();
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('chat distillation binds sources per operation and isolates ambiguous output', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'friday-evidence-'));
+  const store = new Store(home);
+  t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
+  const factory = makeDistillFactory({
+    async onDistill() {
+      return JSON.stringify({ operations: [[1], [2], [3]].map((sourceSeqs, i) => ({
+        action: 'save', topic: '主题' + i, content: '具体事实' + i, sourceSeqs,
+      })) });
+    },
+  });
+  const { saved } = await distillIdleConversation({
+    store, factory, modelHub: {} as import('../src/model-hub.js').ModelHub,
+    messages: [1, 2, 3].map(seq => ({
+      id: 'msg' + seq, seq, version: 1, at: seq, role: seq === 3 ? 'assistant' : 'user',
+      text: '需要记住的消息' + seq, status: 'completed', mode: 'real', paths: [], taskIds: [],
+    })),
+  });
+  assert.deepEqual(saved.map(c => c.sourceMessageId), ['msg1', 'msg2', undefined]);
+  assert.ok(saved[2]?.pendingReview);
 });

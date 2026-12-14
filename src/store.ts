@@ -124,7 +124,7 @@ export class Store {
   private readonly sqlite: SqliteDb;
   private readonly tasks: TaskStore;
   private readonly runtimeOps: RuntimeOpsStore;
-  private readonly memories: MemoryStore;
+  readonly memories: MemoryStore;
   private readonly notebook: NotebookStore;
   private readonly consolidation: ConsolidationStore;
   private readonly usage: UsageStore;
@@ -353,8 +353,8 @@ export class Store {
     return this.memories.deleteMemory(id);
   }
 
-  memoryDirectory(limit = 24): MemoryDirectory {
-    return this.memories.memoryDirectory(limit);
+  memoryDirectory(limit = 24,automatic=false): MemoryDirectory {
+    return this.memories.memoryDirectory(limit,automatic);
   }
 
   memoriesForContext(options: {

@@ -643,6 +643,7 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
             command = { command: 'mindmap-detail', memoryId: search.get('memoryId'), taskId: search.get('taskId'),
               offset: numeric('offset'), spanId: search.get('spanId'), start: numeric('start'), end: numeric('end') };
             break;
+          case '/api/memory-health': command={command:'memory-health',id:search.get('id'),diff:numeric('diff'),history:search.has('history'),before:numeric('before')};break;
           case '/api/mindmap': command = { command: 'mindmap', before: numeric('before'), limit: numeric('limit') }; break;
           case '/api/message': command = { command: 'message', messageId: search.get('messageId') }; break;
           case '/api/history': command = { command: 'history', before: numeric('before') }; break;
@@ -736,7 +737,7 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
         }
         const commands: Record<string, string> = {
           '/api/chat': 'chat', '/api/stop': 'stop', '/api/resume': 'resume', '/api/chat-stop': 'chat-stop',
-          '/api/memory-save': 'memory-save', '/api/memory-link': 'memory-link', '/api/memory-pin': 'memory-pin', '/api/memory-remove': 'memory-remove',
+          '/api/memory-govern':'memory-govern', '/api/memory-save': 'memory-save', '/api/memory-link': 'memory-link', '/api/memory-pin': 'memory-pin', '/api/memory-remove': 'memory-remove',
           '/api/note-save': 'note-save', '/api/note-pin': 'note-pin', '/api/note-remove': 'note-remove', '/api/note-promote-memory': 'note-promote-memory',
           '/api/diary-remove': 'diary-remove',
           '/api/timer-add': 'timer-add', '/api/timer-toggle': 'timer-toggle', '/api/timer-complete': 'timer-complete', '/api/timer-remove': 'timer-remove',

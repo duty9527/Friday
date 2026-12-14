@@ -258,6 +258,7 @@ export function RoutingDetailDialog() {
                                 }
                               />
                             </div>
+                            {hit.recallReason && <p className="text-xs text-muted-foreground">{hit.recallReason}</p>}
                             <ExpandableText text={hit.snippet} clampClass="line-clamp-2" threshold={90} className="text-muted-foreground" />
                           </li>
                         ))}

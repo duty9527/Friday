@@ -503,6 +503,10 @@ export class SubconsciousController {
     const sinceLastWakeMs = state.lastWakeAt > 0 ? Math.max(0, now - state.lastWakeAt) : Number.MAX_SAFE_INTEGER;
     const idleMs = Math.max(0, now - this.lastActivityAt);
     const d = new Date(now);
+    if (d.getHours() < 6) {
+      try { this.host.store.memories?.scan(now); }
+      catch (error) { console.warn('[friday] Memory audit failed', error); }
+    }
     const localHour = d.getHours() + d.getMinutes() / 60;
     const material = this.host.store.sampleDreamMaterial(() => this.rand());
 
@@ -544,20 +548,28 @@ export class SubconsciousController {
         : { model: undefined, tier: 'balanced' as ModelTier, thinkingLevel: 'medium' as ThinkingLevel };
   }
 
-  private createConsolidateMemoryTool(controller: AbortController): AgentTool {
+  private createConsolidateMemoryTool(controller: AbortController,messages:{id:string;role:string}[],tasks:{id:string}[],allowed:string[]): AgentTool {
     return {
       name: 'consolidate_memory',
-      description: 'Distill durable preferences, architectural knowledge, or merge noisy raw stubs into a clean semantic memory card. Input JSON: {topic, content, tags?, cwd?, supersedeIds?, linkedMemoryIds?}.',
+      description: 'Distill durable preferences, architectural knowledge, or merge noisy raw stubs into a clean semantic memory card. Input JSON: {topic, content, tags?, cwd?, sourceMessageIds? (cite exact user messages), sourceTaskIds?, supersedeIds?, linkedMemoryIds?}.',
       execute: async input => {
         controller.signal.throwIfAborted();
-        const args = toolInput(input, ['topic', 'content', 'tags', 'cwd', 'supersedeIds', 'linkedMemoryIds']);
+        const args = toolInput(input, ['topic', 'content', 'tags', 'cwd', 'supersedeIds', 'linkedMemoryIds','sourceMessageIds','sourceTaskIds']);
+        const checked=(key:string,ids:string[])=>{
+          const values=parseStringArray(args[key],key,12,128)??[];
+          if(values.some(id=>!ids.includes(id)))throw new Error('引用超出本批材料');
+          return values;
+        };
         const card = await this.host.store.saveMemoryAsync({
+          originKind:'dream',
+          sourceMessageIds:checked('sourceMessageIds',messages.filter(m=>m.role==='user').map(m=>m.id)),
+          sourceTaskIds:checked('sourceTaskIds',tasks.map(t=>t.id)),
           topic: text(args.topic, 'topic', 160).replace(/^(?:梦境|做梦|Dream)\s*[·:：-]\s*/i, ''),
           content: text(args.content, 'content', 8192),
           tags: sanitizeDreamTags(parseStringArray(args.tags, 'tags', 16, 64)),
           cwd: args.cwd === undefined ? undefined : text(args.cwd, 'cwd', 4096),
-          supersedeIds: parseStringArray(args.supersedeIds, 'supersedeIds', 12, 128),
-          linkedMemoryIds: parseStringArray(args.linkedMemoryIds, 'linkedMemoryIds', 12, 128),
+          supersedeIds: checked('supersedeIds',allowed),
+          linkedMemoryIds: checked('linkedMemoryIds',allowed),
         });
         return JSON.stringify({ memory: { id: card.id, topic: card.topic } });
       },
@@ -609,7 +621,7 @@ export class SubconsciousController {
       const resolvedModel = await this.resolveResearchModel('潜意识记忆巩固与跨上下文突触关联分析');
 
       const diaryDate = formatDiaryLogicalDate(this.now());
-      const dreamerTools: AgentTool[] = [this.createConsolidateMemoryTool(controller), {
+      const dreamerTools: AgentTool[] = [this.createConsolidateMemoryTool(controller,material.undigestedMessages,material.undigestedTasks,[...material.rawStubs,...material.distantMemories].map(c=>c.id)), {
         name: 'connect_synapse',
         description: 'Wire or gently reinforce a weak associative synapse between two memory cards that genuinely resonated together (max weight 0.40; "explicit" is forbidden). Input JSON: {id, targetId, relation?: "co_activated"|"semantic"}.',
         execute: async input => {
@@ -649,7 +661,7 @@ export class SubconsciousController {
           const id = text(args.id, 'id', 128);
           const card = this.host.store.getMemory(id);
           if (card.pinned) throw new Error('Pinned core memories cannot be forgotten during sleep');
-          return JSON.stringify({ removed: this.host.store.deleteMemory(id) });
+          return JSON.stringify({ removed: material.rawStubs.some(c=>c.id===id)&&this.host.store.memories.archive(id) });
         },
       }, {
         name: 'write_diary',
@@ -884,7 +896,7 @@ export class SubconsciousController {
           wroteDiary = true;
           return JSON.stringify({ entry: { id: entry.id, date: entry.date, title: entry.title, mood: entry.mood } });
         },
-      }, this.createConsolidateMemoryTool(controller)];
+      }, this.createConsolidateMemoryTool(controller,dayMessages,dayTasks,this.host.store.memoryDirectory(24).items.map(c=>c.id))];
 
       const agent = await this.host.factory.create('dreamer', `evening-diary-${randomUUID()}`, eveningTools, {
         execution: 'snapshot',

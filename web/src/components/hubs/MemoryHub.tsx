@@ -1,3 +1,4 @@
+import { MemoryHealth } from './MemoryHealth';
 import { SelectField, SelectItem } from '@/components/ui/select-field';
 import type {
   ContextSearchHit,
@@ -1447,19 +1448,20 @@ export function MemoryHub() {
   return (
     <Tabs
       value={memoryTab}
-      onValueChange={v => setMemoryTab(v as 'matrix' | 'notes' | 'diary')}
+      onValueChange={v => setMemoryTab(v as 'matrix' | 'health' | 'notes' | 'diary')}
       className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden"
     >
       <div className="max-w-full shrink-0 overflow-x-auto">
         <TabsList activateOnFocus>
           <TabsTab id="memory-tab-matrix" value="matrix" className="max-sm:px-2 max-sm:text-xs">
-            全息突触矩阵 ({view?.memoryDirectory?.totalActive ?? 0})
+            矩阵 ({view?.memoryDirectory?.totalActive ?? 0})
           </TabsTab>
+          <TabsTab id="memory-tab-health" value="health" className="max-sm:px-2 max-sm:text-xs">记忆健康</TabsTab>
           <TabsTab id="notebook-tab-notes" value="notes" className="max-sm:px-2 max-sm:text-xs">
             记事本 ({view?.notebookSummary?.noteCount ?? 0})
           </TabsTab>
           <TabsTab id="notebook-tab-diary" value="diary" className="max-sm:px-2 max-sm:text-xs">
-            F.R.I.D.A.Y. 日记 ({view?.notebookSummary?.diaryCount ?? 0})
+            日记 ({view?.notebookSummary?.diaryCount ?? 0})
           </TabsTab>
         </TabsList>
       </div>
@@ -1472,6 +1474,7 @@ export function MemoryHub() {
       >
         <MemoryMatrixPanel active={memoryTab === 'matrix'} />
       </TabsPanel>
+      <TabsPanel value="health" className="mt-0 min-h-0 flex-1 overflow-auto"><MemoryHealth /></TabsPanel>
       <TabsPanel
         id="notebook-panel-notes"
         value="notes"

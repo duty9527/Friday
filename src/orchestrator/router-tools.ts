@@ -924,6 +924,7 @@ export function createRouterTools(
       }
       if (action !== 'save') throw new Error(`Unknown save_memory action: ${action}`);
       const card = await host.store.saveMemoryAsync({
+        originKind:'router',
         id: args.id === undefined ? undefined : text(args.id, 'id', 128),
         topic: text(args.topic, 'topic', 160),
         content: text(args.content, 'content', 8192),

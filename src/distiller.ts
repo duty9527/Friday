@@ -3,7 +3,6 @@ import type { AgentFactory } from './agent.js';
 import { publicData } from './conversation.js';
 import type { ThinkingLevel } from './decision.js';
 import type { ModelHub } from './model-hub.js';
-import { normalizeCwd } from './semantic.js';
 import type { Store, Task } from './store.js';
 import type { ChatMessage, MemoryCard, ModelTier } from './view.js';
 
@@ -17,6 +16,7 @@ export type DistillSaveOperation = {
   cwd?: string;
   importance?: number;
   supersedeIds?: string[];
+  sourceSeqs?: number[];
   linkedMemoryIds?: string[];
 };
 
@@ -177,6 +177,7 @@ export function parseDistillerOutput(
       ...(cwd ? { cwd } : {}),
       ...(rawImp !== undefined ? { importance: rawImp } : {}),
       ...(supersedeIds ? { supersedeIds } : {}),
+      ...(Array.isArray(obj.sourceSeqs)?{sourceSeqs:obj.sourceSeqs.filter((n):n is number=>typeof n==='number'&&Number.isSafeInteger(n))}:{}),
       ...(linkedMemoryIds ? { linkedMemoryIds } : {}),
     });
   }
@@ -190,7 +191,7 @@ export async function collectRelatedMemoriesForDistill(
   limit = 6,
 ): Promise<MemoryCard[]> {
   const byId = new Map<string, MemoryCard>();
-  const normalizedTargetCwd = normalizeCwd(cwd);
+
 
   for (const rawQuery of queries.map(q => q.trim()).filter(Boolean).slice(0, 2)) {
     try {
@@ -205,28 +206,17 @@ export async function collectRelatedMemoriesForDistill(
         if (hit.kind !== 'memory' || !hit.memoryId || byId.has(hit.memoryId)) continue;
         try {
           const card = store.getMemory(hit.memoryId);
-          if (!card.supersededBy) byId.set(card.id, card);
+          if (!card.supersededBy && !card.pendingReview) byId.set(card.id, card);
         } catch {
           // ignore vanished card
         }
         if (byId.size >= limit) return [...byId.values()].slice(0, limit);
       }
     } catch {
-      // ignore search error and fall back to active listing
+      // Try the next query without attaching unrelated cards.
     }
   }
 
-  if (byId.size < limit) {
-    const active = store.listMemories({ includeSuperseded: false, limit: 24 });
-    for (const card of active) {
-      if (byId.has(card.id)) continue;
-      const cardCwd = normalizeCwd(card.cwd);
-      if (normalizedTargetCwd ? (cardCwd === normalizedTargetCwd || !cardCwd) : true) {
-        byId.set(card.id, card);
-        if (byId.size >= limit) break;
-      }
-    }
-  }
   return [...byId.values()].slice(0, limit);
 }
 
@@ -284,11 +274,12 @@ function formatRelatedForPrompt(cards: MemoryCard[]) {
 async function applySaveOperations(
   store: Store,
   ops: DistillSaveOperation[],
-  defaults: { cwd?: string; sourceTaskId?: string; sourceMessageId?: string },
+  defaults: { messages?:ChatMessage[]; related:MemoryCard[]; cwd?: string; sourceTaskId?: string; sourceMessageId?: string },
 ): Promise<MemoryCard[]> {
   const saved: MemoryCard[] = [];
   for (const op of ops) {
     const validSupersedeIds = op.supersedeIds?.filter(id => {
+      if(!defaults.related.some(c=>c.id===id))return false;
       try {
         const card = store.getMemory(id);
         return !card.supersededBy;
@@ -297,6 +288,7 @@ async function applySaveOperations(
       }
     });
     const validLinkedIds = op.linkedMemoryIds?.filter(id => {
+      if(!defaults.related.some(c=>c.id===id))return false;
       try {
         store.getMemory(id);
         return true;
@@ -304,7 +296,10 @@ async function applySaveOperations(
         return false;
       }
     });
+    const users=defaults.messages?.filter(m=>m.role==='user')??[];
+    const ids=users.filter(m=>op.sourceSeqs?op.sourceSeqs.includes(m.seq):users.length===1).map(m=>m.id);
     const card = await store.saveMemoryAsync({
+      sourceMessageIds:ids,sourceMessageId:ids[0],originKind:defaults.sourceTaskId?'task':'chat',
       topic: op.topic,
       content: op.content,
       tags: op.tags,
@@ -381,7 +376,7 @@ export async function distillCompletedTask(params: {
   const ops = parseDistillerOutput(rawOutput, { maxOps: 3 });
   const saved = await applySaveOperations(store, ops, {
     cwd: task.cwd,
-    sourceTaskId: task.id,
+    sourceTaskId: task.id, related,
     sourceMessageId: task.originMessageId,
   });
   store.markDistilled({ taskIds: [task.id] });
@@ -420,10 +415,8 @@ export async function distillIdleConversation(params: {
 
   const querySample = eligible
     .filter(m => m.role === 'user')
-    .slice(-3)
-    .map(m => m.text)
-    .join('\n');
-  const related = await collectRelatedMemoriesForDistill(store, [querySample], undefined, 6);
+    .map(m => m.text.slice(0,120));
+  const related = await collectRelatedMemoriesForDistill(store, [querySample.join("\n"),querySample.slice(-3).join("\n")], undefined, 6);
   signal?.throwIfAborted();
 
   const resolved = resolveDistillerModel(modelHub);
@@ -456,9 +449,9 @@ export async function distillIdleConversation(params: {
 
   signal?.throwIfAborted();
   const ops = parseDistillerOutput(rawOutput, { maxOps: 3 });
-  const latestUserMsg = [...eligible].reverse().find(m => m.role === 'user');
+
   const saved = await applySaveOperations(store, ops, {
-    sourceMessageId: latestUserMsg?.id,
+    messages:eligible, related,
   });
   store.markDistilled({ latestMessageSeq: maxSeq });
   return { saved };

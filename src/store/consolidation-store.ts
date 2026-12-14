@@ -290,7 +290,7 @@ export class ConsolidationStore {
             && !recentlyReinforced
             && now - card.updatedAt >= stubMaxAgeMs
           ) {
-            if (this.memories.deleteMemory(card.id)) forgottenStubs++;
+            if (this.memories.archive(card.id)) forgottenStubs++;
             continue;
           }
           let cardMutated = false;
@@ -302,7 +302,7 @@ export class ConsolidationStore {
             const decayStep = options?.coldDecayStep ?? Math.min(35, 15 + overdueBuckets * 10);
             const nextImp = Math.max(0, imp - decayStep);
             if (nextImp <= coldPruneThreshold) {
-              if (this.memories.deleteMemory(card.id)) prunedColdCards++;
+              if (this.memories.archive(card.id)) prunedColdCards++;
               continue;
             }
             if (nextImp !== imp) {

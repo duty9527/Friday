@@ -167,6 +167,16 @@ export interface MemorySynapse {
   updatedAt: number;
 }
 export interface MemoryCard {
+  category?: import('./store/memory-policy.js').Category;
+  entities?: string[];
+  sourceMessageIds?: string[];
+  sourceTaskIds?: string[];
+  originKind?: 'chat' | 'task' | 'dream' | 'router' | 'manual' | 'review';
+  pendingReview?: string;
+  verifiedAt?: number;
+  confirmations?: number;
+  corrections?: number;
+  predecessors?: string[];
   id: string; topic: string; content: string; tags: string[];
   cwd?: string; sourceMessageId?: string; sourceTaskId?: string;
   supersededBy?: string; supersedes?: string;
@@ -183,6 +193,7 @@ export interface MemoryDirectory {
   totalActive: number; truncated: boolean; items: MemoryDirectoryItem[];
 }
 export interface ContextSearchHit {
+  recallReason?: string;
   kind: 'memory' | 'work' | 'message';
   id: string; score: number; at: number;
   title: string; snippet: string; cwd?: string;
