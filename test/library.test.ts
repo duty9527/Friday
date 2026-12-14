@@ -22,7 +22,7 @@ test('unlocked Friday does not grant library access', async () => {
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
     for (const path of ['', '/file?id=0', '/file?source=album&id=1&preview=small']) {
-      const response = await fetch('http://127.0.0.1:' + address.port + '/api/library' + path);
+      const response: Response = await fetch('http://127.0.0.1:' + address.port + '/api/library' + path);
       assert.equal(response.status, 401);
     }
   } finally {
