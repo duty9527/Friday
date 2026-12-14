@@ -33,6 +33,7 @@ test('1. action-ack classifies device-control/write vs read-only fast queries an
   assert.equal(shouldEmitVoiceActionAck('health-scale', 'measure-start', {}), false);
   assert.equal(shouldEmitVoiceActionAck('laifen', 'monitor-start', {}), false);
   assert.equal(shouldEmitVoiceActionAck('music', 'next', {}), false);
+  assert.equal(shouldEmitVoiceActionAck('miot', 'say', { text: '测试' }), false);
   assert.equal(resolveVoiceActionAckText('miot', 'get', {}, '好的，查询中'), undefined);
 
   // Custom ack is sanitized and used for eligible actions

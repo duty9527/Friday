@@ -87,7 +87,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   udpTimeoutMs: 3500,
 });
 
-export const ACTIONS = ['status', 'dashboard', 'mesh', 'geek', 'scene', 'devices', 'get', 'set', 'cook', 'action', 'command', 'config'];
+export const ACTIONS = ['status', 'dashboard', 'mesh', 'geek', 'scene', 'devices', 'get', 'set', 'cook', 'action', 'command', 'say', 'config'];
 
 const HUB_CENTRAL_DIR = '/data/other/central';
 export const HUB_TAR_COMMAND = `tar -C ${HUB_CENTRAL_DIR} -cf - share/custom/devInfo local/hotdatasync`;
@@ -1807,6 +1807,53 @@ export function buildMibrainCommand(text, { speakReply = false } = {}) {
   return `ubus -t 5 call mibrain ai_service ${shQuote(payload)}`;
 }
 
+/** Verbatim LX06 TTS command (`mibrain text_to_speech` with `/usr/sbin/tts_play.sh` fallback). */
+export function buildLx06TtsCommand(text) {
+  const payload = JSON.stringify({ text, save: 0 });
+  return `rm -f /tmp/friday_led_tok; touch /tmp/friday_speaking; (/bin/shut_led 1 >/dev/null 2>&1; /bin/shut_led 2 >/dev/null 2>&1 || true); ubus -t 5 call mibrain text_to_speech ${shQuote(payload)} || /usr/sbin/tts_play.sh ${shQuote(text)}`;
+}
+
+function buildLx06VolumeCommand(volume) {
+  const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+  return `ubus -t 5 call mediaplayer player_set_volume ${shQuote(JSON.stringify({ volume: clamped, media: 'common', tts_silence: true }))}`;
+}
+
+function parseLx06Volume(stdout) {
+  const raw = String(stdout ?? '').trim();
+  if (!raw) return null;
+  let outer;
+  try {
+    outer = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  let info = outer?.info;
+  if (typeof info === 'string') {
+    try {
+      info = JSON.parse(info);
+    } catch {
+      info = null;
+    }
+  }
+  if (!info || typeof info !== 'object') {
+    info = outer;
+  }
+  const vol = Number(info?.volume);
+  return Number.isFinite(vol) ? Math.max(0, Math.min(100, Math.round(vol))) : null;
+}
+
+function cleanTtsText(text) {
+  if (typeof text !== 'string') throw new MiotError('请提供 1 至 200 字的播报文本。');
+  const cleaned = text.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  if (!cleaned) throw new MiotError(`请提供 1 至 ${MAX_NLP_TEXT} 字的播报文本。`);
+  if (cleaned.length > MAX_NLP_TEXT) throw new MiotError(`播报文本过长（最多 ${MAX_NLP_TEXT} 字）。`);
+  return cleaned;
+}
+
+function isExplicitLx06Selector(device) {
+  return typeof device === 'string' && /^(?:lx06|xiaoai-lx06|客厅小爱|客厅的小爱|客厅小爱音箱)$/i.test(device.trim());
+}
+
 function cleanNlpText(text) {
   const t = String(text ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
   if (!t) throw new MiotError('请提供要发送给小爱的 text。');
@@ -2344,6 +2391,159 @@ async function handleCommand(ctx) {
   } catch (err) {
     return failure('小爱指令失败', errMsg(err), { speaker: speakerView, text });
   }
+}
+
+// ---- say ------------------------------------------------------------------
+
+async function handleLx06Say(ctx, text, resolvedDevice = undefined) {
+  const { args } = ctx;
+  const title = '小爱播报失败';
+  let volume;
+  if (args.volume !== undefined) {
+    if (typeof args.volume === 'boolean' || (typeof args.volume === 'string' && !args.volume.trim()) || typeof args.volume === 'object') {
+      return failure(title, 'volume 必须为 0 到 100 的整数。');
+    }
+    const parsedVol = Number(args.volume);
+    if (!Number.isInteger(parsedVol) || parsedVol < 0 || parsedVol > 100) {
+      return failure(title, 'volume 必须为 0 到 100 的整数。');
+    }
+    volume = parsedVol;
+  }
+  const restoreVolume = args.restoreVolume === true || args.restoreVolume === 'true';
+
+  const speaker = await discoverSpeakerSsh({ speakerSsh: args.speakerSsh, dataDir: ctx.paths.dataDir, homeDir: ctx.paths.homeDir });
+  const speakerView = { id: speaker.id, userHost: speaker.userHost, ...(speaker.port ? { port: speaker.port } : {}), source: speaker.source };
+  const deviceView = resolvedDevice ? publicDevice(resolvedDevice) : undefined;
+  const command = buildLx06TtsCommand(text);
+  const baseData = {
+    transport: 'xiaoai_tts',
+    speaker: speakerView,
+    ...(deviceView ? { device: deviceView } : {}),
+    text,
+    ...(volume !== undefined ? { volume, restoreVolume } : {}),
+  };
+
+  if (isDry(args)) {
+    return success('小爱原文播报（预演）', `将通过 ${speaker.id} 原文播报：${text}`, {
+      ...baseData,
+      dryRun: true,
+      command,
+    });
+  }
+
+  let previousVolume = null;
+  if (volume !== undefined) {
+    if (restoreVolume) {
+      try {
+        const statusRes = await ctx.sshText(speaker, 'ubus -t 5 call mediaplayer player_get_play_status', 5_000);
+        if (statusRes.code === 0) {
+          previousVolume = parseLx06Volume(statusRes.stdout);
+        }
+      } catch {
+        // Best-effort read of previous volume; proceed with requested volume even if status probe fails.
+      }
+    }
+    const volRes = await ctx.sshText(speaker, buildLx06VolumeCommand(volume), 8_000);
+    if (volRes.code !== 0) {
+      return failure(title, `设置 ${speaker.id} 音量至 ${volume} 失败 (ssh code=${volRes.code})：${volRes.stderr || volRes.stdout || '无输出'}`, baseData);
+    }
+  }
+
+  try {
+    const sent = await ctx.sshText(speaker, command, 12_000);
+    const stdout = String(sent.stdout ?? '').trim().slice(0, 300);
+    const stderr = String(sent.stderr ?? '').trim().slice(0, 200);
+    if (sent.code !== 0) {
+      return failure(title, `通过 ${speaker.id} 播报失败 (ssh code=${sent.code})：${stderr || stdout || '无输出'}`, {
+        ...baseData,
+        exitCode: sent.code,
+      });
+    }
+    if (stdout) {
+      try {
+        const parsed = JSON.parse(stdout);
+        if (parsed && typeof parsed.code === 'number' && parsed.code !== 0) {
+          return failure(title, `${speaker.id} 播报接口返回 code=${parsed.code}。`, {
+            ...baseData,
+            exitCode: sent.code,
+            output: stdout,
+          });
+        }
+      } catch {
+        // Non-JSON stdout (e.g. fallback tts_play.sh) is treated as accepted when exitCode === 0.
+      }
+    }
+
+    /** @type {Record<string, unknown>} */
+    const resultData = {
+      ...baseData,
+      exitCode: sent.code,
+      output: stdout,
+      ...(previousVolume !== null ? { previousVolume } : {}),
+    };
+
+    if (volume !== undefined && restoreVolume && previousVolume !== null && previousVolume !== volume) {
+      const waitMs = Math.max(2_500, Math.min(12_000, text.length * 260 + 1_200));
+      await ctx.sleep(waitMs);
+      try {
+        const restoreRes = await ctx.sshText(speaker, buildLx06VolumeCommand(previousVolume), 8_000);
+        if (restoreRes.code === 0) {
+          resultData.restoredVolume = previousVolume;
+        } else {
+          resultData.restoreVolumeError = String(restoreRes.stderr || restoreRes.stdout || `exit=${restoreRes.code}`).trim().slice(0, 200);
+        }
+      } catch (err) {
+        resultData.restoreVolumeError = errMsg(err);
+      }
+    }
+
+    return success(
+      '小爱原文播报',
+      `已通过 ${speaker.id} 下发原文播报：「${text}」（设备已受理，未确认现场出声）`,
+      resultData,
+    );
+  } catch (err) {
+    return failure(title, errMsg(err), baseData);
+  }
+}
+
+async function handleSay(ctx) {
+  const { args } = ctx;
+  const title = '小爱播报失败';
+  let text;
+  try {
+    text = cleanTtsText(args.text);
+  } catch (err) {
+    return failure(title, errMsg(err));
+  }
+
+  if (args.did === undefined && args.room === undefined && (args.device === undefined || isExplicitLx06Selector(args.device))) {
+    return await handleLx06Say(ctx, text);
+  }
+
+  let device;
+  try {
+    device = await resolveFromArgs(ctx);
+  } catch (err) {
+    return failFromError(title, err);
+  }
+  const blocked = assertNotProtected(ctx, device, title);
+  if (blocked) return blocked;
+
+  if (device.model === 'xiaomi.wifispeaker.lx06') {
+    return await handleLx06Say(ctx, text, device);
+  }
+  if (device.model === 'xiaomi.wifispeaker.oh2p') {
+    if (args.volume !== undefined) {
+      return failure(title, `「${fullName(device)}」（OH2P）局域网原文播报暂不支持同时设置 volume，请省略 volume 参数。`, {
+        device: publicDevice(device),
+      });
+    }
+    return await handleSpeakerAnnouncement(ctx);
+  }
+  return failure(title, `未为「${fullName(device)}」配置局域网原文播报，不会改发默认音箱。`, {
+    device: publicDevice(device),
+  });
 }
 
 // ---- mesh / geek / scene / dashboard --------------------------------------
@@ -3486,6 +3686,7 @@ export async function runAction(action = 'status', args = {}, deps = {}) {
       case 'cook': result = await handleCook(ctx); break;
       case 'action': result = await handleActionCall(ctx); break;
       case 'command': result = await handleCommand(ctx); break;
+      case 'say': result = await handleSay(ctx); break;
       case 'config': result = await handleConfig(ctx); break;
       default: result = failure('米家操作失败', `未实现的动作 ${name}`);
     }

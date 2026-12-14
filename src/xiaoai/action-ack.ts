@@ -69,6 +69,9 @@ export function shouldEmitVoiceActionAck(
   if (p === 'music' && MUSIC_SILENT_ACTIONS.has(a)) {
     return false;
   }
+  if (p === 'miot' && a === 'say') {
+    return false;
+  }
   if (p === 'health-scale' && a === 'measure-start') {
     return false;
   }

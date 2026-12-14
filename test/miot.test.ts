@@ -21,6 +21,7 @@ import {
   buildCentralOverviewScript,
   buildFryerGetParams,
   buildFryerStartInputs,
+  buildLx06TtsCommand,
   buildMibrainCommand,
   buildMipsRemoteScript,
   buildSafeGeekUrl,
@@ -430,7 +431,15 @@ function createMockHarness(opts: MockHarnessOptions) {
         if (opts.speakerReachable === false) return { stdout: '', stderr: 'Host unreachable', code: 255 };
         return { stdout: 'FRIDAY_OK\n1\n', stderr: '', code: 0 };
       }
-      if (cmd.includes('ubus -t 5 call mibrain ai_service')) {
+      if (cmd.includes('ubus -t 5 call mibrain ai_service') || cmd.includes('mibrain text_to_speech')) {
+        if (opts.speakerReachable === false) return { stdout: '', stderr: 'ssh failed', code: 255 };
+        return { stdout: '{"code":0}', stderr: '', code: 0 };
+      }
+      if (cmd.includes('player_get_play_status')) {
+        if (opts.speakerReachable === false) return { stdout: '', stderr: 'ssh failed', code: 255 };
+        return { stdout: JSON.stringify({ code: 0, info: JSON.stringify({ status: 0, volume: 42 }) }), stderr: '', code: 0 };
+      }
+      if (cmd.includes('player_set_volume')) {
         if (opts.speakerReachable === false) return { stdout: '', stderr: 'ssh failed', code: 255 };
         return { stdout: '{"code":0}', stderr: '', code: 0 };
       }
@@ -1384,6 +1393,73 @@ test('miot command never falls back to LX06 or repeats an OH2P announcement with
       assert.match(res.message, message);
     }
     assert.equal(h.sshTextCalls.length, 0);
+  });
+});
+
+test('miot say uses LX06 mibrain text_to_speech by default, supports volume/restoreVolume, and routes OH2P to local UDP', async () => {
+  await withTmp(async dir => {
+    const h = createMockHarness({ dir });
+    await runAction('config', { customAliases: { 卧室小爱: '60000208' } }, h.deps);
+
+    const dry = await runAction('say', { text: '蛋蛋你来接我吗', dryRun: true }, h.deps);
+    assert.equal(dry.ok, true);
+    assert.equal(dry.data.dryRun, true);
+    assert.equal(dry.data.transport, 'xiaoai_tts');
+    assert.match(dry.data.command, /mibrain text_to_speech/);
+    assert.match(dry.data.command, /tts_play\.sh/);
+    assert.doesNotMatch(dry.data.command, /ai_service/);
+    assert.equal(dry.data.command, buildLx06TtsCommand('蛋蛋你来接我吗'));
+    assert.equal(h.sshTextCalls.length, 0);
+
+    for (const selector of [{}, { device: 'lx06' }, { device: '客厅小爱' }, { did: '60000104' }]) {
+      const prevCount: number = h.sshTextCalls.length;
+      const res = await runAction('say', { ...selector, text: '郭蛋蛋，该起床了！' }, h.deps);
+      assert.equal(res.ok, true);
+      assert.equal(res.data.transport, 'xiaoai_tts');
+      assert.match(res.message, /未确认现场出声/);
+      assert.equal(h.sshTextCalls.length, prevCount + 1);
+      assert.match(h.sshTextCalls.at(-1)!.cmd, /mibrain text_to_speech/);
+      assert.doesNotMatch(h.sshTextCalls.at(-1)!.cmd, /ai_service/);
+    }
+    assert.equal(h.udpCalls.length, 0);
+
+    const callsBeforeVol = h.sshTextCalls.length;
+    const withVol = await runAction('say', { text: '起床了', volume: 90, restoreVolume: true }, h.deps);
+    assert.equal(withVol.ok, true);
+    assert.equal(withVol.data.volume, 90);
+    assert.equal(withVol.data.previousVolume, 42);
+    assert.equal(withVol.data.restoredVolume, 42);
+    const volCmds = h.sshTextCalls.slice(callsBeforeVol).map(c => c.cmd);
+    assert.equal(volCmds.length, 4);
+    assert.match(volCmds[0]!, /player_get_play_status/);
+    assert.match(volCmds[1]!, /player_set_volume.*"volume":90/);
+    assert.match(volCmds[2]!, /mibrain text_to_speech/);
+    assert.match(volCmds[3]!, /player_set_volume.*"volume":42/);
+
+    for (const badVol of [-1, 101, 12.5, 'abc', '', true]) {
+      const bad = await runAction('say', { text: '测试', volume: badVol }, h.deps);
+      assert.equal(bad.ok, false);
+    }
+
+    const sshCallsBeforeOh2p = h.sshTextCalls.length;
+    const oh2p = await runAction('say', { device: '卧室小爱', text: '卧室播报测试' }, h.deps);
+    assert.equal(oh2p.ok, true);
+    assert.equal(oh2p.data.transport, 'miio_udp');
+    assert.equal(h.sshTextCalls.length, sshCallsBeforeOh2p);
+    assert.deepEqual(h.udpCalls.at(-1)!.params, {
+      did: '60000208',
+      siid: 7,
+      aiid: 3,
+      in: [{ piid: 1, value: '卧室播报测试' }],
+    });
+
+    const oh2pWithVol = await runAction('say', { device: '卧室小爱', text: '测试', volume: 80 }, h.deps);
+    assert.equal(oh2pWithVol.ok, false);
+    assert.match(oh2pWithVol.message, /OH2P/);
+
+    for (const invalid of [{ text: '   ' }, { device: '不存在的音箱', text: '测试' }, { device: '空气炸锅', text: '测试' }]) {
+      assert.equal((await runAction('say', invalid, h.deps)).ok, false);
+    }
   });
 });
 
