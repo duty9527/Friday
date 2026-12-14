@@ -581,7 +581,7 @@ async function serveRecordingFile(
 
   const virtualSnap = await resolveVirtualFmp4ForRequest(fileReal, fileSize, mtimeMs, bucket, url);
   const size = virtualSnap ? virtualSnap.safeSize + virtualSnap.mfra.length : fileSize;
-  const cacheControl = virtualSnap ? 'no-store' : 'private, max-age=60';
+  const cacheControl = virtualSnap ? 'no-store' : 'private, max-age=3600';
 
   response.socket?.setTimeout(0);
   const method = incoming.method ?? 'GET';

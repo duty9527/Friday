@@ -1,5 +1,14 @@
 import { SelectField, SelectItem } from '@/components/ui/select-field';
-import { locateRecording, playbackPeriods, startSecond } from '@friday/web/shared/camera-playback.js';
+import {
+  buildRecordingSrc,
+  clipKey,
+  locateRecording,
+  playbackPeriods,
+  type PlaybackSlot,
+  resolveSlotSelection,
+  shouldPreloadNextClip,
+  startSecond,
+} from '@friday/web/shared/camera-playback.js';
 import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/auth-http.js';
 import { errorText } from '@friday/web/shared/format.js';
 import {
@@ -436,7 +445,6 @@ export default function CameraSurface() {
   const [recDate, setRecDate] = useState('');
   const [recItems, setRecItems] = useState<RecordingItemView[]>([]);
   const [activeRec, setActiveRec] = useState<RecordingItemView | null>(null);
-  const [recPlayNonce, setRecPlayNonce] = useState(1);
   const [recStatus, setRecStatus] = useState<'loading' | 'playing' | 'error'>('loading');
   const [playbackRate, setPlaybackRate] = useState<0.5 | 1 | 2 | 4>(1);
   const [elapsed, setElapsed] = useState(0);
@@ -472,7 +480,16 @@ export default function CameraSurface() {
   }, []);
   const [rawDeletion, setRawDeletion] = useState<{ files: RecordingItemView[]; description: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
-  const recVideoRef = useRef<HTMLVideoElement | null>(null);
+  const slotVideoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
+  const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
+  const activeSlotRef = useRef<0 | 1>(0);
+  const [videoSlots, setVideoSlots] = useState<[PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>]>([
+    { clip: null, src: '', nonce: 0 },
+    { clip: null, src: '', nonce: 0 },
+  ]);
+  const videoSlotsRef = useRef(videoSlots);
+  const standbyFailedRef = useRef(false);
+  const nonceRef = useRef(1);
 
   // Config editor state
   const [cfgStorageDir, setCfgStorageDir] = useState('/mnt/data/camera');
@@ -1402,12 +1419,6 @@ export default function CameraSurface() {
     return `${data.streamUrls.snapshotUrl}&_s=${snapNonce}`;
   }, [data?.streamUrls, snapNonce]);
 
-  const activeRecSrc = useMemo(() => {
-    if (!activeRec) return '';
-    const sep = activeRec.playUrl.includes('?') ? '&' : '?';
-    return `${activeRec.playUrl}${sep}_r=${recPlayNonce}`;
-  }, [activeRec, recPlayNonce]);
-
   const segmentSeconds = data?.config.segmentSeconds ?? 60;
   const activeRecMeta = useMemo(
     () => (activeRec ? formatSegmentRange(activeRec, segmentSeconds) : null),
@@ -1423,6 +1434,36 @@ export default function CameraSurface() {
   const newerRec = periods[periodIndex - 1]?.first;
   const nextClip = activeIndex > 0 ? recItems[activeIndex - 1] : undefined;
 
+  const getActiveVideo = useCallback(() => slotVideoRefs.current[activeSlotRef.current], []);
+
+  const releaseVideoElement = useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    el.pause();
+    el.muted = true;
+    if (el.hasAttribute('src')) {
+      el.removeAttribute('src');
+      el.load();
+    }
+  }, []);
+
+  const attemptPlay = useCallback((video: HTMLVideoElement, slot: 0 | 1) => {
+    const source = video.currentSrc;
+    return video.play().catch(async error => {
+      if (slot !== activeSlotRef.current || video !== slotVideoRefs.current[slot] || video.currentSrc !== source || error.name === 'AbortError') return;
+      if (error.name === 'NotAllowedError' && !video.muted) {
+        video.muted = true;
+        setMuted(true);
+        try {
+          await video.play();
+          return;
+        } catch { /* Show the manual control if muted playback is also blocked. */ }
+      }
+      if (slot === activeSlotRef.current && video === slotVideoRefs.current[slot] && video.currentSrc === source) {
+        setPaused(video.paused);
+      }
+    });
+  }, []);
+
   useEffect(() => {
     if (liveMode !== 'snapshot' && currentLiveSrc) {
       setLiveStatus('connecting');
@@ -1430,28 +1471,193 @@ export default function CameraSurface() {
   }, [currentLiveSrc, liveMode]);
 
   useEffect(() => {
-    if (activeRecSrc) {
-      setRecStatus('loading');
-    }
-  }, [activeRecSrc]);
+    const el = slotVideoRefs.current[activeSlot];
+    if (el) el.playbackRate = playbackRate;
+  }, [playbackRate, activeSlot, videoSlots]);
 
   useEffect(() => {
-    if (recVideoRef.current) {
-      recVideoRef.current.playbackRate = playbackRate;
+    for (const slot of [0, 1] as const) {
+      const el = slotVideoRefs.current[slot];
+      if (el) el.muted = slot === activeSlot ? muted : true;
     }
-  }, [playbackRate, activeRecSrc]);
+  }, [muted, activeSlot]);
+
+  // Keep slots synced when activeRec is changed externally (e.g. loadRecordings initial pick / date switch)
+  useEffect(() => {
+    if (!activeRec) {
+      releaseVideoElement(slotVideoRefs.current[0]);
+      releaseVideoElement(slotVideoRefs.current[1]);
+      const cleared: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
+        { clip: null, src: '', nonce: 0 },
+        { clip: null, src: '', nonce: 0 },
+      ];
+      videoSlotsRef.current = cleared;
+      setVideoSlots(cleared);
+      standbyFailedRef.current = false;
+      return;
+    }
+    const curSlot = activeSlotRef.current;
+    const curEntry = videoSlotsRef.current[curSlot];
+    if (
+      curEntry.clip &&
+      clipKey(curEntry.clip) === clipKey(activeRec) &&
+      (!activeRec.recordingActive || curEntry.clip.playUrl === activeRec.playUrl) &&
+      curEntry.src
+    ) {
+      return;
+    }
+    const standbySlot = (1 - curSlot) as 0 | 1;
+    releaseVideoElement(slotVideoRefs.current[standbySlot]);
+    const useNonce = activeRec.recordingActive ? ++nonceRef.current : 0;
+    const nextSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
+      { clip: null, src: '', nonce: 0 },
+      { clip: null, src: '', nonce: 0 },
+    ];
+    nextSlots[curSlot] = {
+      clip: activeRec,
+      src: buildRecordingSrc(activeRec.playUrl, useNonce),
+      nonce: useNonce,
+    };
+    videoSlotsRef.current = nextSlots;
+    setVideoSlots(nextSlots);
+    standbyFailedRef.current = false;
+    setRecStatus('loading');
+  }, [activeRec, releaseVideoElement]);
+
+  // Preload next completed raw clip into the standby video slot while active clip is playing
+  useEffect(() => {
+    const standby = (1 - activeSlot) as 0 | 1;
+    const clearStandbySlot = () => {
+      const sb = videoSlotsRef.current[standby];
+      if (!sb.clip && !sb.src) return;
+      releaseVideoElement(slotVideoRefs.current[standby]);
+      const nextSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
+        { ...videoSlotsRef.current[0] },
+        { ...videoSlotsRef.current[1] },
+      ];
+      nextSlots[standby] = { clip: null, src: '', nonce: 0 };
+      videoSlotsRef.current = nextSlots;
+      setVideoSlots(nextSlots);
+    };
+
+    if (tab !== 'recordings') {
+      slotVideoRefs.current[0]?.pause();
+      slotVideoRefs.current[1]?.pause();
+      clearStandbySlot();
+      return;
+    }
+
+    if (nextClip && shouldPreloadNextClip(activeRec, nextClip, recStatus === 'playing')) {
+      const sb = videoSlotsRef.current[standby];
+      if (sb.clip && clipKey(sb.clip) === clipKey(nextClip) && sb.src) return;
+      standbyFailedRef.current = false;
+      const nextSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
+        { ...videoSlotsRef.current[0] },
+        { ...videoSlotsRef.current[1] },
+      ];
+      nextSlots[standby] = {
+        clip: nextClip,
+        src: buildRecordingSrc(nextClip.playUrl, 0),
+        nonce: 0,
+      };
+      videoSlotsRef.current = nextSlots;
+      setVideoSlots(nextSlots);
+    } else if (recStatus === 'playing' || !activeRec || recBucket !== 'raw' || !nextClip || nextClip.recordingActive) {
+      clearStandbySlot();
+    }
+  }, [tab, recBucket, activeSlot, recStatus, activeRec, nextClip, releaseVideoElement]);
 
   const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0, stayPaused = false) => {
+    const res = resolveSlotSelection({
+      slots: videoSlotsRef.current,
+      activeSlot: activeSlotRef.current,
+      target: item,
+      forceRefresh,
+      nextNonce: ++nonceRef.current,
+      standbyFailed: standbyFailedRef.current,
+    });
+
+    if (res.reusedStandby) {
+      const prevVideo = slotVideoRefs.current[activeSlotRef.current];
+      const nextVideo = slotVideoRefs.current[res.activeSlot];
+      // Flip activeSlotRef before pausing prevVideo so prevVideo's onPause is ignored
+      activeSlotRef.current = res.activeSlot;
+      setActiveSlot(res.activeSlot);
+      if (prevVideo) {
+        prevVideo.pause();
+        prevVideo.muted = true;
+      }
+      setActiveRec(item);
+      setElapsed(offset);
+      setPreview(null);
+      if (nextVideo) {
+        nextVideo.muted = muted;
+        nextVideo.playbackRate = playbackRate;
+        if (nextVideo.readyState >= 1) {
+          if (Math.abs(nextVideo.currentTime - offset) > 0.05) nextVideo.currentTime = offset;
+          seekOffset.current = 0;
+        } else {
+          seekOffset.current = offset;
+        }
+      } else {
+        seekOffset.current = offset;
+      }
+      if (stayPaused) {
+        playOnReady.current = false;
+        nextVideo?.pause();
+        setPaused(true);
+        setRecStatus(nextVideo && nextVideo.readyState >= 2 ? 'playing' : 'loading');
+      } else if (nextVideo && nextVideo.readyState >= 2) {
+        playOnReady.current = false;
+        setRecStatus('playing');
+        setPaused(false);
+        void attemptPlay(nextVideo, res.activeSlot);
+      } else {
+        playOnReady.current = true;
+        setRecStatus('loading');
+        setPaused(true);
+      }
+      return;
+    }
+
+    if (res.unchanged) {
+      const video = slotVideoRefs.current[activeSlotRef.current];
+      setElapsed(offset);
+      setPreview(null);
+      if (video && video.readyState >= 1) {
+        seekOffset.current = 0;
+        if (Math.abs(video.currentTime - offset) > 0.05) video.currentTime = offset;
+      } else {
+        seekOffset.current = offset;
+      }
+      if (stayPaused) {
+        playOnReady.current = false;
+        video?.pause();
+        setPaused(true);
+      } else if (video && video.readyState >= 2) {
+        playOnReady.current = false;
+        setRecStatus('playing');
+        setPaused(false);
+        void attemptPlay(video, activeSlotRef.current);
+      } else {
+        playOnReady.current = true;
+        setRecStatus('loading');
+      }
+      return;
+    }
+
+    const standbySlot = (1 - activeSlotRef.current) as 0 | 1;
+    releaseVideoElement(slotVideoRefs.current[standbySlot]);
+    videoSlotsRef.current = res.slots;
+    setVideoSlots(res.slots);
+    standbyFailedRef.current = false;
     playOnReady.current = !stayPaused;
     setElapsed(offset);
     setPreview(null);
     seekOffset.current = offset;
     setActiveRec(item);
     setRecStatus('loading');
-    if (forceRefresh || item.recordingActive || (activeRec?.relPath === item.relPath && activeRec?.bucket === item.bucket)) {
-      setRecPlayNonce(n => n + 1);
-    }
-  }, [activeRec]);
+  }, [attemptPlay, muted, playbackRate, releaseVideoElement]);
 
   const requestRawDeletion = (clips: RecordingItemView[]) => {
     const cutoff = Date.now() - 120_000;
@@ -1498,32 +1704,35 @@ export default function CameraSurface() {
   };
 
   const handleRefreshActiveRecording = () => {
-    playOnReady.current = true;
-    setRecPlayNonce(n => n + 1);
-    setRecStatus('loading');
+    if (activeRec) {
+      selectRecording(activeRec, true, 0, false);
+    } else {
+      playOnReady.current = true;
+      setRecStatus('loading');
+    }
     void loadRecordings(recBucket, recDate);
   };
 
   const seekPeriod = (second: number) => {
     setPreview(null);
+    const video = getActiveVideo();
     if (!period) {
-      if (activeRec?.bucket === 'saved' && recVideoRef.current) recVideoRef.current.currentTime = second;
+      if (activeRec?.bucket === 'saved' && video) video.currentTime = second;
       return;
     }
     const target = Math.max(period.start, Math.min(period.end - 1, second));
     const hit = locateRecording(recItems, target, segmentSeconds);
     if (!hit) return;
-    const video = recVideoRef.current;
     if (video && video.readyState >= 1 && hit.clip.relPath === activeRec?.relPath) {
       video.currentTime = hit.offset;
       setElapsed(hit.offset);
     } else {
-      selectRecording(hit.clip, true, hit.offset, video?.paused && !video.ended);
+      selectRecording(hit.clip, false, hit.offset, Boolean(video?.paused && !video.ended));
     }
   };
 
   const togglePlayback = () => {
-    const video = recVideoRef.current;
+    const video = getActiveVideo();
     if (!video) return;
     playOnReady.current = false;
     if (video.paused) void video.play().catch(() => setPaused(true));
@@ -1531,7 +1740,7 @@ export default function CameraSurface() {
   };
 
   const seekRecordingBy = (deltaSec: number) => {
-    const el = recVideoRef.current;
+    const el = getActiveVideo();
     if (!el || !Number.isFinite(el.currentTime)) return;
     if (period && activeRec) return seekPeriod(startSecond(activeRec) + el.currentTime + deltaSec);
     const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
@@ -2193,73 +2402,94 @@ export default function CameraSurface() {
             <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black">
               {activeRec ? (
                 <>
-                  <video
-                    ref={recVideoRef}
-                    src={activeRecSrc}
-                    muted={muted}
-                    onPlay={() => setPaused(false)}
-                    onPause={() => setPaused(true)}
-                    onTimeUpdate={e => setElapsed(Math.floor(e.currentTarget.currentTime))}
-                    preload="auto"
-                    playsInline
-                    onLoadStart={() => {
-                      setRecStatus('loading');
-                      setElapsed(seekOffset.current);
-                      setSavedDuration(0);
-                      setPaused(true);
-                    }}
-                    onDurationChange={e => {
-                      if (activeRec.bucket === 'saved' && Number.isFinite(e.currentTarget.duration)) {
-                        setSavedDuration(Math.ceil(e.currentTarget.duration));
-                      }
-                    }}
-                    onLoadedMetadata={() => {
-                      if (recVideoRef.current) {
-                        recVideoRef.current.playbackRate = playbackRate;
-                        if (seekOffset.current) recVideoRef.current.currentTime = seekOffset.current;
-                        seekOffset.current = 0;
-                      }
-                    }}
-                    onCanPlay={event => {
-                      setRecStatus('playing');
-                      const video = event.currentTarget;
-                      // Consume once per source: buffering must not undo a manual pause.
-                      if (!playOnReady.current) return;
-                      playOnReady.current = false;
-                      const source = video.currentSrc;
-                      void video.play().catch(async error => {
-                        if (video !== recVideoRef.current || video.currentSrc !== source || error.name === 'AbortError') return;
-                        if (error.name === 'NotAllowedError' && !video.muted) {
-                          video.muted = true;
-                          setMuted(true);
-                          try {
-                            await video.play();
+                  {([0, 1] as const).map(slot => {
+                    const isActive = slot === activeSlot;
+                    const slotSrc = videoSlots[slot].src;
+                    return (
+                      <video
+                        key={slot}
+                        ref={el => {
+                          slotVideoRefs.current[slot] = el;
+                        }}
+                        src={slotSrc || undefined}
+                        muted={isActive ? muted : true}
+                        preload="auto"
+                        playsInline
+                        aria-hidden={!isActive}
+                        tabIndex={isActive ? undefined : -1}
+                        onPlay={() => {
+                          if (slot !== activeSlotRef.current) return;
+                          setPaused(false);
+                        }}
+                        onPause={() => {
+                          if (slot !== activeSlotRef.current) return;
+                          setPaused(true);
+                        }}
+                        onTimeUpdate={e => {
+                          if (slot !== activeSlotRef.current) return;
+                          setElapsed(Math.floor(e.currentTarget.currentTime));
+                        }}
+                        onLoadStart={() => {
+                          if (slot !== activeSlotRef.current) return;
+                          setRecStatus('loading');
+                          setElapsed(seekOffset.current);
+                          setSavedDuration(0);
+                          setPaused(true);
+                        }}
+                        onDurationChange={e => {
+                          if (slot !== activeSlotRef.current) return;
+                          if (activeRec.bucket === 'saved' && Number.isFinite(e.currentTarget.duration)) {
+                            setSavedDuration(Math.ceil(e.currentTarget.duration));
+                          }
+                        }}
+                        onLoadedMetadata={e => {
+                          if (slot !== activeSlotRef.current) return;
+                          const video = e.currentTarget;
+                          video.playbackRate = playbackRate;
+                          if (seekOffset.current) video.currentTime = seekOffset.current;
+                          seekOffset.current = 0;
+                        }}
+                        onCanPlay={event => {
+                          if (slot !== activeSlotRef.current) return;
+                          setRecStatus('playing');
+                          const video = event.currentTarget;
+                          // Consume once per source: buffering must not undo a manual pause.
+                          if (!playOnReady.current) return;
+                          playOnReady.current = false;
+                          void attemptPlay(video, slot);
+                        }}
+                        onPlaying={() => {
+                          if (slot !== activeSlotRef.current) return;
+                          setRecStatus('playing');
+                        }}
+                        onError={() => {
+                          if (slot !== activeSlotRef.current) {
+                            standbyFailedRef.current = true;
                             return;
-                          } catch { /* Show the manual control if muted playback is also blocked. */ }
-                        }
-                        if (video === recVideoRef.current && video.currentSrc === source) setPaused(video.paused);
-                      });
-                    }}
-                    onPlaying={() => setRecStatus('playing')}
-                    onError={() => setRecStatus('error')}
-                    onEnded={() => {
-                      if (recBucket === 'raw' && nextClip) {
-                        selectRecording(nextClip);
-                      }
-                    }}
-                    className={fullscreen && !fitFrame ? 'h-full w-full object-cover' : 'h-full w-full object-contain'}
-                  />
+                          }
+                          setRecStatus('error');
+                        }}
+                        onEnded={() => {
+                          if (slot !== activeSlotRef.current) return;
+                          if (recBucket === 'raw' && nextClip) {
+                            selectRecording(nextClip);
+                          }
+                        }}
+                        className={`absolute inset-0 h-full w-full ${fullscreen && !fitFrame ? 'object-cover' : 'object-contain'} ${isActive ? 'z-[1] opacity-100' : 'pointer-events-none z-0 opacity-0'}`}
+                      />
+                    );
+                  })}
                   {paused && recStatus === 'playing' && (
                     <span
                       role="img"
                       aria-label="已暂停"
-                      className="pointer-events-none absolute left-1/2 top-1/2 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/30 bg-black/60 text-white shadow-lg"
+                      className="pointer-events-none absolute left-1/2 top-1/2 z-10 flex size-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/30 bg-black/60 text-white shadow-lg"
                     >
                       <PauseIcon className="size-8 fill-current" />
                     </span>
                   )}
                   {recStatus === 'loading' && (
-                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
+                    <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/35">
                       <div className="inline-flex items-center gap-2 rounded-lg bg-black/75 px-3 py-1.5 text-xs text-white">
                         <Spinner className="size-3.5" />
                         <span>
@@ -2271,7 +2501,7 @@ export default function CameraSurface() {
                     </div>
                   )}
                   {recStatus === 'error' && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/75 p-4 text-center text-xs text-white">
+                    <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-black/75 p-4 text-center text-xs text-white">
                       <div className="inline-flex items-center gap-1.5 font-medium text-red-300">
                         <AlertCircleIcon className="size-4" />
                         <span>无法在浏览器中直接播放该片段，请重试或下载到本地播放</span>

@@ -1,9 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { locateRecording, playbackPeriods } from '../src/web/shared/camera-playback.js';
+import {
+  buildRecordingSrc,
+  locateRecording,
+  playbackPeriods,
+  type PlaybackSlot,
+  resolveSlotSelection,
+  shouldPreloadNextClip,
+} from '../src/web/shared/camera-playback.js';
 
-function clip(time: string, durationSec = 60) {
-  return { bucket: 'raw' as const, filename: time + '.mp4', date: '2026-12-12', durationSec };
+function clip(time: string, durationSec = 60, extra: Partial<{ bucket: 'raw' | 'saved'; recordingActive: boolean }> = {}) {
+  return {
+    bucket: extra.bucket ?? ('raw' as const),
+    filename: time + '.mp4',
+    relPath: `2026-12-12/${time}.mp4`,
+    date: '2026-12-12',
+    durationSec,
+    playUrl: `/api/camera-media/recording?file=${time}.mp4`,
+    recordingActive: extra.recordingActive ?? false,
+  };
 }
 
 test('mixed ten-minute and minute recordings group across keyframe jitter but skip missing minutes', () => {
@@ -34,4 +49,118 @@ test('17:00 through 17:20 is one row, removing 17:09 splits it into two exact fi
   assert.deepEqual(split.map(p => p.clips.length), [10, 9]);
   assert.equal(split[0]?.first.filename, '17-10-00.mp4');
   assert.equal(split[1]?.last.filename, '17-08-00.mp4');
+});
+
+test('buildRecordingSrc omits _r when nonce <= 0 and appends cleanly when > 0', () => {
+  assert.equal(buildRecordingSrc('/media/a.mp4?t=1', 0), '/media/a.mp4?t=1');
+  assert.equal(buildRecordingSrc('/media/a.mp4?t=1', 3), '/media/a.mp4?t=1&_r=3');
+  assert.equal(buildRecordingSrc('/media/a.mp4', 2), '/media/a.mp4?_r=2');
+});
+
+test('shouldPreloadNextClip only preloads completed raw clips while active clip is ready', () => {
+  const c1 = clip('10-00-00');
+  const c2 = clip('10-01-00');
+  const activeRec = clip('10-02-00', 60, { recordingActive: true });
+  const saved = clip('10-03-00', 60, { bucket: 'saved' });
+
+  assert.equal(shouldPreloadNextClip(c1, c2, false), false);
+  assert.equal(shouldPreloadNextClip(c1, undefined, true), false);
+  assert.equal(shouldPreloadNextClip(c1, activeRec, true), false);
+  assert.equal(shouldPreloadNextClip(c1, saved, true), false);
+  assert.equal(shouldPreloadNextClip(saved, c2, true), false);
+  assert.equal(shouldPreloadNextClip(c1, c2, true), true);
+});
+
+test('resolveSlotSelection reuses preloaded standby slot unless forced, active, or failed', () => {
+  const c1 = clip('10-00-00');
+  const c2 = clip('10-01-00');
+  const c3 = clip('10-02-00');
+  const slots: [PlaybackSlot<typeof c1>, PlaybackSlot<typeof c1>] = [
+    { clip: c1, src: c1.playUrl, nonce: 0 },
+    { clip: c2, src: c2.playUrl, nonce: 0 },
+  ];
+
+  // Hit preloaded standby slot 1 without modifying its src
+  const hitStandby = resolveSlotSelection({
+    slots,
+    activeSlot: 0,
+    target: c2,
+    forceRefresh: false,
+    nextNonce: 5,
+    standbyFailed: false,
+  });
+  assert.equal(hitStandby.reusedStandby, true);
+  assert.equal(hitStandby.unchanged, false);
+  assert.equal(hitStandby.activeSlot, 1);
+  assert.equal(hitStandby.slots[1].src, c2.playUrl);
+
+  // Hit current slot 0 when not forced -> unchanged
+  const hitCurrent = resolveSlotSelection({
+    slots,
+    activeSlot: 0,
+    target: c1,
+    forceRefresh: false,
+    nextNonce: 5,
+    standbyFailed: false,
+  });
+  assert.equal(hitCurrent.reusedStandby, false);
+  assert.equal(hitCurrent.unchanged, true);
+  assert.equal(hitCurrent.activeSlot, 0);
+
+  // standbyFailed prevents standby reuse and reloads into current slot while clearing standby
+  const failedStandby = resolveSlotSelection({
+    slots,
+    activeSlot: 0,
+    target: c2,
+    forceRefresh: false,
+    nextNonce: 5,
+    standbyFailed: true,
+  });
+  assert.equal(failedStandby.reusedStandby, false);
+  assert.equal(failedStandby.activeSlot, 0);
+  assert.equal(failedStandby.slots[0].src, c2.playUrl);
+  assert.equal(failedStandby.slots[1].src, '');
+
+  // forceRefresh uses nonce and clears standby
+  const forced = resolveSlotSelection({
+    slots,
+    activeSlot: 0,
+    target: c2,
+    forceRefresh: true,
+    nextNonce: 7,
+    standbyFailed: false,
+  });
+  assert.equal(forced.reusedStandby, false);
+  assert.equal(forced.slots[0].src, `${c2.playUrl}&_r=7`);
+  assert.equal(forced.slots[1].clip, null);
+
+  // Cold miss loads c3 into current slot and clears standby
+  const cold = resolveSlotSelection({
+    slots,
+    activeSlot: 0,
+    target: c3,
+    forceRefresh: false,
+    nextNonce: 8,
+    standbyFailed: false,
+  });
+  assert.equal(cold.reusedStandby, false);
+  assert.equal(cold.slots[0].src, c3.playUrl);
+  assert.equal(cold.slots[1].clip, null);
+
+  // recordingActive target always gets cache-busted nonce
+  const liveClip = clip('10-04-00', 60, { recordingActive: true });
+  const liveSlots: [PlaybackSlot<typeof c1>, PlaybackSlot<typeof c1>] = [
+    { clip: c1, src: c1.playUrl, nonce: 0 },
+    { clip: liveClip, src: liveClip.playUrl, nonce: 0 },
+  ];
+  const livePick = resolveSlotSelection({
+    slots: liveSlots,
+    activeSlot: 0,
+    target: liveClip,
+    forceRefresh: false,
+    nextNonce: 9,
+    standbyFailed: false,
+  });
+  assert.equal(livePick.reusedStandby, false);
+  assert.equal(livePick.slots[0].src, `${liveClip.playUrl}&_r=9`);
 });
