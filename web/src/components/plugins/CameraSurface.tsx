@@ -2919,7 +2919,7 @@ export default function CameraSurface() {
                 <CardTitle className="text-sm">196 存储配额与 AI 分析模型</CardTitle>
                 <CardDescription className="text-xs">
                   {data?.config.preserveRecordings
-                    ? '全部录像保留，接近磁盘保留余量时暂停录制，空间恢复后自动续录。'
+                    ? '保留旧录像不被配额覆盖（无人片段仍按人物分类设置清理），接近磁盘保留余量时暂停录制，空间恢复后自动续录。'
                     : '超过配额或磁盘余量不足时循环清理原片，收藏永不自动删除。'}
                 </CardDescription>
               </CardHeader>
@@ -3081,8 +3081,8 @@ export default function CameraSurface() {
                       <span>启用本地人物分类</span>
                     </label>
                     <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
-                      <Checkbox disabled={data?.config.preserveRecordings} checked={pcDeleteEmpty} onCheckedChange={v => setPcDeleteEmpty(Boolean(v))} />
-                      <span>{data?.config.preserveRecordings ? '无人片段仅标记，全部保留' : '自动删除无人片段，保留有人前后各 1 分钟'}</span>
+                      <Checkbox checked={pcDeleteEmpty} onCheckedChange={v => setPcDeleteEmpty(Boolean(v))} />
+                      <span>自动删除无人片段，保留有人前后各 1 分钟</span>
                     </label>
                     <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
                       <Checkbox checked={pcBackfillEnabled} onCheckedChange={v => setPcBackfillEnabled(Boolean(v))} />

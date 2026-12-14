@@ -266,6 +266,27 @@ export function recordPersonClassifierEvent(pluginDataDir, event) {
 }
 
 /**
+ * Record deferred deletions of previously classified `empty` segments without
+ * double-counting `classifiedEmptyCount`.
+ * @param {string} pluginDataDir
+ * @param {number} deletedCount
+ * @param {number} freedBytes
+ * @param {number} [at]
+ */
+export function recordDeferredEmptyPrune(pluginDataDir, deletedCount, freedBytes, at = Date.now()) {
+  const count = Math.max(0, Math.trunc(deletedCount || 0));
+  if (count <= 0) {
+    return loadPersonClassifierState(pluginDataDir);
+  }
+  const st = loadPersonClassifierState(pluginDataDir);
+  st.deletedEmptyCount += count;
+  st.freedEmptyBytes += Math.max(0, Math.trunc(freedBytes || 0));
+  st.lastRunAt = Math.max(st.lastRunAt || 0, at);
+  savePersonClassifierState(pluginDataDir, st);
+  return st;
+}
+
+/**
  * Ensure `yolov8n.onnx` exists locally in pluginDataDir, downloading from mirror URLs if missing.
  * @param {string} pluginDataDir
  * @param {{ fetchFn?: typeof fetch; force?: boolean; urls?: readonly string[] }} [deps]

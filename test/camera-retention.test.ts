@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { loadCameraConfig } from '../plugins/camera/index.mjs';
-import { enforceDiskQuota, isRecordingContext, setSegmentLabel, shouldPauseRecording } from '../plugins/camera/recordings.mjs';
+import { enforceDiskQuota, isRecordingContext, pruneUnprotectedEmptySegments, setSegmentLabel, shouldPauseRecording } from '../plugins/camera/recordings.mjs';
 
 test('preservation overrides deletion and pauses with a reserve before resuming', () => {
   const gb = 1024 ** 3;
@@ -20,7 +20,7 @@ test('preserve files under quota pressure and protect context across midnight an
     const configPath = join(dir, 'config.json');
     writeFileSync(configPath, JSON.stringify({ storageDir: dir, preserveRecordings: true, personClassifier: { deleteEmpty: true } }));
     const cfg = loadCameraConfig({ configPath, pluginDataDir: dir } as Parameters<typeof loadCameraConfig>[0]);
-    assert.equal(cfg.personClassifier.deleteEmpty, false);
+    assert.equal(cfg.personClassifier.deleteEmpty, true);
     const midnight = new Date(2026, 11, 13).getTime();
     const clips = [
       ['2026-12-12/23-58-00.mp4', -60, 'empty'],
@@ -43,7 +43,53 @@ test('preserve files under quota pressure and protect context across midnight an
     assert.equal(isRecordingContext(dir, 'cam', clips[0][0]), false);
     const pressure = { nowMs: midnight + 3600000, statfsFn: () => ({ bavail: 0, bsize: 1, blocks: 1 }) };
     assert.equal(enforceDiskQuota(dir, { ...pressure, preserveRecordings: cfg.preserveRecordings }).deletedCount, 0);
-    assert.equal(enforceDiskQuota(dir, pressure).deletedPaths.includes('cam/raw/' + clips[1][0]), false);
+    assert.equal(enforceDiskQuota(dir, pressure).deletedPaths.includes('cam/raw/' + clips[1]![0]), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pruneUnprotectedEmptySegments removes empty clips outside person/unknown context', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'camera-prune-empty-'));
+  try {
+    const midnight = new Date(2026, 11, 13).getTime();
+    const clips = [
+      ['2026-12-12/23-58-00.mp4', -60, 'empty'],
+      ['2026-12-12/23-59-00.mp4', -20, 'empty'],
+      ['2026-12-12/23-59-40.mp4', 0, 'empty'],
+      ['2026-12-13/00-00-00.mp4', 60, 'person'],
+      ['2026-12-13/00-01-00.mp4', 120, 'empty'],
+      ['2026-12-13/00-02-00.mp4', 180, 'empty'],
+      ['2026-12-13/00-03-00.mp4', 240, 'unknown'],
+    ] as const;
+    for (const [path, end, label] of clips) {
+      const file = join(dir, 'cam', 'raw', path);
+      mkdirSync(join(file, '..'), { recursive: true });
+      writeFileSync(file, 'video');
+      const time = new Date(midnight + end * 1000);
+      utimesSync(file, time, time);
+      setSegmentLabel(dir, 'cam', path, { label, personCount: 0, maxScore: 0, classifiedAt: midnight, source: 'test' });
+    }
+
+    const firstPrune = pruneUnprotectedEmptySegments(dir, 'cam', { nowMs: midnight + 3600000 });
+    assert.deepEqual(firstPrune.deletedPaths, ['cam/raw/2026-12-12/23-58-00.mp4']);
+    assert.equal(existsSync(join(dir, 'cam', 'raw', clips[0][0])), false);
+    for (const i of [1, 2, 3, 4, 5, 6]) {
+      assert.equal(existsSync(join(dir, 'cam', 'raw', clips[i]![0])), true);
+    }
+
+    setSegmentLabel(dir, 'cam', clips[6][0], { label: 'empty', personCount: 0, maxScore: 0, classifiedAt: midnight + 300_000, source: 'test' });
+    const secondPrune = pruneUnprotectedEmptySegments(dir, 'cam', { nowMs: midnight + 3600000 });
+    assert.deepEqual(secondPrune.deletedPaths.sort(), [
+      'cam/raw/2026-12-13/00-02-00.mp4',
+      'cam/raw/2026-12-13/00-03-00.mp4',
+    ]);
+    for (const i of [1, 2, 3, 4]) {
+      assert.equal(existsSync(join(dir, 'cam', 'raw', clips[i]![0])), true);
+    }
+    for (const i of [5, 6]) {
+      assert.equal(existsSync(join(dir, 'cam', 'raw', clips[i]![0])), false);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

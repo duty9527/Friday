@@ -618,6 +618,80 @@ export function isRecordingContext(storageDir, cameraId, relPath) {
 }
 
 /**
+ * Batch-delete inactive `empty` raw segments that fall outside `protectedContext`,
+ * updating `.segment-labels.json` once and pruning emptied non-today date directories.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {{ nowMs?: number; activeGraceMs?: number }} [options]
+ * @returns {{ deletedCount: number; freedBytes: number; deletedPaths: string[] }}
+ */
+export function pruneUnprotectedEmptySegments(storageDir, cameraId, options = {}) {
+  if (!CAM_ID_RE.test(cameraId)) {
+    return { deletedCount: 0, freedBytes: 0, deletedPaths: [] };
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const activeGraceMs = options.activeGraceMs ?? 120_000;
+  const rawRoot = resolve(storageDir, cameraId, 'raw');
+  const { raw } = scanCameraRecordings(storageDir, cameraId, { nowMs });
+  const keep = protectedContext(raw);
+
+  let deletedCount = 0;
+  let freedBytes = 0;
+  /** @type {string[]} */
+  const deletedPaths = [];
+  /** @type {string[]} */
+  const removedRelPaths = [];
+  /** @type {Set<string>} */
+  const touchedDateDirs = new Set();
+
+  for (const seg of raw) {
+    if (seg.personLabel !== 'empty') continue;
+    if (nowMs - seg.mtimeMs <= activeGraceMs) continue;
+    if (keep.has(seg)) continue;
+    const targetPath = resolve(rawRoot, seg.relPath);
+    if (!isInside(rawRoot, targetPath) || !existsSync(targetPath)) continue;
+    try {
+      const st = lstatSync(targetPath);
+      if (!st.isFile() || st.isSymbolicLink() || nowMs - st.mtimeMs <= activeGraceMs) {
+        continue;
+      }
+      unlinkSync(targetPath);
+      deletedCount += 1;
+      freedBytes += st.size;
+      deletedPaths.push(`${cameraId}/raw/${seg.relPath}`);
+      removedRelPaths.push(seg.relPath);
+      touchedDateDirs.add(resolve(targetPath, '..'));
+    } catch {
+      /* ignore single-file delete error */
+    }
+  }
+
+  if (removedRelPaths.length > 0) {
+    try {
+      removeSegmentLabels(storageDir, cameraId, removedRelPaths);
+    } catch {
+      /* ignore label cleanup failure */
+    }
+  }
+
+  const todayUtc = new Date(nowMs).toISOString().slice(0, 10);
+  const todayLocal = localDateStrFromMs(nowMs);
+  for (const dirPath of touchedDateDirs) {
+    const dirName = basename(dirPath);
+    if (dirName === todayUtc || dirName === todayLocal) continue;
+    try {
+      if (readdirSync(dirPath).length === 0) {
+        rmdirSync(dirPath);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { deletedCount, freedBytes, deletedPaths };
+}
+
+/**
  * In preservation mode stop writing before using the disk reserve. Leave
  * room for the in-flight segment and require extra space before resuming.
  * @param {number | null} freeBytes

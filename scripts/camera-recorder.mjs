@@ -43,6 +43,7 @@ import {
   isRecordingContext,
   shouldPauseRecording,
   isTimestampAnomalyLine,
+  pruneUnprotectedEmptySegments,
   scanCameraRecordings,
   setSegmentLabel,
 } from '../plugins/camera/recordings.mjs';
@@ -54,6 +55,7 @@ import {
   getPersonDetectorModelInfo,
   isTerminalUnknownBackfillReason,
   parseRawRelPathLocalMs,
+  recordDeferredEmptyPrune,
   recordPersonClassifierEvent,
   runLocalPersonDetection,
   shouldSkipAutoBackfillSegment,
@@ -119,6 +121,7 @@ async function main() {
   let storagePaused = false;
   let lastNtpSyncAt = 0;
   let lastQuotaCheckAt = 0;
+  let lastEmptyPruneAt = 0;
   let lastCleanup = null;
   /** @type {{ pendingBackfillCount: number; scanningRelPath: string | null; lastClassifiedAt: number | null; lastScanError: string | null }} */
   const classifierStatus = {
@@ -425,7 +428,33 @@ async function main() {
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
   process.on('SIGINT', () => void shutdown('SIGINT'));
 
+  function pruneAllUnprotectedEmptySegments(nowMs = Date.now()) {
+    if (!cfg.personClassifier?.enabled || !cfg.personClassifier?.deleteEmpty) {
+      return { deletedCount: 0, freedBytes: 0 };
+    }
+    let totalDeleted = 0;
+    let totalFreed = 0;
+    for (const cam of cfg.cameras) {
+      if (!cam.enabled) continue;
+      try {
+        const res = pruneUnprotectedEmptySegments(cfg.storageDir, cam.id, { nowMs });
+        totalDeleted += res.deletedCount;
+        totalFreed += res.freedBytes;
+      } catch (err) {
+        console.warn(`[camera-classifier:${cam.id}] empty prune failed: ${sanitizeCameraError(err, cfg.cameras)}`);
+      }
+    }
+    if (totalDeleted > 0) {
+      recordDeferredEmptyPrune(paths.pluginDataDir, totalDeleted, totalFreed, nowMs);
+      console.log(
+        `[camera-classifier] pruned ${totalDeleted} unprotected empty segments, freed ${(totalFreed / (1024 * 1024)).toFixed(1)} MB`,
+      );
+    }
+    return { deletedCount: totalDeleted, freedBytes: totalFreed };
+  }
+
   mkdirSync(cfg.storageDir, { recursive: true, mode: 0o750 });
+  pruneAllUnprotectedEmptySegments();
   reconcileWorkers();
   await syncAllCameraClocks();
   writeStatus();
@@ -1157,6 +1186,10 @@ async function main() {
       }
 
       if (processedOne) {
+        const pruned = pruneAllUnprotectedEmptySegments();
+        if (pruned.deletedCount > 0 && storagePaused) {
+          reconcileWorkers();
+        }
         writeStatus();
       }
       await new Promise(r => setTimeout(r, processedOne ? 1_500 : 15_000));
@@ -1174,11 +1207,15 @@ async function main() {
           cfg = loadCameraConfig(paths);
         }
       }
+      const now = Date.now();
+      if (now - lastEmptyPruneAt >= 60_000) {
+        lastEmptyPruneAt = now;
+        pruneAllUnprotectedEmptySegments(now);
+      }
       reconcileWorkers();
       for (const w of workers.values()) {
         ensureDateDirs(cfg.storageDir, w.cam.id);
       }
-      const now = Date.now();
       if (!cfg.preserveRecordings && now - lastQuotaCheckAt >= 60_000) {
         lastQuotaCheckAt = now;
         const cleanup = enforceDiskQuota(cfg.storageDir, {

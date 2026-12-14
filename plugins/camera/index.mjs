@@ -306,10 +306,7 @@ export function loadCameraConfig(paths) {
     cameras,
     greeter: normalizeGreeterConfig(raw.greeter),
     privacyGuard: normalizePrivacyGuardConfig(raw.privacyGuard),
-    personClassifier: {
-      ...normalizePersonClassifierConfig(raw.personClassifier),
-      ...(raw.preserveRecordings === true ? { deleteEmpty: false } : {}),
-    },
+    personClassifier: normalizePersonClassifierConfig(raw.personClassifier),
   };
 }
 
@@ -1205,7 +1202,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
             ...current.personClassifier,
             ...(args?.enabled !== undefined ? { enabled: Boolean(args.enabled) } : {}),
             ...(args?.threshold !== undefined ? { threshold: Number(args.threshold) } : {}),
-            ...(args?.deleteEmpty !== undefined ? { deleteEmpty: !current.preserveRecordings && Boolean(args.deleteEmpty) } : {}),
+            ...(args?.deleteEmpty !== undefined ? { deleteEmpty: Boolean(args.deleteEmpty) } : {}),
             ...(args?.motionDiffThreshold !== undefined ? { motionDiffThreshold: Number(args.motionDiffThreshold) } : {}),
             ...(args?.liveSampleIntervalSec !== undefined ? { liveSampleIntervalSec: args.liveSampleIntervalSec } : {}),
             ...(args?.fallbackYoloIntervalSec !== undefined ? { fallbackYoloIntervalSec: args.fallbackYoloIntervalSec } : {}),
