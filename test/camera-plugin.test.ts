@@ -359,7 +359,10 @@ test('camera plugin config redaction, dashboard URLs, snapshot & AI analyze', as
     assert.doesNotMatch(JSON.stringify(up), /super-secret-password/);
 
     // Updating camera without password keeps existing password
-    await runCamera('config', { op: 'set', storageDir, maxStorageGb: 80 }, deps);
+    const set1 = await runCamera('config', { op: 'set', storageDir, maxStorageGb: 80, preserveRecordings: true }, deps);
+    assert.equal((set1.data as any).config.preserveRecordings, true);
+    const set2 = await runCamera('config', { op: 'set', preserveRecordings: false }, deps);
+    assert.equal((set2.data as any).config.preserveRecordings, false);
     const up2 = await runCamera(
       'config',
       { op: 'upsert-camera', camera: { id: 'living-room', name: '客厅主摄', host: '192.0.2.56' } },

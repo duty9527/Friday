@@ -60,6 +60,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
+import { Switch } from '@/components/ui/switch';
 import { useFriday } from '@/lib/friday-store';
 import { notify } from '@/lib/notify';
 
@@ -517,6 +518,7 @@ export default function CameraSurface() {
   const [cfgMinFreeGb, setCfgMinFreeGb] = useState('10');
   const [cfgSegMin, setCfgSegMin] = useState('1');
   const [cfgVisionModel, setCfgVisionModel] = useState('gemini-3.8-flash');
+  const [cfgPreserveRecordings, setCfgPreserveRecordings] = useState(false);
   const [camFormId, setCamFormId] = useState('living-room');
   const [camFormName, setCamFormName] = useState('客厅摄像头');
   const [camFormHost, setCamFormHost] = useState('');
@@ -595,6 +597,7 @@ export default function CameraSurface() {
         setCfgMinFreeGb(String(d.config.minFreeGb ?? 10));
         setCfgSegMin(String(Math.max(1, Math.round((d.config.segmentSeconds ?? 60) / 60))));
         setCfgVisionModel(d.config.visionModel || 'gemini-3.8-flash');
+        setCfgPreserveRecordings(Boolean(d.config.preserveRecordings));
         if (d.selectedCamera) {
           setCamFormId(d.selectedCamera.id);
           setCamFormName(d.selectedCamera.name);
@@ -931,10 +934,44 @@ export default function CameraSurface() {
         minFreeGb: Number(cfgMinFreeGb) || 10,
         segmentSeconds: (Number(cfgSegMin) || 1) * 60,
         visionModel: cfgVisionModel.trim() || 'gemini-3.8-flash',
+        preserveRecordings: cfgPreserveRecordings,
       });
       if (!mountedRef.current) return;
       notify(res.ok ? 'ok' : 'err', res.message);
       if (res.ok) void loadDashboard(false, true);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleToggleAutoCleanup = async (enabled: boolean) => {
+    const nextPreserve = !enabled;
+    setBusyAction('toggle-auto-cleanup');
+    try {
+      const res = await callCamera('config', {
+        op: 'set',
+        preserveRecordings: nextPreserve,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        setCfgPreserveRecordings(nextPreserve);
+        setData(prev => (
+          prev
+            ? { ...prev, config: { ...prev.config, preserveRecordings: nextPreserve } }
+            : prev
+        ));
+        notify(
+          'ok',
+          enabled
+            ? '已开启按配额自动清理（超额或余量不足时仅清理未标记片段）'
+            : '已暂停按配额自动清理（仅磁盘余量不足时清理未标记片段）',
+        );
+        void loadDashboard(false, false);
+      } else {
+        notify('err', res.message || '切换自动清理失败');
+      }
     } catch (err) {
       if (mountedRef.current) notify('err', errorText(err));
     } finally {
@@ -3508,9 +3545,20 @@ export default function CameraSurface() {
 
             <Card>
               <CardHeader className="pb-2">
-                <CardTitle className="text-sm">196 存储配额与 AI 分析模型</CardTitle>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="text-sm">196 存储配额与 AI 分析模型</CardTitle>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                    <span>{cfgPreserveRecordings ? '自动清理已暂停' : '按配额自动清理'}</span>
+                    <Switch
+                      checked={!cfgPreserveRecordings}
+                      disabled={Boolean(busyAction)}
+                      onCheckedChange={checked => void handleToggleAutoCleanup(Boolean(checked))}
+                      aria-label="开关按配额自动清理"
+                    />
+                  </label>
+                </div>
                 <CardDescription className="text-xs">
-                  {data?.config.preserveRecordings
+                  {cfgPreserveRecordings
                     ? '保留旧录像不被配额覆盖；按 B 标记保护的片段禁止删除，仅在磁盘余量不足时从旧到新清理未标记片段。'
                     : '超过配额或磁盘余量不足时从旧到新清理未标记原片，已标记片段与收藏永不自动删除。'}
                 </CardDescription>
@@ -3524,7 +3572,7 @@ export default function CameraSurface() {
                   <div className="grid grid-cols-3 gap-2">
                     <div className="grid gap-1">
                       <Label htmlFor="cfg-max-gb" className="text-xs">配额上限 (GB)</Label>
-                      <Input disabled={data?.config.preserveRecordings} id="cfg-max-gb" value={cfgMaxGb} onChange={e => setCfgMaxGb(e.target.value)} />
+                      <Input disabled={cfgPreserveRecordings} id="cfg-max-gb" value={cfgMaxGb} onChange={e => setCfgMaxGb(e.target.value)} />
                     </div>
                     <div className="grid gap-1">
                       <Label htmlFor="cfg-free-gb" className="text-xs">保留余量 (GB)</Label>

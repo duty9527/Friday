@@ -1040,6 +1040,9 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           if (args?.defaultCameraId !== undefined) {
             current.defaultCameraId = String(args.defaultCameraId).trim().toLowerCase();
           }
+          if (args?.preserveRecordings !== undefined) {
+            current.preserveRecordings = Boolean(args.preserveRecordings);
+          }
         } else if (op === 'upsert-camera') {
           const camPayload = /** @type {Record<string, any>} */ (
             args?.camera && typeof args.camera === 'object' ? args.camera : args
