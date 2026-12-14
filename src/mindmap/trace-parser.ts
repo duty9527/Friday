@@ -166,6 +166,7 @@ export function buildRouterTurns(events: TraceEvent[]): MindmapRouterTurn[] {
       : (pair.start?.taskId ?? pair.end?.taskId);
     turnsById.set(reqId, {
       spanId: reqId,
+      startSeq: pair.start?.seq, endSeq: pair.end?.seq,
       triggerKind: typeof trigger?.kind === 'string' ? trigger.kind : 'CHAT',
       ...(triggerTaskId ? { triggerTaskId } : {}),
       startedAt,
@@ -216,6 +217,7 @@ export function buildRouterTurns(events: TraceEvent[]): MindmapRouterTurn[] {
     const endAt = pair.end?.at;
     const toolCall: MindmapRouterToolCall = {
       spanId: tid,
+      startSeq: pair.start?.seq, endSeq: pair.end?.seq,
       toolName: first.label,
       status: last.status,
       at: startAt,
@@ -259,6 +261,7 @@ export function buildTaskDetail(
   routerTurns: MindmapRouterTurn[],
   claimedReportSpans: Set<string>,
   memoryById: Map<string, MemoryCard>,
+  stepOffset?: number,
 ): MindmapTaskDetail {
   const ops = store.operations(task.id);
   const opsById = new Map(ops.map(op => [op.id, op]));
@@ -452,6 +455,7 @@ export function buildTaskDetail(
     const pubText = typeof summary?.publicText === 'string' ? summary.publicText : undefined;
     allSteps.push({
       id: last.spanId ?? last.id,
+      startSeq: pair.start?.seq, endSeq: pair.end?.seq,
       kind: 'llm_turn',
       at: first.at,
       durationMs: pair.end && pair.start ? Math.max(0, pair.end.at - pair.start.at) : undefined,
@@ -473,6 +477,7 @@ export function buildTaskDetail(
       ?? ops.find(o => o.parentSpanId && o.parentSpanId === first.spanId);
     allSteps.push({
       id: first.spanId ?? first.id,
+      startSeq: pair.start?.seq, endSeq: pair.end?.seq,
       kind: 'tool_call',
       at: first.at,
       durationMs: pair.end && pair.start ? Math.max(0, pair.end.at - pair.start.at) : undefined,
@@ -589,7 +594,7 @@ export function buildTaskDetail(
 
   const MAX_STEPS = 45;
   const omittedSteps = Math.max(0, allSteps.length - MAX_STEPS);
-  const visibleSteps = omittedSteps > 0 ? [...allSteps.slice(0, 12), ...allSteps.slice(-(MAX_STEPS - 12))] : allSteps;
+  const visibleSteps = stepOffset !== undefined ? allSteps.slice(stepOffset, stepOffset + 100) : omittedSteps > 0 ? [...allSteps.slice(0, 12), ...allSteps.slice(-(MAX_STEPS - 12))] : allSteps;
 
   const compiledMemories = (task.memoryIds ?? [])
     .map(id => memoryById.get(id))

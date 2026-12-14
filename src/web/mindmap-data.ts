@@ -337,12 +337,12 @@ const FC_HEADER_H = 52;
 const FC_SPINE_X = 90;
 const FC_SPINE_W = 306;
 const FC_SPINE_CX = FC_SPINE_X + FC_SPINE_W / 2; // 243
-const FC_SPINE_H = 74;
+const FC_SPINE_H = 100;
 const FC_SIDE_TRUNK_X = 432;
 const FC_SIDE1_X = 468;
 const FC_SIDE_W = 258;
 const FC_SIDE2_X = 758;
-const FC_SIDE_H = 66;
+const FC_SIDE_H = 98;
 const FC_LOOP_X = 46;
 const FC_SIDE_ROW_GAP = 18;
 const FC_SIDE_BUS_GAP = 22;
@@ -553,6 +553,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
     // ① Ingress (Pill)
     const attachNote = flow.ingress.attachments.length ? ` · 附件 ${flow.ingress.attachments.length}` : '';
     const pathNote = flow.ingress.paths.length ? ` · 目录 ${flow.ingress.paths.length}` : '';
+    const ingressHeight = flow.ingress.text.length > 20 ? FC_SPINE_H : 82;
     const ingressNode = pushNode({
       id: `${flow.id}:fc:ingress`,
       flowId: flow.id,
@@ -569,7 +570,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
       x: FC_SPINE_X,
       y: curY,
       w: FC_SPINE_W,
-      h: FC_SPINE_H,
+      h: ingressHeight,
       inspector: { flow, snapshot: snapshot ?? undefined, session },
     }, flow.ingress.text);
 
@@ -589,7 +590,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
     });
   }
     prevSpine = ingressNode;
-    curY += FC_SPINE_H + advanceGap();
+    curY += ingressNode.h + advanceGap();
 
     // ② Memory recall + session context loading
     const memToggleKey = `${flow.id}:fc:mem`;

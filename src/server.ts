@@ -8,6 +8,7 @@ import { realFactory, offlineFactory } from './agent.js';
 import { Coordinator } from './coordinator.js';
 import { DEFAULT_RESUME_EXTEND_MS } from './orchestrator/worker-runner.js';
 import { buildExecutionTraceBundle } from './execution-trace.js';
+import { buildTaskDetail } from './mindmap/trace-parser.js';
 import { buildMindmapSnapshot } from './mindmap-flow.js';
 import { listPluginViews, runPlugin } from './plugin.js';
 import { integer, REQUEST_LIMIT, RESPONSE_LIMIT, socketPath, text, type Response } from './protocol.js';
@@ -153,6 +154,18 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
               patch.usdToCnyRate = command.usdToCnyRate;
             }
             return store.setUsagePrefs(patch);
+          }
+          case 'mindmap-detail': {
+            if (command.memoryId) return { content: store.getMemory(text(command.memoryId, 'memoryId', 128)).content };
+            if (command.taskId) {
+              const task = store.get(text(command.taskId, 'taskId', 128));
+              const events = store.conversation.structuredJournalForScopes([], [task.id]);
+              const detail = buildTaskDetail(store, task, events, [], new Set(), new Map(), integer(command.offset, 0, 0, 1000000));
+              return { steps: detail.workerSteps, total: detail.totalSteps };
+            }
+            const span = text(command.spanId, 'spanId', 512);
+            const read = (seq: unknown) => seq == null ? {} : store.conversation.mindmapSpan(integer(seq, 0, 1, Number.MAX_SAFE_INTEGER), span);
+            return { ...read(command.start), ...read(command.end) };
           }
           case 'mindmap': return await buildMindmapSnapshot(coordinator, {
             home,

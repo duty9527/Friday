@@ -34,6 +34,7 @@ export interface FullContentPayload {
   }>;
   content: string;
   mode?: 'markdown' | 'code' | 'text';
+  fullscreen?: boolean;
   truncatedHint?: string;
   loadFull?: () => Promise<string>;
 }
@@ -157,7 +158,7 @@ export function FullContentDialog({
       onOpenChangeComplete={handleOpenChangeComplete}
     >
       <DialogPopup
-        className="h-[min(84dvh,780px)] max-w-4xl max-sm:h-[88dvh]"
+        className={activePayload?.fullscreen ? 'session-fullscreen h-dvh max-h-dvh w-screen max-w-none rounded-none' : 'h-[min(84dvh,780px)] max-w-4xl max-sm:h-[88dvh]'}
         closeProps={{ 'aria-label': '关闭窗口' }}
       >
         <DialogHeader className="shrink-0 gap-2 border-b pb-3 pe-12">

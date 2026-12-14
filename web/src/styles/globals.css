@@ -458,6 +458,19 @@ svg.chain-waterfall rect.wf-bar {
 }
 
 .mindmap-canvas-grid {
-  background-image: radial-gradient(color-mix(in srgb, var(--foreground) 10%, transparent) 1px, transparent 1px);
+  background-image: radial-gradient(color-mix(in srgb, var(--foreground) 5%, transparent) 1px, transparent 1px);
   background-size: 18px 18px;
+}
+
+[data-slot="dialog-viewport"]:has(> .session-fullscreen) {
+  padding: 0;
+  grid-template-rows: 0 100% 0;
+}
+
+.mindmap-canvas-grid g[role="button"]:focus-visible {
+  outline: none;
+  filter: brightness(1.15);
+}
+.mindmap-canvas-grid g[role="button"]:focus-visible > text {
+  text-decoration: underline;
 }

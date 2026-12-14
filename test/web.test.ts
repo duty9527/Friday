@@ -437,6 +437,7 @@ test('Mindmap standalone page serves strict CSP assets and aggregates real task 
 
     // 未认证请求应返回 401
     assert.equal((await fetch(`${f.base}/api/mindmap`)).status, 401);
+    assert.equal((await fetch(`${f.base}/api/mindmap-detail?spanId=test&start=1`)).status, 401);
 
     // 发起一条触发后台工作的真实对话，随后紧跟一条关联追问并验证 /api/mindmap 会话聚合与阶段流程
     const folder = join(f.home, 'mm-sample');
@@ -510,6 +511,13 @@ test('Mindmap standalone page serves strict CSP assets and aggregates real task 
     assert.equal(flow.ingress.sourceKind, 'local');
     assert.ok(flow.routerTurns.length >= 1, 'flow includes router decision turns');
     assert.equal(flow.tasks.length, 1);
+    const stepsResponse: Response = await fetch(`${f.base}/api/mindmap-detail?taskId=${flow.tasks[0]!.id}&offset=0`, { headers: f.headers });
+    assert.equal(stepsResponse.status, 200);
+    const page = await stepsResponse.json();
+    assert.deepEqual(page.steps, flow.tasks[0]!.workerSteps);
+    assert.equal(page.total, page.steps.length);
+    const mismatch = await fetch(`${f.base}/api/mindmap-detail?spanId=invalid&start=1`, { headers: f.headers });
+    assert.deepEqual(await mismatch.json(), {});
     assert.equal(flow.tasks[0]!.status, 'completed');
     assert.ok(flow.tasks[0]!.executionPhases.length >= 1, 'task includes executionPhases breakdown');
     assert.ok(flow.tasks[0]!.jevRoute?.request.decisionModel, 'task includes JEV route request info');

@@ -350,6 +350,24 @@ export class Conversation {
     }
     return results.sort((a, b) => a.seq - b.seq);
   }
+  mindmapSpan(seq: number, spanId: string): Record<string, unknown> {
+    const row = this.db.prepare('SELECT body FROM journal WHERE seq=?').get(seq);
+    const event = parseJsonSafe<TraceEvent>(row?.body);
+    if (!event || event.type !== 'trace' || event.kind !== 'span' || event.spanId !== spanId ||
+        (event.actor !== 'router' && event.actor !== 'worker')) return {};
+    // Only expose the public fields used in the snapshot, never the whole SDK event.
+    const data = event.data as Record<string, unknown> | undefined;
+    const detail = (data?.detail ?? data) as Record<string, unknown> | undefined;
+    const summary = data?.summary as Record<string, unknown> | undefined;
+    if (event.status === 'started') {
+      const input = detail?.input ?? summary?.input ?? detail?.preview;
+      const truncated = detail?.truncated || (detail?.input as { truncated?: boolean })?.truncated || (detail?.input == null && summary?.inputTruncated);
+      return { input, inputTruncated: Boolean(truncated) };
+    }
+    const output = detail?.output ?? data?.output ?? summary?.publicText ?? summary?.output ?? detail?.reason;
+    const truncated = data?.outputTruncated || detail?.truncated || (detail?.output == null && summary?.outputTruncated);
+    return { output, outputTruncated: Boolean(truncated), preview: detail?.preview };
+  }
   structuredJournalForScopes(messageIds: string[], taskIds: string[], limit = 8000): TraceEvent[] {
     const uniqueMsgIds = [...new Set(messageIds.filter(Boolean))];
     const uniqueTaskIds = [...new Set(taskIds.filter(Boolean))];

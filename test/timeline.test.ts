@@ -237,3 +237,23 @@ test('buildMindmapSnapshot is strictly read-only with zero DB mutations or outbo
     }
   });
 });
+
+test('mindmap spans return the stored tool content, redaction and truncation state only for the matching span', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-span-'));
+  const store = new Store(home);
+  try {
+    const chat = store.conversation;
+    const ctx = {rootId:'test', spanId:'tool'};
+    const long = '参数'.repeat(500);
+    const start = chat.span(ctx, 'router', 'tool', 'started', {detail:{input:{long,password:'secret'}}});
+    const end = chat.span(ctx, 'router', 'tool', 'completed', {detail:{output:long}});
+    assert.deepEqual(chat.mindmapSpan(start.seq, 'tool'), {input:{long,password:'[redacted]'},inputTruncated:false});
+    assert.equal(chat.mindmapSpan(end.seq, 'tool').output, long);
+    assert.deepEqual(chat.mindmapSpan(start.seq, 'other'), {});
+    const clipped = chat.span(ctx, 'router', 'tool', 'completed', {detail:{truncated:true},summary:{output:'preview',outputTruncated:true}});
+    assert.equal(chat.mindmapSpan(clipped.seq, 'tool').outputTruncated,true);
+  } finally {
+    store.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});

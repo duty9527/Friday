@@ -639,6 +639,10 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
         let command: Record<string, unknown>;
         switch (url.pathname) {
           case '/api/view': command = { command: 'view' }; break;
+          case '/api/mindmap-detail':
+            command = { command: 'mindmap-detail', memoryId: search.get('memoryId'), taskId: search.get('taskId'),
+              offset: numeric('offset'), spanId: search.get('spanId'), start: numeric('start'), end: numeric('end') };
+            break;
           case '/api/mindmap': command = { command: 'mindmap', before: numeric('before'), limit: numeric('limit') }; break;
           case '/api/message': command = { command: 'message', messageId: search.get('messageId') }; break;
           case '/api/history': command = { command: 'history', before: numeric('before') }; break;

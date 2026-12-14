@@ -56,6 +56,8 @@ export interface MindmapRouterToolCall {
   at: number;
   durationMs?: number;
   inputPreview?: string;
+  startSeq?: number;
+  endSeq?: number;
   outputPreview?: string;
 }
 
@@ -69,6 +71,8 @@ export interface MindmapRouterTurn {
   status: string;
   llmTurns: number;
   usage?: { input: number; output: number; cacheRead: number; reasoning: number; totalTokens: number };
+  startSeq?: number;
+  endSeq?: number;
   outputPreview?: string;
   tools: MindmapRouterToolCall[];
 }
@@ -149,6 +153,8 @@ export interface MindmapWorkerStep {
   toolName?: string;
   operationId?: string;
   inputPreview?: string;
+  startSeq?: number;
+  endSeq?: number;
   outputPreview?: string;
   hasFullOperation?: boolean;
   usage?: { input: number; output: number; cacheRead: number; reasoning: number; totalTokens: number };
