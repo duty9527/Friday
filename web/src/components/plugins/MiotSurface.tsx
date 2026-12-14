@@ -406,16 +406,15 @@ export default function MiotSurface() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <HomeIcon className="size-4 text-primary" />
-          <h3 className="text-sm font-semibold">米家全屋中枢 · BE6500 Pro</h3>
-          <Badge variant={data?.gateway?.online ? 'success' : data?.degraded ? 'warning' : 'secondary'}>
+      <div className="flex items-center justify-between gap-2 max-md:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2 max-md:flex-wrap">
+          <HomeIcon className="size-4 shrink-0 text-primary" />
+          <h3 className="min-w-0 truncate text-sm font-semibold" title="米家全屋中枢 · BE6500 Pro">米家全屋中枢 · BE6500 Pro</h3>
+          <Badge size="sm" variant={data?.gateway?.online ? 'success' : data?.degraded ? 'warning' : 'secondary'} className="whitespace-nowrap">
             {data?.configured === false ? '未配置' : data?.degraded ? '缓存降级' : data?.gateway?.online ? '在线' : '状态未知'}
           </Badge>
-          {syncing && <Badge variant="secondary">同步中…</Badge>}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-md:flex-wrap">
           {safeGeekHref && (
             <Button size="xs" variant="outline" render={<a href={safeGeekHref} target="_blank" rel="noopener noreferrer" />}>
               <span>极客版后台</span>
@@ -423,8 +422,8 @@ export default function MiotSurface() {
             </Button>
           )}
           <Button size="xs" variant="outline" disabled={busy || authExpired} onClick={() => void loadDashboard('refresh')}>
-            <RefreshCwIcon className="size-3.5" />
-            <span>同步拓扑</span>
+            <RefreshCwIcon className={syncing || busy ? 'size-3.5 animate-spin' : 'size-3.5'} />
+            <span>{syncing ? '同步中…' : '同步拓扑'}</span>
           </Button>
           <Button size="xs" disabled={busy || authExpired} onClick={() => void loadDashboard('live')}>
             <ZapIcon className="size-3.5" />

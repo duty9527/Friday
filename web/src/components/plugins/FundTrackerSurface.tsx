@@ -426,12 +426,12 @@ export default function FundTrackerSurface() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <TrendingUpIcon className="size-4 text-primary" />
-          <h3 className="text-sm font-semibold">投资管理 · 股票与基金持仓监控</h3>
+      <div className="flex items-center justify-between gap-2 max-md:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <TrendingUpIcon className="size-4 shrink-0 text-primary" />
+          <h3 className="min-w-0 truncate text-sm font-semibold" title="投资管理 · 股票与基金持仓监控">投资管理 · 股票与基金持仓监控</h3>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-md:flex-wrap">
           <Button size="xs" variant={privacyMode ? 'secondary' : 'outline'} onClick={togglePrivacy}>
             {privacyMode ? <EyeIcon className="size-3.5" /> : <EyeOffIcon className="size-3.5" />}
             <span>{privacyMode ? '显示金额' : '隐藏金额'}</span>

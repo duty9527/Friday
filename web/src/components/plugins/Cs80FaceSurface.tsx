@@ -581,18 +581,29 @@ export default function Cs80FaceSurface() {
           data-testid="plugin-hub-scroll"
           className="min-w-0 space-y-4 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pe-1"
         >
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3.5 py-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <MonitorIcon className="size-4 text-primary" />
-            <h3 className="text-sm font-semibold">桌面副屏 · CS80 互动工作台</h3>
-            <Badge variant={up ? (st?.standby ? 'warning' : 'success') : 'secondary'}>
-              {st?.standby
-                ? localizeStandbyBanner(st.standbyReason)
-                : (up ? `USB ${st?.usbSpeed ?? 480} Mbps 在线` : '未接入屏幕 / 仅渲染预览')}
+        <div className="flex items-center justify-between gap-2 rounded-xl border bg-card px-3.5 py-2.5 max-md:flex-wrap">
+          <div className="flex min-w-0 flex-1 items-center gap-2 max-md:flex-wrap">
+            <MonitorIcon className="size-4 shrink-0 text-primary" />
+            <h3 className="min-w-0 truncate text-sm font-semibold" title="桌面副屏 · CS80 互动工作台">桌面副屏 · CS80 互动工作台</h3>
+            <Badge
+              size="sm"
+              variant={up ? (st?.standby ? 'warning' : 'success') : 'secondary'}
+              className="max-w-44"
+              title={
+                st?.standby
+                  ? localizeStandbyBanner(st.standbyReason)
+                  : (up ? `USB ${st?.usbSpeed ?? 480} Mbps 在线` : '未接入屏幕 / 仅渲染预览')
+              }
+            >
+              <span className="truncate">
+                {st?.standby
+                  ? localizeStandbyBanner(st.standbyReason)
+                  : (up ? `USB ${st?.usbSpeed ?? 480} Mbps 在线` : '未接入屏幕 / 仅渲染预览')}
+              </span>
             </Badge>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-1.5 text-xs">
+          <div className="flex shrink-0 items-center gap-2">
+            <label className="flex items-center gap-1.5 whitespace-nowrap text-xs">
               <Switch checked={autoPreview} onCheckedChange={setAutoPreview} />
               <span>3.5s 实时图传</span>
             </label>

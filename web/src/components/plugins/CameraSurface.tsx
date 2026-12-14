@@ -2033,9 +2033,9 @@ export default function CameraSurface() {
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col gap-2.5 lg:overflow-hidden">
       {/* Merged single-row top bar: view switcher + device/storage telemetry + actions */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center rounded-lg bg-muted p-0.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2 max-md:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden max-md:flex-wrap">
+          <div className="inline-flex shrink-0 items-center rounded-lg bg-muted p-0.5">
             <Button
               type="button"
               size="xs"
@@ -2070,15 +2070,18 @@ export default function CameraSurface() {
             </Button>
           </div>
 
-          <div className="flex items-center gap-1.5 text-xs">
-            <VideoIcon className="size-3.5 text-primary" />
-            <span className="font-medium">
-              {selectedCam ? `${selectedCam.name} (${selectedCam.host})` : '未配置摄像头'}
+          <div
+            className="flex min-w-0 items-center gap-1 text-xs"
+            title={selectedCam ? `${selectedCam.name} (${selectedCam.host})` : '未配置摄像头'}
+          >
+            <VideoIcon className="size-3.5 shrink-0 text-primary" />
+            <span className="truncate font-medium">
+              {selectedCam ? selectedCam.name : '未配置摄像头'}
             </span>
           </div>
 
           {data?.config?.cameras && data.config.cameras.length > 1 && (
-            <div className="flex flex-wrap gap-1">
+            <div className="flex shrink-0 items-center gap-1">
               {data.config.cameras.map(cam => (
                 <Button
                   key={cam.id}
@@ -2093,27 +2096,34 @@ export default function CameraSurface() {
             </div>
           )}
 
-          <Badge variant={data?.go2rtc?.running ? 'default' : 'secondary'}>
+          <Badge size="sm" variant={data?.go2rtc?.running ? 'default' : 'secondary'} className="whitespace-nowrap">
             go2rtc {data?.go2rtc?.running ? '在线' : '离线'}
           </Badge>
-          <Badge variant={recorderCamState?.active ? 'default' : 'outline'}>
-            {data?.recorder?.storagePaused ? '空间不足，已暂停录像' : recorderCamState?.active ? '4K 录像中' : '录像未运行'}
+          <Badge size="sm" variant={recorderCamState?.active ? 'default' : 'outline'} className="whitespace-nowrap">
+            {data?.recorder?.storagePaused ? '空间不足暂停' : recorderCamState?.active ? '4K 录像中' : '未录像'}
           </Badge>
           {data?.online !== null && data?.online !== undefined && (
-            <Badge variant={data.online ? 'default' : 'destructive'}>
+            <Badge size="sm" variant={data.online ? 'default' : 'destructive'} className="whitespace-nowrap">
               ONVIF {data.online ? '在线' : '不可达'}
             </Badge>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {data?.storage && (
-            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-              <HardDriveIcon className="size-3.5" />
+            <span
+              className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+              title={
+                `${data.config.preserveRecordings ? '已暂停自动清理 · ' : ''}${formatBytes(data.storage.totalBytes)}` +
+                `${!data.config.preserveRecordings ? `/${data.storage.maxStorageGb}GB` : ''}` +
+                `${!data.config.preserveRecordings && data.storage.estimatedDays != null ? ` · 按配额估算可回看 ${data.storage.estimatedDays.toFixed(1)} 天` : ''}` +
+                `${data.storage.fsFreeBytes !== null ? ` · 余 ${formatBytes(data.storage.fsFreeBytes)}` : ''}`
+              }
+            >
+              <HardDriveIcon className="size-3.5 shrink-0" />
               <span>
-                {data.config.preserveRecordings ? '已暂停自动清理 · ' : ''}{formatBytes(data.storage.totalBytes)}
+                {data.config.preserveRecordings ? '已暂停清理 · ' : ''}{formatBytes(data.storage.totalBytes)}
                 {!data.config.preserveRecordings && `/${data.storage.maxStorageGb}GB`}
-                {!data.config.preserveRecordings && data.storage.estimatedDays != null && ` · 按配额估算可回看 ${data.storage.estimatedDays.toFixed(1)} 天`}
                 {data.storage.fsFreeBytes !== null ? ` · 余 ${formatBytes(data.storage.fsFreeBytes)}` : ''}
               </span>
             </span>
@@ -2122,6 +2132,7 @@ export default function CameraSurface() {
             type="button"
             size="xs"
             variant="outline"
+            className="shrink-0"
             disabled={!selectedCam || Boolean(busyAction)}
             onClick={() => void handleNtpSync()}
           >
@@ -2132,6 +2143,7 @@ export default function CameraSurface() {
             type="button"
             size="xs"
             variant="outline"
+            className="shrink-0"
             disabled={Boolean(busyAction)}
             onClick={() => {
               void loadDashboard(true, false);

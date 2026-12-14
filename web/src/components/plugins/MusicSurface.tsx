@@ -624,21 +624,23 @@ export default function MusicSurface() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <MusicIcon className="size-4 text-primary" />
-          <h3 className="text-sm font-semibold">音乐点播 · 小爱曲库</h3>
-          <Badge variant={isPlaying ? 'success' : isPaused ? 'warning' : 'outline'}>
+      <div className="flex items-center justify-between gap-2 max-lg:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2 max-lg:flex-wrap">
+          <MusicIcon className="size-4 shrink-0 text-primary" />
+          <h3 className="min-w-0 truncate text-sm font-semibold" title="音乐点播 · 小爱曲库">音乐点播 · 小爱曲库</h3>
+          <Badge size="sm" variant={isPlaying ? 'success' : isPaused ? 'warning' : 'outline'} className="whitespace-nowrap">
             {isPlaying ? '播放中' : isPaused ? '已暂停' : '空闲'}
           </Badge>
-          <Badge variant="outline">曲库 {data?.trackCount ?? 0} 首</Badge>
+          <Badge size="sm" variant="outline" className="whitespace-nowrap">曲库 {data?.trackCount ?? 0} 首</Badge>
           {data?.speaker?.configured ? (
-            <Badge variant="outline">LX06 · {data.speaker.userHost}</Badge>
+            <Badge size="sm" variant="outline" className="max-w-40" title={`LX06 · ${data.speaker.userHost}`}>
+              <span className="truncate">LX06 · {data.speaker.userHost}</span>
+            </Badge>
           ) : (
-            <Badge variant="warning">未绑定小爱音箱</Badge>
+            <Badge size="sm" variant="warning" className="whitespace-nowrap">未绑定小爱音箱</Badge>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-lg:flex-wrap">
           <Button
             size="xs"
             variant="outline"

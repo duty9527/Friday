@@ -691,14 +691,15 @@ export default function HealthScaleSurface() {
   return (
     <div className="space-y-4">
       {/* Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h3 className="flex items-center gap-1.5 text-sm font-semibold">
-            <ScaleIcon className="size-4 text-primary" />
-            <span>健康管理 · 沃莱 A1 蓝牙智能体脂秤</span>
+      <div className="flex items-center justify-between gap-2 max-lg:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2 max-lg:flex-wrap">
+          <h3 className="flex min-w-0 items-center gap-1.5 text-sm font-semibold" title="健康管理 · 沃莱 A1 蓝牙智能体脂秤">
+            <ScaleIcon className="size-4 shrink-0 text-primary" />
+            <span className="truncate">健康管理 · 沃莱 A1 蓝牙智能体脂秤</span>
           </h3>
           <SelectField
             aria-label="选择家庭成员"
+            className="max-w-52 shrink-0"
             value={dashboard?.activeProfileId ?? ''}
             disabled={busy || authExpired}
             onValueChange={choice => {
@@ -717,7 +718,7 @@ export default function HealthScaleSurface() {
               ))
             )}
           </SelectField>
-          <div className="inline-flex rounded-md border p-0.5 text-xs">
+          <div className="inline-flex shrink-0 rounded-md border p-0.5 text-xs">
             <button
               type="button"
               onClick={() => setUnit('kg')}
@@ -735,7 +736,7 @@ export default function HealthScaleSurface() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-lg:flex-wrap">
           <Button size="xs" variant="outline" disabled={busy || phaseInfo.active || authExpired} onClick={() => void scanScale()}>
             <SearchIcon className="size-3.5" />
             <span>扫描体脂秤</span>

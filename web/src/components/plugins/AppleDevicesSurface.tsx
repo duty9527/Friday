@@ -419,16 +419,15 @@ export default function AppleDevicesSurface() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <SmartphoneIcon className="size-4 text-primary" />
-          <h3 className="text-sm font-semibold">苹果生态 · Find My 设备定位与电控</h3>
-          <Badge variant={authBadge.variant}>{authBadge.label}</Badge>
-          {data?.findMyState === 'recovering' && <Badge variant="warning">查找服务恢复中</Badge>}
-          {data?.findMyState === 'needs_login' && <Badge variant="error">查找服务需重新授权</Badge>}
-          {syncing && <Badge variant="secondary">后台同步中…</Badge>}
+      <div className="flex items-center justify-between gap-2 max-lg:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2 max-lg:flex-wrap">
+          <SmartphoneIcon className="size-4 shrink-0 text-primary" />
+          <h3 className="min-w-0 truncate text-sm font-semibold" title="苹果生态 · Find My 设备定位与电控">苹果生态 · Find My 设备定位与电控</h3>
+          <Badge size="sm" variant={authBadge.variant} className="whitespace-nowrap">{authBadge.label}</Badge>
+          {data?.findMyState === 'recovering' && <Badge size="sm" variant="warning" className="whitespace-nowrap">查找服务恢复中</Badge>}
+          {data?.findMyState === 'needs_login' && <Badge size="sm" variant="error" className="whitespace-nowrap">查找服务需重新授权</Badge>}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-lg:flex-wrap">
           <Button size="xs" variant="outline" onClick={() => openSystemHub('services')}>
             <MapPinIcon className="size-3.5" />
             <span>高德坐标设置 ({data?.geoConfigured ? '已配' : '未配'})</span>
@@ -437,8 +436,8 @@ export default function AppleDevicesSurface() {
             仅查缓存
           </Button>
           <Button size="xs" disabled={busy || authExpired} onClick={() => void loadStatus('refresh')}>
-            <RefreshCwIcon className="size-3.5" />
-            <span>实时拉取设备</span>
+            <RefreshCwIcon className={syncing || busy ? 'size-3.5 animate-spin' : 'size-3.5'} />
+            <span>{syncing ? '同步中…' : '实时拉取设备'}</span>
           </Button>
           {data?.authState === 'authenticated' && (
             <Button size="xs" variant="ghost" disabled={busy} onClick={() => setLogoutConfirm(true)}>

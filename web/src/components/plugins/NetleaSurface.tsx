@@ -578,18 +578,20 @@ export default function NetleaSurface() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <SunIcon className="size-4 text-primary" />
-          <h3 className="text-sm font-semibold">尼特利水草灯 · 五通道光谱与 24h 日照</h3>
-          <Badge variant={data?.state?.on ? 'success' : 'secondary'}>
+      <div className="flex items-center justify-between gap-2 max-lg:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2 max-lg:flex-wrap">
+          <SunIcon className="size-4 shrink-0 text-primary" />
+          <h3 className="min-w-0 truncate text-sm font-semibold" title="尼特利水草灯 · 五通道光谱与 24h 日照">尼特利水草灯 · 五通道光谱与 24h 日照</h3>
+          <Badge size="sm" variant={data?.state?.on ? 'success' : 'secondary'} className="whitespace-nowrap">
             {data?.state ? (data.state.on ? `${data.state.runModeLabel || '开灯'} (${data.state.powerWatts ?? 0}W)` : '已关灯') : '待同步'}
           </Badge>
           {metaLine && (
-            <span className="text-[11px] font-mono text-muted-foreground">{metaLine}</span>
+            <span className="hidden min-w-0 truncate font-mono text-[11px] text-muted-foreground xl:inline" title={metaLine}>
+              {metaLine}
+            </span>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-lg:flex-wrap">
           <Input size="sm" className="w-16 font-mono" type="number" value={tempMinutes} onChange={e => setTempMinutes(e.target.value)} aria-label="临时时长(分)" />
           <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAndRefresh('off', { durationMinutes: Number(tempMinutes) || 60 }, '发送临时关灯指令…')}>
             临时关灯

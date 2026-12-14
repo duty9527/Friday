@@ -534,10 +534,10 @@ export default function NinebotSurface() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <BikeIcon className="size-4 text-primary" />
-          <h3 className="text-sm font-semibold">九号电动 · 车况监控与骑行轨迹</h3>
+      <div className="flex items-center justify-between gap-2 max-md:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2 max-md:flex-wrap">
+          <BikeIcon className="size-4 shrink-0 text-primary" />
+          <h3 className="min-w-0 truncate text-sm font-semibold" title="九号电动 · 车况监控与骑行轨迹">九号电动 · 车况监控与骑行轨迹</h3>
           {(data?.vehicles?.length ?? 0) > 1 && (
             <SelectField
               aria-label="选择车辆"
@@ -553,13 +553,13 @@ export default function NinebotSurface() {
                   await loadDashboard(true);
                 });
               }}
-              className="h-7"
+              className="h-7 max-w-44 shrink-0"
             >
               {data?.vehicles?.map(v => <SelectItem key={v.sn} value={v.sn}>{v.name || v.sn}</SelectItem>)}
             </SelectField>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-md:flex-wrap">
           <Button size="xs" variant="outline" onClick={() => openSystemHub('services')}>
             <MapPinIcon className="size-3.5" />
             <span>高德 Key ({data?.config.hasAmapKey ? '已配' : '未配'})</span>

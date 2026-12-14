@@ -282,13 +282,13 @@ export default function LaifenSurface() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <BluetoothIcon className="size-4 text-primary" />
-          <h3 className="text-sm font-semibold">徕芬电动牙刷 · BLE 控齿与护理记录</h3>
-          {data?.device && <Badge variant="outline">{data.device.protocol.toUpperCase()} · 电量 {data.batteryPct ?? '--'}%</Badge>}
+      <div className="flex items-center justify-between gap-2 max-md:flex-wrap">
+        <div className="flex min-w-0 flex-1 items-center gap-2 max-md:flex-wrap">
+          <BluetoothIcon className="size-4 shrink-0 text-primary" />
+          <h3 className="min-w-0 truncate text-sm font-semibold" title="徕芬电动牙刷 · BLE 控齿与护理记录">徕芬电动牙刷 · BLE 控齿与护理记录</h3>
+          {data?.device && <Badge size="sm" variant="outline" className="whitespace-nowrap">{data.device.protocol.toUpperCase()} · 电量 {data.batteryPct ?? '--'}%</Badge>}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-md:flex-wrap">
           <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAction('正在扫描绑定牙刷…', async () => {
             const res = await callLaifen('scan', { timeoutSec: 5, bind: true }, 25_000);
             if (res.ok) setDraftDirty(false);
