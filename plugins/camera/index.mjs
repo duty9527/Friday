@@ -44,9 +44,12 @@ import {
   extractClipFromRecording,
   getStorageOverview,
   isRecordingContext,
+  loadSegmentLabels,
   RAW_REL_RE,
+  resolveSegmentLabelsPath,
   scanCameraRecordings,
   setSegmentLabel,
+  setSegmentMarked,
 } from './recordings.mjs';
 import {
   getDeviceFeatures,
@@ -110,6 +113,7 @@ export const ACTIONS = [
   'person-classifier',
   'greeter',
   'recordings',
+  'mark-raw',
   'archive',
   'delete-raw',
   'delete-saved',
@@ -908,6 +912,8 @@ function signRecordingItems(items, secret, nowSec) {
       personCount: seg.personCount,
       classifiedAt: seg.classifiedAt,
       classifySource: seg.classifySource,
+      marked: Boolean(seg.marked),
+      markedAt: seg.markedAt ?? null,
       playUrl: signCameraMediaUrl(basePath, secret, scope, nowSec),
       downloadUrl: signCameraMediaUrl(basePath, secret, scope, nowSec, { download: '1' }),
     };
@@ -1089,9 +1095,11 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
             personCount: 0,
             emptyCount: 0,
             unclassifiedCount: 0,
+            markedCount: 0,
             personBytes: 0,
             emptyBytes: 0,
             unclassifiedBytes: 0,
+            markedBytes: 0,
           };
 
       let onvifInfo = null;
@@ -1617,11 +1625,31 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           personCount: scan.personCount,
           emptyCount: scan.emptyCount,
           unclassifiedCount: scan.unclassifiedCount,
+          markedCount: scan.markedCount,
           personBytes: scan.personBytes,
           emptyBytes: scan.emptyBytes,
           unclassifiedBytes: scan.unclassifiedBytes,
+          markedBytes: scan.markedBytes,
           items: signRecordingItems(list.slice(0, limit), secret, nowSec),
         },
+      );
+    }
+
+    if (action === 'mark-raw') {
+      const relPath = String(args?.relPath ?? '').trim();
+      if (!RAW_REL_RE.test(relPath)) {
+        return failure('录像路径无效', '请提供有效的录像分片路径（YYYY-MM-DD/HH-MM-SS.mp4）');
+      }
+      const res = await withFileLock(resolveSegmentLabelsPath(cfg.storageDir, cam.id), async () => {
+        const nextMarked = args?.marked !== undefined
+          ? Boolean(args.marked)
+          : !Boolean(loadSegmentLabels(cfg.storageDir, cam.id).segments[relPath]?.marked);
+        return setSegmentMarked(cfg.storageDir, cam.id, relPath, nextMarked, nowMs);
+      });
+      return success(
+        res.marked ? '已标记保护' : '已取消标记',
+        res.marked ? `片段 ${relPath} 已标记保护，禁止手动与自动清理` : `片段 ${relPath} 已取消保护标记`,
+        { cameraId: cam.id, ...res },
       );
     }
 

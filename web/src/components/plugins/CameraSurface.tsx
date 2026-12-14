@@ -3,12 +3,14 @@ import {
   buildRecordingSrc,
   clipKey,
   locateRecording,
+  playbackClock,
   playbackPeriods,
   type PlaybackSlot,
   resolveSlotSelection,
   shouldPreloadNextClip,
   startSecond,
 } from '@friday/web/shared/camera-playback.js';
+import { CameraInspectDialog, type InspectRecordingItem } from './CameraInspectDialog';
 import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/auth-http.js';
 import { errorText } from '@friday/web/shared/format.js';
 import {
@@ -18,6 +20,7 @@ import {
   ArrowRightIcon,
   ArrowUpIcon,
   BookmarkCheckIcon,
+  BookmarkIcon,
   CalendarDaysIcon,
   CameraIcon,
   ChevronLeftIcon,
@@ -34,6 +37,7 @@ import {
   RadioIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  ScanEyeIcon,
   ShieldCheckIcon,
   SmileIcon,
   SparklesIcon,
@@ -85,6 +89,8 @@ interface RecordingItemView {
   personCount?: number | null;
   classifiedAt?: number | null;
   classifySource?: string | null;
+  marked?: boolean;
+  markedAt?: number | null;
   playUrl: string;
   downloadUrl: string;
 }
@@ -351,12 +357,6 @@ function parseSegmentStartMinutes(filename: string): number | null {
   return hh * 60 + mm + ss / 60;
 }
 
-function playbackClock(second: number) {
-  const time = Math.min(86400, Math.max(0, Math.floor(second)));
-  return [Math.floor(time / 3600), Math.floor(time / 60) % 60, time % 60]
-    .map(part => String(part).padStart(2, '0')).join(':');
-}
-
 function formatClockMin(totalMin: number): string {
   const clamped = Math.max(0, Math.min(1440, Math.round(totalMin)));
   const hh = Math.floor(clamped / 60);
@@ -480,6 +480,7 @@ export default function CameraSurface() {
   }, []);
   const [rawDeletion, setRawDeletion] = useState<{ files: RecordingItemView[]; description: string } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
+  const [inspectOpen, setInspectOpen] = useState(false);
   const slotVideoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
   const activeSlotRef = useRef<0 | 1>(0);
@@ -1659,23 +1660,75 @@ export default function CameraSurface() {
     setRecStatus('loading');
   }, [attemptPlay, muted, playbackRate, releaseVideoElement]);
 
+  const handleToggleMark = useCallback(async (item: InspectRecordingItem): Promise<boolean | null> => {
+    if (item.bucket !== 'raw' || busyAction === 'mark-raw') return null;
+    setBusyAction('mark-raw');
+    try {
+      const res = await callCamera<{ relPath: string; marked: boolean; markedAt: number | null }>('mark-raw', {
+        cameraId: item.cameraId,
+        relPath: item.relPath,
+        marked: !item.marked,
+      });
+      if (!mountedRef.current) return null;
+      if (!res.ok || !res.data) {
+        notify('err', res.message || '标记操作失败');
+        return null;
+      }
+      const { marked: nextMarked, markedAt: nextMarkedAt } = res.data;
+      setRecItems(prev => prev.map(entry => (
+        entry.bucket === 'raw' && entry.relPath === item.relPath
+          ? { ...entry, marked: nextMarked, markedAt: nextMarkedAt }
+          : entry
+      )));
+      setActiveRec(prev => (
+        prev && prev.bucket === 'raw' && prev.relPath === item.relPath
+          ? { ...prev, marked: nextMarked, markedAt: nextMarkedAt }
+          : prev
+      ));
+      const updatedSlots: [PlaybackSlot<RecordingItemView>, PlaybackSlot<RecordingItemView>] = [
+        videoSlotsRef.current[0].clip?.bucket === 'raw' && videoSlotsRef.current[0].clip.relPath === item.relPath
+          ? { ...videoSlotsRef.current[0], clip: { ...videoSlotsRef.current[0].clip, marked: nextMarked, markedAt: nextMarkedAt } }
+          : videoSlotsRef.current[0],
+        videoSlotsRef.current[1].clip?.bucket === 'raw' && videoSlotsRef.current[1].clip.relPath === item.relPath
+          ? { ...videoSlotsRef.current[1], clip: { ...videoSlotsRef.current[1].clip, marked: nextMarked, markedAt: nextMarkedAt } }
+          : videoSlotsRef.current[1],
+      ];
+      videoSlotsRef.current = updatedSlots;
+      setVideoSlots(updatedSlots);
+      notify('ok', nextMarked ? '已标记保护该片段（禁止删除）' : '已取消保护标记');
+      return nextMarked;
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+      return null;
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  }, [busyAction, callCamera]);
+
   const requestRawDeletion = (clips: RecordingItemView[]) => {
+    const unmarked = clips.filter(clip => !clip.marked);
+    if (!unmarked.length) {
+      notify('err', '选中的片段均已标记保护，无法删除');
+      return;
+    }
     const cutoff = Date.now() - 120_000;
-    const files = clips.filter(clip => !clip.recordingActive && clip.mtimeMs < cutoff);
+    const files = unmarked.filter(clip => !clip.recordingActive && clip.mtimeMs < cutoff);
     const first = files[0];
     const last = files.at(-1);
     if (!first || !last) {
-      notify('err', '录制中或刚结束的片段受保护，请两分钟后刷新再试');
+      notify('err', '未标记的片段仍在录制或刚结束，请两分钟后刷新再试');
       return;
     }
     const from = playbackClock(startSecond(first));
     const to = playbackClock(startSecond(last) + (last.durationSec ?? segmentSeconds));
     const bytes = files.reduce((sum, clip) => sum + clip.sizeBytes, 0);
-    const skipped = clips.length - files.length;
+    const skippedMarked = clips.length - unmarked.length;
+    const skippedActive = unmarked.length - files.length;
     setRawDeletion({
       files,
       description: `${first.date} ${from} – ${to}，共 ${files.length} 个片段（${formatBytes(bytes)}）。` +
-        (skipped ? `保留正在录制或刚结束的 ${skipped} 个片段。` : '') +
+        (skippedMarked ? `已保留 ${skippedMarked} 个标记保护片段。` : '') +
+        (skippedActive ? `保留正在录制或刚结束的 ${skippedActive} 个片段。` : '') +
         '删除后无法恢复，已收藏的副本不受影响。',
     });
   };
@@ -1755,13 +1808,20 @@ export default function CameraSurface() {
   }, [tab]);
 
   const handlePlaybackKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!activeRec || event.defaultPrevented || event.nativeEvent.isComposing ||
+    if (inspectOpen || !activeRec || event.defaultPrevented || event.nativeEvent.isComposing ||
         event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const target = event.target;
     // The plugin itself lives in a dialog. Exclude only nested dialogs and portalled controls.
     if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target) ||
         target.closest('[role="dialog"], [role="alertdialog"]') !== event.currentTarget.closest('[role="dialog"], [role="alertdialog"]') ||
         target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"]')) return;
+    if (event.key.toLowerCase() === 'b' && activeRec.bucket === 'raw') {
+      if (event.repeat) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void handleToggleMark(activeRec);
+      return;
+    }
     const toggle = event.code === 'Space' || event.key === ' ' || event.key === 'Enter';
     if (!toggle && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     if (toggle && target.closest('button, a, [role="button"]')) return;
@@ -2328,14 +2388,34 @@ export default function CameraSurface() {
                         无人
                       </Badge>
                     ) : null}
+                    {activeRec.bucket === 'raw' && activeRec.marked && (
+                      <Badge className="shrink-0 bg-amber-500 px-1.5 py-0 text-[10px] text-black">
+                        已标记保护
+                      </Badge>
+                    )}
                   </>
                 ) : (
                   <span className="font-medium">196 本地 4K 原片回放</span>
                 )}
               </div>
-              {activeRec && (
+              {(activeRec || (recBucket === 'raw' && recItems.length > 0)) && (
                 <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  {activeRec.recordingActive && (
+                  {recBucket === 'raw' && recItems.length > 0 && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="default"
+                      onClick={() => {
+                        slotVideoRefs.current[0]?.pause();
+                        slotVideoRefs.current[1]?.pause();
+                        setInspectOpen(true);
+                      }}
+                    >
+                      <ScanEyeIcon className="size-3.5" />
+                      <span>检查</span>
+                    </Button>
+                  )}
+                  {activeRec && activeRec.recordingActive && (
                     <Button
                       type="button"
                       size="xs"
@@ -2356,44 +2436,61 @@ export default function CameraSurface() {
                     <RadioIcon className="size-3.5" />
                     <span>切到实时</span>
                   </Button>
-                  <a
-                    href={activeRec.downloadUrl}
-                    download={activeRec.filename}
-                    className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-accent"
-                  >
-                    <DownloadIcon className="size-3.5" />
-                    <span>{activeRec.bucket === 'raw' ? '下载当前片段' : '下载原片'}</span>
-                  </a>
-                  {activeRec.bucket === 'raw' && (
-                    <Button size="xs" variant="ghost" disabled={Boolean(busyAction) || activeRec.recordingActive}
-                      className="text-muted-foreground hover:text-destructive"
-                      onClick={() => requestRawDeletion([activeRec])}>
-                      <Trash2Icon className="size-3.5" />
-                      删除当前片段
-                    </Button>
-                  )}
-                  {activeRec.bucket === 'raw' ? (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={Boolean(busyAction)}
-                      onClick={() => void handleArchive(activeRec)}
-                    >
-                      <BookmarkCheckIcon className="size-3.5" />
-                      <span>收藏当前片段</span>
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="destructive"
-                      disabled={Boolean(busyAction)}
-                      onClick={() => setDeleteTarget(activeRec)}
-                    >
-                      <Trash2Icon className="size-3.5" />
-                      <span>删除归档</span>
-                    </Button>
+                  {activeRec && (
+                    <>
+                      <a
+                        href={activeRec.downloadUrl}
+                        download={activeRec.filename}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-accent"
+                      >
+                        <DownloadIcon className="size-3.5" />
+                        <span>{activeRec.bucket === 'raw' ? '下载当前片段' : '下载原片'}</span>
+                      </a>
+                      {activeRec.bucket === 'raw' && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant={activeRec.marked ? 'default' : 'outline'}
+                          disabled={busyAction === 'mark-raw'}
+                          className={activeRec.marked ? 'bg-amber-500 text-black hover:bg-amber-400' : ''}
+                          onClick={() => void handleToggleMark(activeRec)}
+                        >
+                          {activeRec.marked ? <BookmarkCheckIcon className="size-3.5" /> : <BookmarkIcon className="size-3.5" />}
+                          <span>{activeRec.marked ? '已标记 (B)' : '标记 (B)'}</span>
+                        </Button>
+                      )}
+                      {activeRec.bucket === 'raw' && (
+                        <Button size="xs" variant="ghost" disabled={Boolean(busyAction) || activeRec.recordingActive || Boolean(activeRec.marked)}
+                          className="text-muted-foreground hover:text-destructive"
+                          onClick={() => requestRawDeletion([activeRec])}>
+                          <Trash2Icon className="size-3.5" />
+                          删除当前片段
+                        </Button>
+                      )}
+                      {activeRec.bucket === 'raw' ? (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => void handleArchive(activeRec)}
+                        >
+                          <BookmarkCheckIcon className="size-3.5" />
+                          <span>收藏当前片段</span>
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="destructive"
+                          disabled={Boolean(busyAction)}
+                          onClick={() => setDeleteTarget(activeRec)}
+                        >
+                          <Trash2Icon className="size-3.5" />
+                          <span>删除归档</span>
+                        </Button>
+                      )}
+                    </>
                   )}
                 </div>
               )}
@@ -2723,6 +2820,7 @@ export default function CameraSurface() {
                   )}
                   {periods.map(({ first, last, clips, start, end }, index) => {
                     const saved = first.bucket === 'saved';
+                    const markedInPeriod = saved ? 0 : clips.filter(c => c.marked).length;
                     const title = saved ? formatSegmentRange(first, segmentSeconds).title
                       : `${formatClockMin(Math.floor(start / 60))} – ${last.recordingActive ? '现在' : formatClockMin(end / 60)}`;
                     return (
@@ -2731,6 +2829,11 @@ export default function CameraSurface() {
                           onClick={() => selectRecording(first)}>
                           <PlayIcon className="size-3 shrink-0 text-primary" />
                           <span className="flex-1 truncate text-left">{title}</span>
+                          {markedInPeriod > 0 && (
+                            <Badge className="shrink-0 bg-amber-500 px-1 py-0 text-[10px] text-black">
+                              标 {markedInPeriod}
+                            </Badge>
+                          )}
                           <span className="text-xs text-muted-foreground">
                             {saved ? formatBytes(first.sizeBytes) : `${Math.max(1, Math.round((end - start) / 60))} 分钟`}
                           </span>
@@ -3149,8 +3252,8 @@ export default function CameraSurface() {
                 <CardTitle className="text-sm">196 存储配额与 AI 分析模型</CardTitle>
                 <CardDescription className="text-xs">
                   {data?.config.preserveRecordings
-                    ? '保留旧录像不被配额覆盖（无人片段仍按人物分类设置清理），接近磁盘保留余量时暂停录制，空间恢复后自动续录。'
-                    : '超过配额或磁盘余量不足时循环清理原片，收藏永不自动删除。'}
+                    ? '保留旧录像不被配额覆盖；按 B 标记保护的片段禁止删除，仅在磁盘余量不足时从旧到新清理未标记片段。'
+                    : '超过配额或磁盘余量不足时从旧到新清理未标记原片，已标记片段与收藏永不自动删除。'}
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -3409,6 +3512,19 @@ export default function CameraSurface() {
         </div>
       )}
 
+      <CameraInspectDialog
+        open={inspectOpen}
+        onOpenChange={setInspectOpen}
+        cameraName={selectedCam?.name || '摄像头'}
+        date={recDate}
+        dates={recordingDates}
+        items={recBucket === 'raw' ? recItems : []}
+        segmentSeconds={segmentSeconds}
+        loading={busyAction === 'recordings'}
+        busyMark={busyAction === 'mark-raw'}
+        onChangeDate={date => changeRecordingDate(date)}
+        onToggleMark={handleToggleMark}
+      />
       <ConfirmActionDialog
         open={Boolean(rawDeletion)}
         onOpenChange={open => { if (!open && busyAction !== 'delete-raw') setRawDeletion(null); }}
@@ -3416,6 +3532,19 @@ export default function CameraSurface() {
         description={rawDeletion?.description ?? ''}
         busy={busyAction === 'delete-raw'}
         onConfirm={deleteRaw}
+      />
+      <CameraInspectDialog
+        open={inspectOpen}
+        onOpenChange={setInspectOpen}
+        cameraName={selectedCam?.name || '摄像头'}
+        date={recDate}
+        dates={recordingDates}
+        items={recBucket === 'raw' ? recItems : []}
+        segmentSeconds={segmentSeconds}
+        loading={busyAction === 'recordings'}
+        busyMark={busyAction === 'mark-raw'}
+        onChangeDate={date => changeRecordingDate(date)}
+        onToggleMark={handleToggleMark}
       />
       <ConfirmActionDialog
         open={Boolean(deleteTarget)}

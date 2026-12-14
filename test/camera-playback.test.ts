@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildContinuousDayTimeline,
   buildRecordingSrc,
+  chronologicalRawClips,
+  locateContinuousDayPosition,
   locateRecording,
   playbackPeriods,
   type PlaybackSlot,
@@ -163,4 +166,36 @@ test('resolveSlotSelection reuses preloaded standby slot unless forced, active, 
   });
   assert.equal(livePick.reusedStandby, false);
   assert.equal(livePick.slots[0].src, `${liveClip.playUrl}&_r=9`);
+});
+
+test('chronologicalRawClips, buildContinuousDayTimeline, and locateContinuousDayPosition map whole day continuously', () => {
+  const newestFirst = [
+    clip('14-05-00', 45),
+    clip('10-01-00', 60),
+    clip('10-00-00', 60),
+    clip('09-00-00', 60, { bucket: 'saved' }),
+  ];
+  const ordered = chronologicalRawClips(newestFirst);
+  assert.deepEqual(ordered.map(c => c.filename), ['10-00-00.mp4', '10-01-00.mp4', '14-05-00.mp4']);
+
+  const tl = buildContinuousDayTimeline(ordered, 60);
+  assert.equal(tl.totalSec, 165);
+  assert.deepEqual(
+    tl.entries.map(e => [e.index, e.startOffset, e.endOffset]),
+    [
+      [0, 0, 60],
+      [1, 60, 120],
+      [2, 120, 165],
+    ],
+  );
+
+  assert.equal(locateContinuousDayPosition(tl, -5)?.entry.index, 0);
+  assert.equal(locateContinuousDayPosition(tl, -5)?.clipOffset, 0);
+  assert.equal(locateContinuousDayPosition(tl, 75)?.entry.index, 1);
+  assert.equal(locateContinuousDayPosition(tl, 75)?.clipOffset, 15);
+  assert.equal(locateContinuousDayPosition(tl, 120)?.entry.index, 2);
+  assert.equal(locateContinuousDayPosition(tl, 120)?.clipOffset, 0);
+  assert.equal(locateContinuousDayPosition(tl, 999)?.entry.index, 2);
+  assert.equal(locateContinuousDayPosition(tl, 999)?.clipOffset, 44);
+  assert.equal(locateContinuousDayPosition(buildContinuousDayTimeline([], 60), 0), null);
 });

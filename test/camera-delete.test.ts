@@ -46,6 +46,27 @@ test('manual raw deletion validates the entire selection and leaves saved, recen
     assert.ok(existsSync(join(raw, '17-04-00.mp4')));
     assert.ok(existsSync(savedFile));
     assert.equal(Object.keys(loadSegmentLabels(storageDir, 'cam').segments).length, 2);
+
+    // Mark 17-03-00 via mark-raw action and verify delete-raw refuses it
+    const markOn = await runAction('mark-raw', { cameraId: 'cam', relPath: `${date}/17-03-00.mp4` }, { homeDir });
+    assert.equal(markOn.ok, true);
+    assert.equal((markOn.data as Record<string, unknown>)?.marked, true);
+    const listMarked = await runAction('recordings', { cameraId: 'cam', bucket: 'raw', date }, { homeDir });
+    const item1703 = ((listMarked.data as Record<string, unknown>)?.items as Array<Record<string, unknown>>)
+      ?.find(i => i.filename === '17-03-00.mp4');
+    assert.equal(item1703?.marked, true);
+    const blockedDel = await runAction('delete-raw', {
+      cameraId: 'cam',
+      confirm: true,
+      date,
+      files: [files[2]],
+    }, { homeDir });
+    assert.equal(blockedDel.ok, false);
+    assert.ok(existsSync(join(raw, '17-03-00.mp4')));
+
+    const markOff = await runAction('mark-raw', { cameraId: 'cam', relPath: `${date}/17-03-00.mp4`, marked: false }, { homeDir });
+    assert.equal(markOff.ok, true);
+    assert.equal((markOff.data as Record<string, unknown>)?.marked, false);
   } finally {
     rmSync(homeDir, { recursive: true, force: true });
   }

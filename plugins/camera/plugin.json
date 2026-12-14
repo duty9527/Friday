@@ -23,6 +23,7 @@
     "person-classifier",
     "greeter",
     "recordings",
+    "mark-raw",
     "archive",
     "delete-raw",
     "delete-saved",
@@ -135,6 +136,12 @@
       "defaultArgs": {
         "bucket": "raw"
       }
+    },
+    {
+      "name": "mark-raw",
+      "label": "标记/取消保护原片分片",
+      "description": "按 relPath 为指定 raw 录像分片设置或切换保护标记（marked: true|false）；已标记片段不允许手动删除，也不会在磁盘空间不足时被自动清理。",
+      "defaultArgs": {}
     },
     {
       "name": "archive",

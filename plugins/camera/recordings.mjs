@@ -36,6 +36,8 @@ export const SEGMENT_LABELS_FILENAME = '.segment-labels.json';
  *   personCount: number | null;
  *   classifiedAt: number | null;
  *   source: string | null;
+ *   marked?: boolean;
+ *   markedAt?: number | null;
  * }} SegmentLabelEntry
  */
 
@@ -63,6 +65,8 @@ export const SEGMENT_LABELS_FILENAME = '.segment-labels.json';
  *   personCount: number | null;
  *   classifiedAt: number | null;
  *   classifySource: string | null;
+ *   marked: boolean;
+ *   markedAt: number | null;
  * }} RecordingSegment
  */
 
@@ -121,12 +125,19 @@ function normalizeSegmentLabelEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const obj = /** @type {Record<string, any>} */ (raw);
   const label = obj.label === 'person' || obj.label === 'empty' ? obj.label : 'unknown';
+  const marked = obj.marked === true;
   return {
     label,
     maxScore: Number.isFinite(Number(obj.maxScore)) ? Number(obj.maxScore) : null,
     personCount: Number.isFinite(Number(obj.personCount)) ? Math.max(0, Math.trunc(Number(obj.personCount))) : null,
     classifiedAt: Number.isFinite(Number(obj.classifiedAt)) ? Number(obj.classifiedAt) : null,
     source: typeof obj.source === 'string' && obj.source.trim() ? obj.source.trim() : null,
+    ...(marked
+      ? {
+          marked: true,
+          markedAt: Number.isFinite(Number(obj.markedAt)) ? Number(obj.markedAt) : null,
+        }
+      : {}),
   };
 }
 
@@ -186,6 +197,8 @@ export function setSegmentLabel(storageDir, cameraId, relPath, entry) {
   if (!RAW_REL_RE.test(relPath)) {
     throw new Error(`Invalid raw recording path: ${relPath}`);
   }
+  const doc = loadSegmentLabels(storageDir, cameraId);
+  const existing = doc.segments[relPath];
   const normalized = normalizeSegmentLabelEntry(entry) ?? {
     label: 'unknown',
     maxScore: null,
@@ -193,11 +206,55 @@ export function setSegmentLabel(storageDir, cameraId, relPath, entry) {
     classifiedAt: Date.now(),
     source: null,
   };
-  const doc = loadSegmentLabels(storageDir, cameraId);
+  if (entry?.marked === undefined && existing?.marked) {
+    normalized.marked = true;
+    normalized.markedAt = existing.markedAt ?? null;
+  }
   doc.segments[relPath] = normalized;
   doc.updatedAt = Date.now();
   saveSegmentLabels(storageDir, cameraId, doc);
   return doc;
+}
+
+/**
+ * Mark or unmark a raw recording segment as protected from manual and automatic deletion.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {string} relPath
+ * @param {boolean} marked
+ * @param {number} [nowMs]
+ * @returns {{ relPath: string; marked: boolean; markedAt: number | null }}
+ */
+export function setSegmentMarked(storageDir, cameraId, relPath, marked, nowMs = Date.now()) {
+  if (!CAM_ID_RE.test(cameraId)) throw new Error(`Invalid cameraId: ${cameraId}`);
+  if (!RAW_REL_RE.test(relPath)) throw new Error(`Invalid raw recording path: ${relPath}`);
+
+  const rawRoot = resolve(storageDir, cameraId, 'raw');
+  const targetPath = resolve(rawRoot, relPath);
+  if (!isInside(rawRoot, targetPath) || !existsSync(targetPath)) {
+    throw new Error(`Raw recording not found: ${relPath}`);
+  }
+  const st = lstatSync(targetPath);
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`Invalid raw recording file: ${relPath}`);
+  }
+
+  const nextMarked = Boolean(marked);
+  const nextMarkedAt = nextMarked ? nowMs : null;
+  const doc = loadSegmentLabels(storageDir, cameraId);
+  const existing = doc.segments[relPath];
+  const entry = {
+    label: existing?.label ?? 'unknown',
+    maxScore: existing?.maxScore ?? null,
+    personCount: existing?.personCount ?? null,
+    classifiedAt: existing?.classifiedAt ?? null,
+    source: existing?.source ?? null,
+    ...(nextMarked ? { marked: true, markedAt: nextMarkedAt } : {}),
+  };
+  doc.segments[relPath] = entry;
+  doc.updatedAt = nowMs;
+  saveSegmentLabels(storageDir, cameraId, doc);
+  return { relPath, marked: nextMarked, markedAt: nextMarkedAt };
 }
 
 /**
@@ -252,6 +309,9 @@ export function deleteRawRecordingSegment(storageDir, cameraId, relPath, options
   if (nowMs - st.mtimeMs <= activeGraceMs) {
     throw new Error(`Refusing to delete active or recently modified recording: ${relPath}`);
   }
+  if (loadSegmentLabels(storageDir, cameraId).segments[relPath]?.marked === true) {
+    throw new Error('已标记保护的录像不允许删除');
+  }
 
   unlinkSync(targetPath);
   const dateDir = resolve(targetPath, '..');
@@ -294,18 +354,23 @@ export function deleteConfirmedRecordings(storageDir, cameraId, date, files, now
     dir = join(dir, part);
     if (!lstatSync(dir).isDirectory()) throw new Error('录像目录无效');
   }
+  const labelsDoc = loadSegmentLabels(storageDir, cameraId);
   const names = new Set();
   const targets = files.map(file => {
     if (!Array.isArray(file) || file.length !== 3 || typeof file[0] !== 'string' ||
         !RAW_FILE_RE.test(file[0]) || names.has(file[0])) throw new Error('录像文件名无效或重复');
     const [filename, size, mtime] = file;
     names.add(filename);
+    const relPath = date + '/' + filename;
+    if (labelsDoc.segments[relPath]?.marked === true) {
+      throw new Error('包含已标记保护的录像，不允许删除');
+    }
     const path = join(dir, filename);
     const st = lstatSync(path);
     if (!st.isFile() || st.size !== size || st.mtimeMs !== mtime || nowMs - st.mtimeMs <= 120_000) {
       throw new Error('录像仍在写入或已变化，请刷新后重试');
     }
-    return { path, relPath: date + '/' + filename, size };
+    return { path, relPath, size };
   });
   const deleted = [];
   let freedBytes = 0;
@@ -343,9 +408,11 @@ export function deleteConfirmedRecordings(storageDir, cameraId, date, files, now
  *   personCount: number;
  *   emptyCount: number;
  *   unclassifiedCount: number;
+ *   markedCount: number;
  *   personBytes: number;
  *   emptyBytes: number;
  *   unclassifiedBytes: number;
+ *   markedBytes: number;
  * }}
  */
 export function scanCameraRecordings(storageDir, cameraId, options = {}) {
@@ -379,9 +446,11 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
   let personCount = 0;
   let emptyCount = 0;
   let unclassifiedCount = 0;
+  let markedCount = 0;
   let personBytes = 0;
   let emptyBytes = 0;
   let unclassifiedBytes = 0;
+  let markedBytes = 0;
 
   for (const dateEntry of readDirEntriesSafe(rawRoot)) {
     if (!dateEntry.isDirectory() || dateEntry.isSymbolicLink() || !DATE_DIR_RE.test(dateEntry.name)) {
@@ -406,6 +475,12 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
       const relPath = `${dateStr}/${fileEntry.name}`;
       const meta = labelsDoc.segments[relPath];
       const personLabel = meta?.label ?? 'unknown';
+      const marked = meta?.marked === true;
+      const markedAt = marked ? (meta?.markedAt ?? null) : null;
+      if (marked) {
+        markedCount += 1;
+        markedBytes += st.size;
+      }
       if (personLabel === 'person') {
         personCount += 1;
         personBytes += st.size;
@@ -435,6 +510,8 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
           personCount: meta?.personCount ?? null,
           classifiedAt: meta?.classifiedAt ?? null,
           classifySource: meta?.source ?? null,
+          marked,
+          markedAt,
         });
       }
     }
@@ -470,6 +547,8 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
       personCount: null,
       classifiedAt: null,
       classifySource: null,
+      marked: false,
+      markedAt: null,
     });
   }
 
@@ -488,9 +567,11 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
     personCount,
     emptyCount,
     unclassifiedCount,
+    markedCount,
     personBytes,
     emptyBytes,
     unclassifiedBytes,
+    markedBytes,
   };
 }
 
@@ -508,9 +589,11 @@ export function getStorageOverview(storageDir, options = {}) {
   let personCount = 0;
   let emptyCount = 0;
   let unclassifiedCount = 0;
+  let markedCount = 0;
   let personBytes = 0;
   let emptyBytes = 0;
   let unclassifiedBytes = 0;
+  let markedBytes = 0;
   /** @type {RecordingSegment[]} */
   const allRaw = [];
 
@@ -593,6 +676,9 @@ function protectedContext(raw, candidate) {
         cameraId = seg.cameraId;
         boundary = reverse ? -Infinity : Infinity;
       }
+      if (seg.marked) {
+        keep.add(seg);
+      }
       const start = parseRawRelPathLocalMs(seg.relPath);
       if (start === null) {
         keep.add(seg);
@@ -645,6 +731,7 @@ export function pruneUnprotectedEmptySegments(storageDir, cameraId, options = {}
   const touchedDateDirs = new Set();
 
   for (const seg of raw) {
+    if (seg.marked) continue;
     if (seg.personLabel !== 'empty') continue;
     if (nowMs - seg.mtimeMs <= activeGraceMs) continue;
     if (keep.has(seg)) continue;
@@ -726,15 +813,18 @@ export function enforceDiskQuota(storageDir, options = {}) {
   let currentTotal = overview.totalBytes;
   let currentFree = overview.fsFreeBytes;
 
-  if (options.preserveRecordings) {
+  const preserveMode = Boolean(options.preserveRecordings);
+  const lowDiskAtStart = currentFree !== null && currentFree < minFreeBytes;
+  if (preserveMode && !lowDiskAtStart) {
     return { deletedCount: 0, freedBytes: 0, remainingTotalBytes: currentTotal, deletedPaths: [] };
   }
-  const context = protectedContext(overview.allRaw);
-  // Evict empty segments first, then unknown, then person (oldest first within each tier)
+  const context = preserveMode ? null : protectedContext(overview.allRaw);
+  // In preserve mode when disk is low, evict unmarked segments oldest-first.
+  // Otherwise evict empty -> unknown -> person (oldest first within each tier), always sparing marked segments.
   const candidates = overview.allRaw
-    .filter(seg => nowMs - seg.mtimeMs > activeGraceMs && !context.has(seg))
+    .filter(seg => nowMs - seg.mtimeMs > activeGraceMs && !seg.marked && (!context || !context.has(seg)))
     .sort((a, b) =>
-      (quotaTierRank(a.personLabel) - quotaTierRank(b.personLabel))
+      (preserveMode ? 0 : quotaTierRank(a.personLabel) - quotaTierRank(b.personLabel))
       || (a.mtimeMs - b.mtimeMs)
       || a.relPath.localeCompare(b.relPath),
     );
@@ -760,7 +850,7 @@ export function enforceDiskQuota(storageDir, options = {}) {
   }
 
   for (const seg of candidates) {
-    const overQuota = currentTotal > maxBytes;
+    const overQuota = !preserveMode && currentTotal > maxBytes;
     const lowDisk = currentFree !== null && currentFree < minFreeBytes;
     if (!overQuota && !lowDisk) break;
 

@@ -453,8 +453,25 @@ async function main() {
     return { deletedCount: totalDeleted, freedBytes: totalFreed };
   }
 
+  function enforceStorageSpace(nowMs = Date.now()) {
+    const cleanup = enforceDiskQuota(cfg.storageDir, {
+      preserveRecordings: cfg.preserveRecordings,
+      maxStorageGb: cfg.maxStorageGb,
+      minFreeGb: cfg.preserveRecordings ? cfg.minFreeGb + 1.5 : cfg.minFreeGb,
+      nowMs,
+    });
+    if (cleanup.deletedCount > 0) {
+      lastCleanup = { at: nowMs, ...cleanup };
+      console.log(
+        `[camera-recorder] quota cleanup removed ${cleanup.deletedCount} segments, freed ${(cleanup.freedBytes / (1024 ** 3)).toFixed(2)} GB`,
+      );
+    }
+    return cleanup;
+  }
+
   mkdirSync(cfg.storageDir, { recursive: true, mode: 0o750 });
   pruneAllUnprotectedEmptySegments();
+  enforceStorageSpace();
   reconcileWorkers();
   await syncAllCameraClocks();
   writeStatus();
@@ -1212,23 +1229,13 @@ async function main() {
         lastEmptyPruneAt = now;
         pruneAllUnprotectedEmptySegments(now);
       }
+      if (now - lastQuotaCheckAt >= 60_000) {
+        lastQuotaCheckAt = now;
+        enforceStorageSpace(now);
+      }
       reconcileWorkers();
       for (const w of workers.values()) {
         ensureDateDirs(cfg.storageDir, w.cam.id);
-      }
-      if (!cfg.preserveRecordings && now - lastQuotaCheckAt >= 60_000) {
-        lastQuotaCheckAt = now;
-        const cleanup = enforceDiskQuota(cfg.storageDir, {
-          maxStorageGb: cfg.maxStorageGb,
-          minFreeGb: cfg.minFreeGb,
-          nowMs: now,
-        });
-        if (cleanup.deletedCount > 0) {
-          lastCleanup = { at: now, ...cleanup };
-          console.log(
-            `[camera-recorder] quota cleanup removed ${cleanup.deletedCount} segments, freed ${(cleanup.freedBytes / (1024 ** 3)).toFixed(2)} GB`,
-          );
-        }
       }
       if (now - lastNtpSyncAt >= NTP_INTERVAL_MS) {
         void syncAllCameraClocks();

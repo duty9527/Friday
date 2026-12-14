@@ -40,6 +40,76 @@ export function locateRecording<T extends Clip>(clips: T[], second: number, fall
   return next ? { clip: next, offset: 0 } : null;
 }
 
+export function playbackClock(second: number): string {
+  const time = Math.min(86400, Math.max(0, Math.floor(second)));
+  return [Math.floor(time / 3600), Math.floor(time / 60) % 60, time % 60]
+    .map(part => String(part).padStart(2, '0')).join(':');
+}
+
+export function chronologicalRawClips<T extends Clip>(clips: readonly T[]): T[] {
+  return clips
+    .filter(clip => clip.bucket === 'raw')
+    .sort((a, b) =>
+      a.date.localeCompare(b.date)
+      || (startSecond(a) - startSecond(b))
+      || a.filename.localeCompare(b.filename),
+    );
+}
+
+export interface ContinuousDayEntry<T extends Clip = Clip> {
+  clip: T;
+  index: number;
+  startOffset: number;
+  durationSec: number;
+  endOffset: number;
+}
+
+export interface ContinuousDayTimeline<T extends Clip = Clip> {
+  totalSec: number;
+  entries: ContinuousDayEntry<T>[];
+}
+
+export function buildContinuousDayTimeline<T extends Clip>(
+  chronological: readonly T[],
+  fallbackSec: number,
+): ContinuousDayTimeline<T> {
+  const entries: ContinuousDayEntry<T>[] = [];
+  let cursor = 0;
+  const fallback = Math.max(1, Math.round(fallbackSec || 60));
+  for (let i = 0; i < chronological.length; i += 1) {
+    const clip = chronological[i]!;
+    const durationSec = Math.max(1, Math.round(clip.durationSec ?? fallback));
+    entries.push({
+      clip,
+      index: i,
+      startOffset: cursor,
+      durationSec,
+      endOffset: cursor + durationSec,
+    });
+    cursor += durationSec;
+  }
+  return { totalSec: cursor, entries };
+}
+
+export function locateContinuousDayPosition<T extends Clip>(
+  timeline: ContinuousDayTimeline<T>,
+  continuousSec: number,
+): { entry: ContinuousDayEntry<T>; clipOffset: number } | null {
+  if (!timeline.entries.length || timeline.totalSec <= 0) return null;
+  const clamped = Math.max(0, Math.min(timeline.totalSec - 1, Math.floor(continuousSec)));
+  let lo = 0;
+  let hi = timeline.entries.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const entry = timeline.entries[mid]!;
+    if (clamped < entry.startOffset) hi = mid - 1;
+    else if (clamped >= entry.endOffset) lo = mid + 1;
+    else return { entry, clipOffset: clamped - entry.startOffset };
+  }
+  const last = timeline.entries.at(-1)!;
+  return { entry: last, clipOffset: Math.max(0, last.durationSec - 1) };
+}
+
 export interface PlaybackSlot<T extends Clip = Clip> {
   clip: T | null;
   src: string;
