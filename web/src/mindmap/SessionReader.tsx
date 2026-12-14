@@ -250,10 +250,21 @@ function describe(p: InspectorPayload, kind: string, data: RecordData) {
           '/api/mindmap-detail?spanId=' + encodeURIComponent(workerStep.requestSpanId) + '&start=' + workerStep.requestSeq,
         );
       }
+      if (task?.promptTruncated) urls.push('/api/work?taskId=' + encodeURIComponent(task.id));
+      if (flow?.ingress.textTruncated && flow.ingress.messageId)
+        urls.push('/api/message?messageId=' + encodeURIComponent(flow.ingress.messageId));
+      if (task) add('原始任务指令', data.prompt ?? task.prompt, !!task.promptTruncated && !data.prompt, true);
+      if (flow?.ingress.messageId)
+        add('本轮用户消息', data.text ?? flow.ingress.text, !!flow.ingress.textTruncated && !data.text, true);
       const request = data.request as RecordData | undefined;
       if (request && Object.keys(request).length) add('调用配置', request);
       add('请求上下文统计', data.contextSummary);
-      add('Agent 请求内容', data.input ?? '此调用未留存关联的请求内容', !!data.inputTruncated);
+      const input = data.input as RecordData | undefined;
+      add(
+        'Agent 请求内容',
+        (input?.truncated ? input.preview : input) ?? '此调用未留存关联的请求内容',
+        !!data.inputTruncated,
+      );
       add(
         '公开回复',
         data.output || workerStep.outputPreview,
@@ -424,7 +435,13 @@ export function Details({ payload, kind, read, open }: Reader & { payload: Inspe
         <section className="space-y-2">
           <h3 className="font-semibold">模型调用 · {calls.length} 次</h3>
           {calls.map((call) => (
-            <ModelRow key={call.id} call={call} read={read} open={open} />
+            <ModelRow
+              key={call.id}
+              call={call}
+              source={{ flow: payload.flow, task: payload.phase ? payload.task : undefined }}
+              read={read}
+              open={open}
+            />
           ))}
         </section>
       )}
@@ -463,7 +480,7 @@ export function Details({ payload, kind, read, open }: Reader & { payload: Inspe
   );
 }
 
-function ModelRow({ call, ...reader }: Reader & { call: MindmapWorkerStep }) {
+function ModelRow({ call, source, ...reader }: Reader & { call: MindmapWorkerStep; source: InspectorPayload }) {
   const [expanded, setExpanded] = useState(false);
   return (
     <section className="rounded-lg border">
@@ -482,7 +499,7 @@ function ModelRow({ call, ...reader }: Reader & { call: MindmapWorkerStep }) {
       </button>
       {expanded && (
         <div className="p-3">
-          <Details {...reader} kind="llm_turn" payload={{ flow: null, workerStep: call }} />
+          <Details {...reader} kind="llm_turn" payload={{ ...source, workerStep: call }} />
         </div>
       )}
     </section>
