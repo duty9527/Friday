@@ -289,16 +289,25 @@ test('flowchart builders lay out session turns, tasks, search matches, and overv
   const graph = buildSessionFlowchart(session, flowsById, null, new Map(), '流水线');
   assert.equal(graph.mode, 'session');
   assert.equal(graph.frames.length, 1);
+  assert.ok(graph.frames[0]?.accentCategory, 'session frame sets accentCategory');
   assert.ok(graph.nodes.some(n => n.kind === 'ingress'));
   assert.ok(graph.nodes.some(n => n.kind === 'worker_phase'));
   assert.ok(graph.nodes.some(n => n.kind === 'worker_step'));
   assert.ok(graph.nodes.some(n => n.kind === 'im_delivery'));
   assert.ok(graph.nodes.some(n => n.match), 'search term marks matching flowchart nodes');
+  assert.ok(!graph.nodes.some(n => n.icon === '◆'), 'session nodes must not use legacy monochrome diamond icon');
   assert.ok(graph.edges.length >= 2);
 
   const overview = buildOverviewFlowchart([session], flowsById, null, '');
   assert.equal(overview.mode, 'overview');
   assert.equal(overview.frames.length, 1);
+  const ovFrame = overview.frames[0]!;
+  assert.ok(typeof ovFrame.railWidth === 'number' && ovFrame.railWidth > 0, 'overview swimlane defines left railWidth');
+  assert.ok(ovFrame.accentCategory, 'overview swimlane defines accentCategory');
+  assert.ok(ovFrame.meta, 'overview swimlane defines rail meta');
+  assert.ok(overview.nodes.every(n => n.x > ovFrame.x + ovFrame.railWidth!), 'overview stage nodes sit to the right of the left rail');
+  assert.ok(!overview.nodes.some(n => n.icon === '◆'), 'overview nodes must not use legacy monochrome diamond icon');
+  assert.ok(overview.nodes.some(n => n.kind === 'router_turn' && n.icon === 'decision'), 'overview decision node uses vector decision icon key');
   assert.ok(overview.nodes.some(n => n.kind === 'session_summary'));
   assert.ok(overview.nodes.some(n => n.kind === 'worker_exec'));
 });

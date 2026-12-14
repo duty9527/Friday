@@ -417,12 +417,15 @@ test('Mindmap standalone page serves strict CSP assets and aggregates real task 
     assert.match(mindmapJsRes.headers.get('content-type') ?? '', /javascript/);
 
     const mindmapAppTsx = await readFile(fileURLToPath(new URL('../web/src/mindmap/MindmapApp.tsx', import.meta.url)), 'utf8');
-    assert.doesNotMatch(mindmapAppTsx, /\.style\./, 'MindmapApp.tsx must not mutate element.style under strict CSP');
+    assert.doesNotMatch(mindmapAppTsx, /\.style\.|\sstyle=/, 'MindmapApp.tsx must not use inline styles under strict CSP');
     assert.doesNotMatch(mindmapAppTsx, /setAttribute\(\s*['"]style['"]/, 'MindmapApp.tsx must not set style attributes');
     assert.doesNotMatch(mindmapAppTsx, /\.innerHTML\b/, 'MindmapApp.tsx must not assign innerHTML');
     assert.doesNotMatch(mindmapAppTsx, /dangerouslySetInnerHTML/, 'MindmapApp.tsx must not use dangerouslySetInnerHTML');
     assert.doesNotMatch(mindmapAppTsx, /#token=/, 'MindmapApp must not rewrite back links with #token=');
     assert.doesNotMatch(mindmapAppTsx, /\/mindmap-legacy/, 'MindmapApp must not link to removed /mindmap-legacy');
+
+    const flowNodeIconTsx = await readFile(fileURLToPath(new URL('../web/src/mindmap/FlowNodeIcon.tsx', import.meta.url)), 'utf8');
+    assert.doesNotMatch(flowNodeIconTsx, /\.style\.|\sstyle=|setAttribute\(\s*['"]style['"]|\.innerHTML\b|dangerouslySetInnerHTML/, 'FlowNodeIcon.tsx must obey strict CSP');
 
     const dataJs = await (await fetch(`${f.base}/mindmap-data.js`)).text();
     for (const symbol of ['buildSessionFlowchart', 'buildOverviewFlowchart']) {

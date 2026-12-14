@@ -48,7 +48,7 @@ import {
   SunIcon,
   XIcon,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FullContentDialog,
   ViewFullButton,
@@ -65,20 +65,62 @@ import { Sheet, SheetHeader, SheetPopup, SheetTitle } from '@/components/ui/shee
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs';
 import { notify } from '@/lib/notify';
 import { useTheme } from '@/lib/theme';
+import { HtmlFlowIcon, SvgFlowIcon } from './FlowNodeIcon';
 
 type ViewMode = 'session' | 'overview' | 'list';
 type FilterKind = 'all' | 'multiturn' | 'wechat' | 'local' | 'timer' | 'jev';
 
 const CATEGORY_COLORS: Record<FlowCategory, string> = {
   core: 'var(--primary)',
-  ingress: '#3b82f6',
-  memory: '#a855f7',
-  router: '#0ea5e9',
-  jev: '#f59e0b',
-  worker: '#10b981',
-  quality: '#ec4899',
-  im: '#22c55e',
+  ingress: '#2563eb',
+  memory: '#9333ea',
+  router: '#0284c7',
+  jev: '#d97706',
+  worker: '#059669',
+  quality: '#db2777',
+  im: '#16a34a',
 };
+
+const CATEGORY_BADGE_CLASSES: Record<FlowCategory, string> = {
+  core: 'bg-primary/10 dark:bg-primary/18 text-primary border-primary/25 dark:border-primary/35',
+  ingress: 'bg-blue-500/12 dark:bg-blue-500/18 text-blue-700 dark:text-blue-300 border-blue-500/28 dark:border-blue-400/35',
+  memory: 'bg-purple-500/12 dark:bg-purple-500/18 text-purple-700 dark:text-purple-300 border-purple-500/28 dark:border-purple-400/35',
+  router: 'bg-sky-500/12 dark:bg-sky-500/18 text-sky-700 dark:text-sky-300 border-sky-500/30 dark:border-sky-400/35',
+  jev: 'bg-amber-500/14 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-500/32 dark:border-amber-400/35',
+  worker: 'bg-emerald-500/12 dark:bg-emerald-500/18 text-emerald-700 dark:text-emerald-300 border-emerald-500/28 dark:border-emerald-400/35',
+  quality: 'bg-pink-500/12 dark:bg-pink-500/18 text-pink-700 dark:text-pink-300 border-pink-500/28 dark:border-pink-400/35',
+  im: 'bg-green-500/12 dark:bg-green-500/18 text-green-700 dark:text-green-300 border-green-500/28 dark:border-green-400/35',
+};
+
+function statusDotColor(status?: string): string {
+  switch (status) {
+    case 'completed':
+      return '#22c55e';
+    case 'running':
+    case 'pending':
+      return '#f59e0b';
+    case 'failed':
+    case 'error':
+      return '#ef4444';
+    default:
+      return 'var(--muted-foreground)';
+  }
+}
+
+function statusDotClass(status?: string): string {
+  switch (status) {
+    case 'completed':
+      return 'bg-green-500';
+    case 'running':
+    case 'pending':
+      return 'bg-amber-500';
+    case 'failed':
+    case 'error':
+      return 'bg-red-500';
+    default:
+      return 'bg-muted-foreground';
+  }
+}
 
 const FILTER_OPTIONS: Array<{ key: FilterKind; label: string }> = [
   { key: 'all', label: '全部' },
@@ -641,7 +683,7 @@ export function MindmapApp() {
         )}
 
         {/* Center Canvas or Matrix List */}
-        <main className="relative flex min-w-0 flex-1 flex-col bg-muted/10 overflow-hidden">
+        <main className="relative flex min-w-0 flex-1 flex-col bg-muted/10 mindmap-canvas-grid overflow-hidden">
           {viewMode === 'list' ? (
             <ScrollArea className="flex-1 p-3">
               <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
@@ -703,54 +745,138 @@ export function MindmapApp() {
               aria-label="F.R.I.D.A.Y. 会话思考流程图画布"
             >
               <defs>
+                <filter id="mm-shadow" x="-6%" y="-8%" width="112%" height="124%">
+                  <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" floodColor="#0f172a" floodOpacity="0.06" />
+                </filter>
                 <marker id="mm-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted-foreground)" />
                 </marker>
               </defs>
               <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
                 {/* Frames */}
-                {graph.frames.map(fr => (
-                  <g
-                    key={fr.id}
-                    data-interactive="true"
-                    onDoubleClick={() => {
-                      if (viewMode === 'overview') {
-                        setSelectedSessionId(fr.sessionId);
-                        setViewMode('session');
-                      }
-                    }}
-                  >
-                    <rect
-                      x={fr.x}
-                      y={fr.y}
-                      width={fr.w}
-                      height={fr.h}
-                      rx="12"
-                      fill="var(--card)"
-                      fillOpacity="0.65"
-                      stroke="var(--border)"
-                      strokeWidth="1.2"
-                      strokeDasharray={fr.collapsed ? '5 4' : undefined}
-                    />
-                    <text x={fr.x + 14} y={fr.y + 20} fill="var(--foreground)" fontSize="12" fontWeight="600">
-                      {shortText(fr.title, 48)}
-                    </text>
-                    <text x={fr.x + 14} y={fr.y + 36} fill="var(--muted-foreground)" fontSize="10.5">
-                      {shortText(fr.subtitle, 64)}
-                    </text>
-                    {fr.toggleKey && (
+                {graph.frames.map((fr, frameIdx) => {
+                  const clipId = `mm-fc-${frameIdx}`;
+                  const railAccent = fr.accentCategory ? CATEGORY_COLORS[fr.accentCategory] : 'var(--primary)';
+                  if (fr.railWidth) {
+                    const rw = fr.railWidth;
+                    return (
                       <g
-                        className="cursor-pointer"
-                        onClick={() => toggleNodeCollapse(fr.toggleKey!, Boolean(fr.collapsed))}
+                        key={fr.id}
+                        data-interactive="true"
+                        onDoubleClick={() => {
+                          if (viewMode === 'overview') {
+                            setSelectedSessionId(fr.sessionId);
+                            setViewMode('session');
+                          }
+                        }}
                       >
-                        <rect x={fr.x + fr.w - 88} y={fr.y + 10} width="76" height="22" rx="6" fill="var(--secondary)" stroke="var(--border)" />
-                        <text x={fr.x + fr.w - 50} y={fr.y + 24} textAnchor="middle" fill="var(--foreground)" fontSize="10">
-                          {fr.collapsed ? '展开明细' : '收起节点'}
+                        <clipPath id={clipId}>
+                          <rect x={fr.x} y={fr.y} width={fr.w} height={fr.h} rx="12" />
+                        </clipPath>
+                        <rect
+                          x={fr.x}
+                          y={fr.y}
+                          width={fr.w}
+                          height={fr.h}
+                          rx="12"
+                          fill="var(--card)"
+                          fillOpacity="0.9"
+                          stroke="var(--border)"
+                          strokeWidth="1.2"
+                          filter="url(#mm-shadow)"
+                        />
+                        <g clipPath={`url(#${clipId})`}>
+                          <rect x={fr.x} y={fr.y} width={rw} height={fr.h} fill="var(--muted)" fillOpacity="0.55" />
+                          <rect x={fr.x} y={fr.y} width="4" height={fr.h} fill={railAccent} />
+                          <line x1={fr.x + rw} y1={fr.y} x2={fr.x + rw} y2={fr.y + fr.h} stroke="var(--border)" strokeWidth="1" />
+                        </g>
+                        <text x={fr.x + 15} y={fr.y + 25} fill={railAccent} fontSize="10.5" fontWeight="700">
+                          {shortText(fr.badge, 18)}
+                        </text>
+                        <circle cx={fr.x + rw - 14} cy={fr.y + 21} r="3.2" fill={statusDotColor(fr.status)} />
+                        <text x={fr.x + 15} y={fr.y + 49} fill="var(--foreground)" fontSize="12" fontWeight="600">
+                          {shortText(fr.title, 15)}
+                        </text>
+                        <text x={fr.x + 15} y={fr.y + 71} fill="var(--muted-foreground)" fontSize="10.5">
+                          {shortText(fr.meta || fr.subtitle, 22)}
+                        </text>
+                        <text x={fr.x + 15} y={fr.y + 92} fill="var(--muted-foreground)" opacity="0.78" fontSize="10">
+                          {shortText(fr.subtitle, 24)}
                         </text>
                       </g>
-                    )}
-                  </g>
-                ))}
+                    );
+                  }
+
+                  const headerH = 52;
+                  const badgeRightX = fr.toggleKey ? fr.x + fr.w - 98 : fr.x + fr.w - 14;
+                  const badgeLabel = shortText(fr.badge, 16);
+                  const badgeW = Math.max(58, Math.min(130, badgeLabel.length * 9 + 22));
+                  return (
+                    <g
+                      key={fr.id}
+                      data-interactive="true"
+                      onDoubleClick={() => {
+                        if (viewMode === 'overview') {
+                          setSelectedSessionId(fr.sessionId);
+                          setViewMode('session');
+                        }
+                      }}
+                    >
+                      <clipPath id={clipId}>
+                        <rect x={fr.x} y={fr.y} width={fr.w} height={fr.h} rx="12" />
+                      </clipPath>
+                      <rect
+                        x={fr.x}
+                        y={fr.y}
+                        width={fr.w}
+                        height={fr.h}
+                        rx="12"
+                        fill="var(--card)"
+                        fillOpacity="0.72"
+                        stroke="var(--border)"
+                        strokeWidth="1.2"
+                        strokeDasharray={fr.collapsed ? '5 4' : undefined}
+                        filter="url(#mm-shadow)"
+                      />
+                      <g clipPath={`url(#${clipId})`}>
+                        <rect x={fr.x} y={fr.y} width={fr.w} height={headerH} fill="var(--muted)" fillOpacity="0.48" />
+                        <rect x={fr.x} y={fr.y} width="4" height={headerH} fill={railAccent} />
+                        <line x1={fr.x} y1={fr.y + headerH} x2={fr.x + fr.w} y2={fr.y + headerH} stroke="var(--border)" strokeWidth="1" />
+                      </g>
+                      <text x={fr.x + 16} y={fr.y + 21} fill="var(--foreground)" fontSize="12" fontWeight="600">
+                        {shortText(fr.title, 48)}
+                      </text>
+                      <text x={fr.x + 16} y={fr.y + 39} fill="var(--muted-foreground)" fontSize="10.5">
+                        {shortText(fr.subtitle, 64)}
+                      </text>
+                      <rect
+                        x={badgeRightX - badgeW}
+                        y={fr.y + 15}
+                        width={badgeW}
+                        height="22"
+                        rx="11"
+                        fill="var(--card)"
+                        stroke="var(--border)"
+                        strokeWidth="1"
+                      />
+                      <circle cx={badgeRightX - badgeW + 11} cy={fr.y + 26} r="3" fill={statusDotColor(fr.status)} />
+                      <text x={badgeRightX - badgeW + 19} y={fr.y + 29.5} fill="var(--muted-foreground)" fontSize="10" fontWeight="500">
+                        {badgeLabel}
+                      </text>
+                      {fr.toggleKey && (
+                        <g
+                          className="cursor-pointer"
+                          onClick={() => toggleNodeCollapse(fr.toggleKey!, Boolean(fr.collapsed))}
+                        >
+                          <rect x={fr.x + fr.w - 88} y={fr.y + 15} width="76" height="22" rx="6" fill="var(--secondary)" stroke="var(--border)" />
+                          <text x={fr.x + fr.w - 50} y={fr.y + 29.5} textAnchor="middle" fill="var(--foreground)" fontSize="10" fontWeight="500">
+                            {fr.collapsed ? '展开明细' : '收起节点'}
+                          </text>
+                        </g>
+                      )}
+                    </g>
+                  );
+                })}
 
                 {/* Edges */}
                 {graph.edges.map(edge => (
@@ -772,9 +898,164 @@ export function MindmapApp() {
                 ))}
 
                 {/* Nodes */}
-                {graph.nodes.map(n => {
+                {graph.nodes.map((n, nodeIdx) => {
                   const isSelected = selectedNode?.id === n.id;
                   const accent = CATEGORY_COLORS[n.category] ?? 'var(--primary)';
+                  const clipId = `mm-nc-${nodeIdx}`;
+                  const strokeColor = isSelected ? 'var(--primary)' : n.match ? '#f59e0b' : n.shape === 'decision' ? accent : 'var(--border)';
+                  const strokeOpacity = !isSelected && !n.match && n.shape === 'decision' ? 0.55 : 1;
+                  const strokeWidth = isSelected ? 1.9 : n.match ? 2 : 1.15;
+                  const showHalo = isSelected || Boolean(n.match);
+                  const haloColor = isSelected ? 'var(--primary)' : '#f59e0b';
+
+                  let padLeft = 13;
+                  let padRight = 12;
+                  let shapeContent: ReactNode;
+
+                  if (n.shape === 'pill') {
+                    const rx = Math.min(22, Math.round(n.h * 0.3));
+                    padLeft = 17;
+                    padRight = 14;
+                    shapeContent = (
+                      <>
+                        {showHalo && (
+                          <rect x="-3.5" y="-3.5" width={n.w + 7} height={n.h + 7} rx={rx + 3} fill="none" stroke={haloColor} strokeOpacity="0.18" strokeWidth="5" />
+                        )}
+                        <clipPath id={clipId}>
+                          <rect x="0" y="0" width={n.w} height={n.h} rx={rx} />
+                        </clipPath>
+                        <rect
+                          x="0"
+                          y="0"
+                          width={n.w}
+                          height={n.h}
+                          rx={rx}
+                          fill="var(--card)"
+                          stroke={strokeColor}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={strokeWidth}
+                          filter="url(#mm-shadow)"
+                        />
+                        <g clipPath={`url(#${clipId})`}>
+                          <rect x="0" y="0" width="7" height={n.h} fill={accent} />
+                        </g>
+                      </>
+                    );
+                  } else if (n.shape === 'decision') {
+                    const c = 12;
+                    const pts = `${c},0 ${n.w - c},0 ${n.w},${n.h / 2} ${n.w - c},${n.h} ${c},${n.h} 0,${n.h / 2}`;
+                    const haloPts = `${c - 2},-3 ${n.w - c + 2},-3 ${n.w + 3.5},${n.h / 2} ${n.w - c + 2},${n.h + 3} ${c - 2},${n.h + 3} -3.5,${n.h / 2}`;
+                    const innerPts = `${c + 2},3 ${n.w - c - 2},3 ${n.w - 3.5},${n.h / 2} ${n.w - c - 2},${n.h - 3} ${c + 2},${n.h - 3} 3.5,${n.h / 2}`;
+                    padLeft = 20;
+                    padRight = 18;
+                    shapeContent = (
+                      <>
+                        {showHalo && (
+                          <polygon points={haloPts} fill="none" stroke={haloColor} strokeOpacity="0.18" strokeWidth="5" strokeLinejoin="round" />
+                        )}
+                        <polygon
+                          points={pts}
+                          fill="var(--card)"
+                          stroke={strokeColor}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={strokeWidth}
+                          strokeLinejoin="round"
+                          filter="url(#mm-shadow)"
+                        />
+                        <polygon points={innerPts} fill={accent} fillOpacity="0.07" />
+                      </>
+                    );
+                  } else if (n.shape === 'subprocess') {
+                    padLeft = 18;
+                    padRight = 16;
+                    shapeContent = (
+                      <>
+                        {showHalo && (
+                          <rect x="-3.5" y="-3.5" width={n.w + 7} height={n.h + 7} rx="13" fill="none" stroke={haloColor} strokeOpacity="0.18" strokeWidth="5" />
+                        )}
+                        <rect
+                          x="0"
+                          y="0"
+                          width={n.w}
+                          height={n.h}
+                          rx="10"
+                          fill="var(--card)"
+                          stroke={strokeColor}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={strokeWidth}
+                          filter="url(#mm-shadow)"
+                        />
+                        <line x1="9" y1="8" x2="9" y2={n.h - 8} stroke={accent} strokeWidth="2.2" strokeLinecap="round" opacity="0.82" />
+                        <line x1={n.w - 9} y1="8" x2={n.w - 9} y2={n.h - 8} stroke="var(--border)" strokeWidth="1.2" strokeLinecap="round" />
+                      </>
+                    );
+                  } else if (n.shape === 'io') {
+                    padLeft = 13;
+                    padRight = 15;
+                    shapeContent = (
+                      <>
+                        {showHalo && (
+                          <rect x="-3.5" y="-3.5" width={n.w + 7} height={n.h + 7} rx="13" fill="none" stroke={haloColor} strokeOpacity="0.18" strokeWidth="5" />
+                        )}
+                        <clipPath id={clipId}>
+                          <rect x="0" y="0" width={n.w} height={n.h} rx="10" />
+                        </clipPath>
+                        <rect
+                          x="0"
+                          y="0"
+                          width={n.w}
+                          height={n.h}
+                          rx="10"
+                          fill="var(--card)"
+                          stroke={strokeColor}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={strokeWidth}
+                          filter="url(#mm-shadow)"
+                        />
+                        <g clipPath={`url(#${clipId})`}>
+                          <rect x={n.w - 6} y="0" width="6" height={n.h} fill={accent} fillOpacity="0.85" />
+                        </g>
+                      </>
+                    );
+                  } else {
+                    padLeft = 13;
+                    padRight = 12;
+                    shapeContent = (
+                      <>
+                        {showHalo && (
+                          <rect x="-3.5" y="-3.5" width={n.w + 7} height={n.h + 7} rx="13" fill="none" stroke={haloColor} strokeOpacity="0.18" strokeWidth="5" />
+                        )}
+                        <clipPath id={clipId}>
+                          <rect x="0" y="0" width={n.w} height={n.h} rx="10" />
+                        </clipPath>
+                        <rect
+                          x="0"
+                          y="0"
+                          width={n.w}
+                          height={n.h}
+                          rx="10"
+                          fill="var(--card)"
+                          stroke={strokeColor}
+                          strokeOpacity={strokeOpacity}
+                          strokeWidth={strokeWidth}
+                          filter="url(#mm-shadow)"
+                        />
+                        <g clipPath={`url(#${clipId})`}>
+                          <rect x="0" y="0" width={n.w} height="3" fill={accent} fillOpacity="0.82" />
+                        </g>
+                      </>
+                    );
+                  }
+
+                  const compactRow = n.h <= 66;
+                  const iconY = compactRow ? 10 : 12;
+                  const badgeY = compactRow ? 20.5 : 22.5;
+                  const titleY = compactRow ? 40 : 45;
+                  const subY = compactRow ? 55 : 62;
+                  const maxBadgeChars = Math.max(8, Math.floor((n.w - padLeft - padRight - 18 - (n.metric ? 54 : 0)) / 9.5));
+                  const maxTitleChars = Math.max(10, Math.floor((n.w - padLeft - padRight) / 11.5));
+                  const maxSubChars = Math.max(12, Math.floor((n.w - padLeft - padRight - (n.toggleKey ? 52 : 0)) / 9.2));
+
                   return (
                     <g
                       key={n.id}
@@ -788,30 +1069,21 @@ export function MindmapApp() {
                         }
                       }}
                     >
-                      <rect
-                        x="0"
-                        y="0"
-                        width={n.w}
-                        height={n.h}
-                        rx={n.shape === 'pill' ? Math.round(n.h / 2) : 10}
-                        fill="var(--card)"
-                        stroke={isSelected ? 'var(--primary)' : n.match ? '#f59e0b' : 'var(--border)'}
-                        strokeWidth={isSelected || n.match ? 2.2 : 1.1}
-                      />
-                      <rect x="0" y="10" width="4" height={Math.max(12, n.h - 20)} rx="2" fill={accent} />
-                      <text x="14" y="20" fill="var(--muted-foreground)" fontSize="10.5" fontWeight="500">
-                        {n.icon} {shortText(n.badge, 26)}
+                      {shapeContent}
+                      <SvgFlowIcon icon={n.icon} x={padLeft} y={iconY} size={13} color={accent} />
+                      <text x={padLeft + 18} y={badgeY} fill="var(--muted-foreground)" fontSize="10.5" fontWeight="500">
+                        {shortText(n.badge, maxBadgeChars)}
                       </text>
                       {n.metric && (
-                        <text x={n.w - 12} y="20" textAnchor="end" fill={accent} fontSize="10" fontWeight="600">
+                        <text x={n.w - padRight} y={badgeY} textAnchor="end" fill={accent} fontSize="10" fontWeight="600">
                           {shortText(n.metric, 14)}
                         </text>
                       )}
-                      <text x="14" y="40" fill="var(--foreground)" fontSize="12" fontWeight="600">
-                        {shortText(n.title, Math.max(16, Math.floor((n.w - 28) / 11)))}
+                      <text x={padLeft} y={titleY} fill="var(--foreground)" fontSize="12" fontWeight="600">
+                        {shortText(n.title, maxTitleChars)}
                       </text>
-                      <text x="14" y="57" fill="var(--muted-foreground)" fontSize="10.5">
-                        {shortText(n.subtitle, Math.max(20, Math.floor((n.w - 28) / 9)))}
+                      <text x={padLeft} y={subY} fill="var(--muted-foreground)" fontSize="10.5">
+                        {shortText(n.subtitle, maxSubChars)}
                       </text>
                       {n.toggleKey && (
                         <g
@@ -820,8 +1092,8 @@ export function MindmapApp() {
                             toggleNodeCollapse(n.toggleKey!, Boolean(n.collapsed));
                           }}
                         >
-                          <rect x={n.w - 54} y={n.h - 22} width="46" height="16" rx="4" fill="var(--secondary)" />
-                          <text x={n.w - 31} y={n.h - 11} textAnchor="middle" fill="var(--foreground)" fontSize="9.5">
+                          <rect x={n.w - padRight - 46} y={n.h - 21} width="46" height="16" rx="5" fill="var(--secondary)" />
+                          <text x={n.w - padRight - 23} y={n.h - 10} textAnchor="middle" fill="var(--foreground)" fontSize="9.5">
                             {n.collapsed ? `+${n.hiddenCount ?? ''}` : '收起'}
                           </text>
                         </g>
@@ -836,9 +1108,17 @@ export function MindmapApp() {
 
         {/* Right Inspector */}
         <aside className="hidden lg:flex w-88 xl:w-96 shrink-0 flex-col border-s bg-card/50">
-          <div className="flex items-center justify-between border-b px-3 py-2">
-            <span className="text-xs font-semibold">节点检视面板</span>
-            {selectedNode && <Badge variant="outline">{selectedNode.badge}</Badge>}
+          <div className="flex items-center justify-between gap-2 border-b px-3 py-2">
+            <span className="text-xs font-semibold shrink-0">节点检视面板</span>
+            {selectedNode && (
+              <Badge
+                variant="outline"
+                className={`rounded-full gap-1 px-2 max-w-[180px] truncate ${CATEGORY_BADGE_CLASSES[selectedNode.category] ?? CATEGORY_BADGE_CLASSES.core}`}
+              >
+                <HtmlFlowIcon icon={selectedNode.icon} className="size-3 shrink-0" />
+                <span className="truncate">{selectedNode.badge}</span>
+              </Badge>
+            )}
           </div>
           <div ref={inspectorScrollRef} className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
             {!selectedNode ? (
@@ -920,9 +1200,20 @@ function InspectorDetails({
     <div className="space-y-3">
       <div className="space-y-1">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge>{node.icon} {node.badge}</Badge>
-          {node.status && <Badge variant="secondary">{statusLabel(node.status)}</Badge>}
-          {node.metric && <Badge variant="outline">{node.metric}</Badge>}
+          <Badge
+            variant="outline"
+            className={`rounded-full gap-1.5 px-2.5 py-0.5 font-semibold ${CATEGORY_BADGE_CLASSES[node.category] ?? CATEGORY_BADGE_CLASSES.core}`}
+          >
+            <HtmlFlowIcon icon={node.icon} className="size-3.5 shrink-0" />
+            <span>{node.badge}</span>
+          </Badge>
+          {node.status && (
+            <Badge variant="secondary" className="rounded-full gap-1.5 px-2">
+              <span className={`size-1.5 rounded-full ${statusDotClass(node.status)}`} aria-hidden="true" />
+              <span>{statusLabel(node.status)}</span>
+            </Badge>
+          )}
+          {node.metric && <Badge variant="outline" className="rounded-full px-2">{node.metric}</Badge>}
         </div>
         <h2 className="text-sm font-semibold">{node.title}</h2>
         <p className="text-muted-foreground">{node.subtitle}</p>

@@ -389,6 +389,12 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
     && flow.tasks.length === 0;
   const isTurnCollapsed = collapseMap.has(frameKey) ? Boolean(collapseMap.get(frameKey)) : defaultTurnCollapsed;
 
+  const frameAccent: FlowCategory = flow.ingress.sourceKind === 'wechat' || flow.ingress.sourceKind === 'xiaoai'
+    ? 'im'
+    : flow.ingress.sourceKind === 'timer'
+      ? 'router'
+      : 'ingress';
+
   const frameTopY = state.globalY;
   const firstTurnTitle = shortText(flow.ingress.text, 44);
   const linkBadge = flow.sessionLink?.label;
@@ -443,6 +449,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
       subtitle: firstTurnTitle,
       badge: linkBadge ?? statusLabel(flow.status),
       status: flow.status,
+      accentCategory: frameAccent,
       x: FC_FRAME_X,
       y: frameTopY,
       w: FC_FRAME_W,
@@ -695,7 +702,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
           kind: 'router_turn',
           category: 'router',
           shape: 'decision',
-          icon: '◆',
+          icon: 'decision',
           badge: `③ Router 思考决策${turnsToShow.length > 1 ? ` #${rtIdx + 1}` : ''}`,
           title: rt.tools.length ? `调用 ${toolNames} 后直回` : '直接回答 / 追问澄清',
           subtitle: `${rt.llmTurns} 轮推理 · ${formatDuration(rt.durationMs)}${rt.usage ? ` · ${rt.usage.totalTokens} tok` : ''}`,
@@ -751,7 +758,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
           kind: 'router_turn',
           category: 'router',
           shape: 'decision',
-          icon: '◆',
+          icon: 'decision',
           badge: '③ Router 接单与意图决策',
           title: `决定派发 ${flow.tasks.length} 个后台 Worker 任务`,
           subtitle: `${TRIGGER_LABELS[initialTurn.triggerKind] ?? initialTurn.triggerKind} · ${formatDuration(initialTurn.durationMs)}`,
@@ -1141,7 +1148,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
               kind: 'router_turn',
               category: 'router',
               shape: 'decision',
-              icon: hasMorePhases ? '🔁' : '◆',
+              icon: hasMorePhases ? '🔁' : 'decision',
               badge: hasMorePhases ? 'Router 验收 · 决定打回补充' : 'Router 终审 · 汇总交付',
               title: hasMorePhases ? '采纳质检建议 · 追加 continue_work' : '审核结果合格 · 整理回复老板',
               subtitle: `${matchedReportTurn.llmTurns} 轮推理 · ${formatDuration(matchedReportTurn.durationMs)}${matchedReportTurn.usage ? ` · ${matchedReportTurn.usage.totalTokens} tok` : ''}`,
@@ -1221,7 +1228,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
           kind: 'router_turn',
           category: 'router',
           shape: 'decision',
-          icon: '◆',
+          icon: 'decision',
           badge: `Router 补充汇报轮 #${idx + 1}`,
           title: TRIGGER_LABELS[rt.triggerKind] ?? rt.triggerKind,
           subtitle: `${rt.llmTurns} 轮推理 · ${formatDuration(rt.durationMs)}`,
@@ -1378,6 +1385,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
       subtitle: firstTurnTitle,
       badge: linkBadge ?? statusLabel(flow.status),
       status: flow.status,
+      accentCategory: frameAccent,
       x: FC_FRAME_X,
       y: frameTopY,
       w: FC_FRAME_W,
@@ -1468,12 +1476,14 @@ export async function buildSessionFlowchartAsync(
 }
 
 const OV_PIPE_FRAME_X = 24;
-const OV_PIPE_FRAME_W = 1480;
-const OV_STAGE_W = 248;
-const OV_STAGE_H = 74;
-const OV_STAGE_GAP = 42;
-const OV_START_X = OV_PIPE_FRAME_X + 24;
-const OV_ROW_STEP = 166;
+const OV_RAIL_W = 224;
+const OV_STAGE_W = 224;
+const OV_STAGE_H = 78;
+const OV_STAGE_GAP = 24;
+const OV_START_X = OV_PIPE_FRAME_X + OV_RAIL_W + 22;
+const OV_PIPE_FRAME_W = OV_RAIL_W + 22 + OV_STAGE_W * 5 + OV_STAGE_GAP * 4 + 22; // 1484
+const OV_FRAME_H = 116;
+const OV_ROW_STEP = 132;
 
 interface OverviewLayoutState {
   flowsById: Map<string, MindmapTaskFlow>;
@@ -1491,7 +1501,7 @@ function appendOverviewSessionLayout(state: OverviewLayoutState, session: Mindma
   const turns = resolveSessionTurns(session, flowsById);
   const primaryFlow = turns[turns.length - 1] ?? null;
   const frameY = state.y;
-  const nodeY = frameY + 56;
+  const nodeY = frameY + Math.round((OV_FRAME_H - OV_STAGE_H) / 2);
   const totalTasks = session.taskCount;
   const totalJev = session.jevCallCount;
 
@@ -1549,7 +1559,7 @@ function appendOverviewSessionLayout(state: OverviewLayoutState, session: Mindma
     kind: 'router_turn',
     category: 'router',
     shape: 'decision',
-    icon: '◆',
+    icon: 'decision',
     badge: 'Router & JEV 决策',
     title: totalTasks > 0
       ? `派发 ${totalTasks} 任务 · JEV ${totalJev} 次`
@@ -1618,14 +1628,17 @@ function appendOverviewSessionLayout(state: OverviewLayoutState, session: Mindma
   frames.push({
     id: `ov-frame:${session.id}`,
     sessionId: session.id,
-    title: `会话 #${sIdx + 1} · ${session.title}`,
-    subtitle: turns.map((t, idx) => `#${t.seq || idx + 1}:${shortText(t.ingress.text, 16)}`).join('  ➔  '),
-    badge: `${session.turnCount} 轮 · 点击切换详解`,
+    title: session.title,
+    subtitle: turns.map((t, idx) => `#${t.seq || idx + 1}:${shortText(t.ingress.text, 14)}`).join(' ➔ '),
+    badge: `会话 #${sIdx + 1} · ${session.turnCount} 轮`,
+    meta: `${session.primaryChannelLabel} · ${formatTimeShort(session.updatedAt)}`,
     status: session.status,
+    accentCategory: s0.category,
+    railWidth: OV_RAIL_W,
     x: OV_PIPE_FRAME_X,
     y: frameY,
     w: OV_PIPE_FRAME_W,
-    h: 146,
+    h: OV_FRAME_H,
   });
 
   state.y += OV_ROW_STEP;

@@ -472,6 +472,9 @@ export interface FlowchartFrame {
   subtitle: string;
   badge: string;
   status: string;
+  railWidth?: number;
+  accentCategory?: FlowCategory;
+  meta?: string;
   x: number;
   y: number;
   w: number;

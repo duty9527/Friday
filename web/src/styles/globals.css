@@ -456,3 +456,8 @@ svg.chain-waterfall rect.wf-bar {
 .chain-card.tone-err svg.chain-waterfall rect.wf-bar {
   fill: var(--destructive);
 }
+
+.mindmap-canvas-grid {
+  background-image: radial-gradient(color-mix(in srgb, var(--foreground) 10%, transparent) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
