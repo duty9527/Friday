@@ -270,7 +270,7 @@ export function FullContentDialog({
               <code>{displayText}</code>
             </pre>
           ) : (
-            <div className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+            <div className="select-text whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
               {displayText}
             </div>
           )}

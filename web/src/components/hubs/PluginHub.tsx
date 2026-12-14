@@ -606,7 +606,7 @@ export function PluginHub() {
                     </div>
                   </CardHeader>
                   <CardContent className="space-y-2 text-xs">
-                    {runResult.message && <p className="whitespace-pre-wrap break-words">{runResult.message}</p>}
+                    {runResult.message && <p className="select-text whitespace-pre-wrap break-words">{runResult.message}</p>}
                     {runResult.data !== undefined && (
                       <pre className="max-h-56 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-[11px]">
                         {JSON.stringify(runResult.data, null, 2)}

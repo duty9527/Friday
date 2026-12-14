@@ -238,7 +238,7 @@ function ToolParamsView({
                 />
               )}
             </div>
-            <div className="whitespace-pre-wrap break-words text-foreground">{param.value}</div>
+            <div className="select-text whitespace-pre-wrap break-words text-foreground">{param.value}</div>
           </div>
         ),
       });
@@ -413,7 +413,7 @@ function SemanticInspector({
               <section className="space-y-2">
                 <div className="font-semibold text-muted-foreground">获取结果</div>
                 {tool.errorText && (
-                  <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-2.5 text-destructive-foreground whitespace-pre-wrap break-words">
+                  <p className="select-text rounded-lg border border-destructive/30 bg-destructive/10 p-2.5 text-destructive-foreground whitespace-pre-wrap break-words">
                     {tool.errorText}
                   </p>
                 )}
@@ -511,7 +511,7 @@ function SemanticInspector({
                   </div>
                 )}
                 {llm.errorText && (
-                  <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-2 text-destructive-foreground whitespace-pre-wrap break-words">
+                  <p className="select-text rounded-lg border border-destructive/30 bg-destructive/10 p-2 text-destructive-foreground whitespace-pre-wrap break-words">
                     {llm.errorText}
                   </p>
                 )}
@@ -535,7 +535,7 @@ function SemanticInspector({
                       <CopySnippetBtn text={llm.inputContext} />
                     </div>
                   </div>
-                  <div className="max-h-40 overflow-y-auto rounded-lg border bg-background p-2.5 whitespace-pre-wrap break-words">{llm.inputContext}</div>
+                  <div className="max-h-40 overflow-y-auto rounded-lg border bg-background p-2.5 select-text whitespace-pre-wrap break-words">{llm.inputContext}</div>
                 </section>
               )}
 
@@ -557,7 +557,7 @@ function SemanticInspector({
                       <CopySnippetBtn text={llm.thinkingText} />
                     </div>
                   </div>
-                  <div className="max-h-48 overflow-y-auto rounded-lg border bg-muted/35 p-2.5 whitespace-pre-wrap break-words text-muted-foreground">
+                  <div className="max-h-48 overflow-y-auto rounded-lg border bg-muted/35 p-2.5 select-text whitespace-pre-wrap break-words text-muted-foreground">
                     {llm.thinkingText}
                   </div>
                 </section>
@@ -584,7 +584,7 @@ function SemanticInspector({
                       <CopySnippetBtn text={llm.publicText} />
                     </div>
                   </div>
-                  <div className="max-h-48 overflow-y-auto rounded-lg border bg-background p-2.5 whitespace-pre-wrap break-words">
+                  <div className="max-h-48 overflow-y-auto rounded-lg border bg-background p-2.5 select-text whitespace-pre-wrap break-words">
                     {llm.publicText}
                   </div>
                 </section>
@@ -660,7 +660,7 @@ function SemanticInspector({
                     {msg.text && <CopySnippetBtn text={msg.text} label="复制正文" />}
                   </div>
                 </div>
-                <div className="max-h-56 overflow-y-auto rounded-lg border bg-background p-2.5 whitespace-pre-wrap break-words">
+                <div className="max-h-56 overflow-y-auto rounded-lg border bg-background p-2.5 select-text whitespace-pre-wrap break-words">
                   {msg.text || '（无公开文本）'}
                 </div>
               </section>
@@ -694,7 +694,7 @@ function SemanticInspector({
                   </div>
                 )}
                 {rt.errorText && (
-                  <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-2 text-destructive-foreground whitespace-pre-wrap break-words">
+                  <p className="select-text rounded-lg border border-destructive/30 bg-destructive/10 p-2 text-destructive-foreground whitespace-pre-wrap break-words">
                     {rt.errorText}
                   </p>
                 )}
@@ -716,7 +716,7 @@ function SemanticInspector({
                       <CopySnippetBtn text={rt.promptText} />
                     </div>
                   </div>
-                  <div className="max-h-40 overflow-y-auto rounded-lg border bg-background p-2.5 whitespace-pre-wrap break-words">{rt.promptText}</div>
+                  <div className="max-h-40 overflow-y-auto rounded-lg border bg-background p-2.5 select-text whitespace-pre-wrap break-words">{rt.promptText}</div>
                 </section>
               )}
               {rt.contextBrief && (
@@ -736,7 +736,7 @@ function SemanticInspector({
                       <CopySnippetBtn text={rt.contextBrief} />
                     </div>
                   </div>
-                  <div className="max-h-40 overflow-y-auto rounded-lg border bg-background p-2.5 whitespace-pre-wrap break-words">{rt.contextBrief}</div>
+                  <div className="max-h-40 overflow-y-auto rounded-lg border bg-background p-2.5 select-text whitespace-pre-wrap break-words">{rt.contextBrief}</div>
                 </section>
               )}
               {rt.reportText && (
@@ -756,7 +756,7 @@ function SemanticInspector({
                       <CopySnippetBtn text={rt.reportText} label="复制汇报" />
                     </div>
                   </div>
-                  <div className="max-h-48 overflow-y-auto rounded-lg border bg-background p-2.5 whitespace-pre-wrap break-words">{rt.reportText}</div>
+                  <div className="max-h-48 overflow-y-auto rounded-lg border bg-background p-2.5 select-text whitespace-pre-wrap break-words">{rt.reportText}</div>
                 </section>
               )}
             </>
@@ -912,7 +912,7 @@ function WorkDetailOverview({
         </Badge>
       </div>
 
-      {reason && <p className="text-[11px] text-muted-foreground whitespace-pre-wrap break-words">{reason}</p>}
+      {reason && <p className="text-[11px] text-muted-foreground select-text whitespace-pre-wrap break-words">{reason}</p>}
       {(contextBrief || report || memories.length > 0) && (
         <details className="text-xs">
           <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground hover:text-foreground">
@@ -933,7 +933,7 @@ function WorkDetailOverview({
                     }
                   />
                 </div>
-                <div className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words">{contextBrief}</div>
+                <div className="max-h-40 overflow-y-auto select-text whitespace-pre-wrap break-words">{contextBrief}</div>
               </div>
             )}
             {report && (
@@ -950,7 +950,7 @@ function WorkDetailOverview({
                     }
                   />
                 </div>
-                <div className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words">{report}</div>
+                <div className="max-h-40 overflow-y-auto select-text whitespace-pre-wrap break-words">{report}</div>
               </div>
             )}
             {memories.length > 0 && (
@@ -975,7 +975,7 @@ function WorkDetailOverview({
                         }
                       />
                     </div>
-                    <div className="text-muted-foreground whitespace-pre-wrap break-words">{m.preview}</div>
+                    <div className="text-muted-foreground select-text whitespace-pre-wrap break-words">{m.preview}</div>
                   </div>
                 ))}
               </div>

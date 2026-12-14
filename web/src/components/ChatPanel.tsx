@@ -834,7 +834,7 @@ export function ChatPanel() {
                         查看任务 ↗
                       </Button>
                     </div>
-                    <p className="whitespace-pre-wrap text-sm text-foreground">{pq.question}</p>
+                    <p className="select-text whitespace-pre-wrap text-sm text-foreground">{pq.question}</p>
                     {pq.options && pq.options.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
                         {pq.options.map((opt, idx) => (

@@ -298,7 +298,7 @@ export function TimerHub() {
                         }
                       />
                     ) : (
-                      <p className="text-muted-foreground whitespace-pre-wrap">{t.instruction}</p>
+                      <p className="select-text text-muted-foreground whitespace-pre-wrap">{t.instruction}</p>
                     )}
                   </div>
 
@@ -352,7 +352,7 @@ export function TimerHub() {
                 )}
                 {t.lastError && (
                   <div className="flex items-start justify-between gap-2 rounded border border-destructive/30 bg-destructive/8 px-2.5 py-1.5 text-[11px] text-destructive-foreground">
-                    <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">最近错误：{t.lastError}</span>
+                    <span className="min-w-0 flex-1 select-text break-words whitespace-pre-wrap">最近错误：{t.lastError}</span>
                     {t.lastError.length > 180 && (
                       <ViewFullButton
                         className="shrink-0"

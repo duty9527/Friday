@@ -141,10 +141,10 @@ export function RoutingDetailDialog() {
                           )}
                         </div>
                         {action.summary && (
-                          <p className="whitespace-pre-wrap text-muted-foreground">{action.summary}</p>
+                          <p className="select-text whitespace-pre-wrap text-muted-foreground">{action.summary}</p>
                         )}
                         {action.error && (
-                          <p className="whitespace-pre-wrap text-destructive-foreground">{action.error}</p>
+                          <p className="select-text whitespace-pre-wrap text-destructive-foreground">{action.error}</p>
                         )}
                       </div>
                     ))}

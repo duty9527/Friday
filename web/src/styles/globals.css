@@ -194,10 +194,31 @@
 
   body {
     @apply bg-background text-foreground font-sans antialiased;
+    user-select: none;
+    -webkit-user-select: none;
     padding-top: env(safe-area-inset-top, 0px);
     padding-right: env(safe-area-inset-right, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="button"]):not([type="submit"]):not([type="reset"]),
+  textarea,
+  [contenteditable="true"],
+  [contenteditable=""],
+  pre,
+  code,
+  .friday-prose,
+  .message-text {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  button,
+  [role="button"],
+  [contenteditable="false"] {
+    user-select: none;
+    -webkit-user-select: none;
   }
 
   code,

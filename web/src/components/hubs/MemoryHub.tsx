@@ -587,7 +587,7 @@ function MemoryMatrixPanel({ active }: { active: boolean }) {
                 </div>
 
                 <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3.5 py-2.5">
-                  <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/90">
+                  <p className="select-text whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground/90">
                     {'content' in selectedItem ? selectedItem.content : selectedItem.preview}
                   </p>
 

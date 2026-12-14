@@ -143,6 +143,8 @@ export function CameraInspectDialog({
   const [recStatus, setRecStatus] = useState<'loading' | 'playing' | 'error'>('loading');
   const [paused, setPaused] = useState(true);
   const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
   const [playbackRate, setPlaybackRate] = useState<1 | 2 | 4 | 8>(1);
   const [dayCompleted, setDayCompleted] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
@@ -177,10 +179,12 @@ export function CameraInspectDialog({
 
   const attemptPlay = useCallback((video: HTMLVideoElement, slot: 0 | 1) => {
     const source = video.currentSrc;
+    video.muted = slot === activeSlotRef.current ? mutedRef.current : true;
     return video.play().catch(async error => {
       if (slot !== activeSlotRef.current || video !== slotVideoRefs.current[slot] || video.currentSrc !== source || error.name === 'AbortError') return;
       if (error.name === 'NotAllowedError' && !video.muted) {
         video.muted = true;
+        mutedRef.current = true;
         setMuted(true);
         try {
           await video.play();
@@ -229,7 +233,7 @@ export function CameraInspectDialog({
       const el = slotVideoRefs.current[slot];
       if (el) el.muted = slot === activeSlot ? muted : true;
     }
-  }, [muted, activeSlot]);
+  }, [muted, activeSlot, videoSlots]);
 
   const selectIndex = useCallback((index: number, offset = 0, stayPaused = false, forceRefresh = false) => {
     const target = chronological[index];
@@ -771,6 +775,7 @@ export function CameraInspectDialog({
                       onLoadedMetadata={e => {
                         if (slot !== activeSlotRef.current) return;
                         const video = e.currentTarget;
+                        video.muted = mutedRef.current;
                         video.playbackRate = playbackRate;
                         const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
                           ? Math.max(0, video.duration - 0.5)
@@ -804,6 +809,7 @@ export function CameraInspectDialog({
                           slotLoadedSrcRef.current[slot] = expectedSrc;
                         }
                         if (slot !== activeSlotRef.current) return;
+                        video.muted = mutedRef.current;
                         setRecStatus('playing');
                         if (!playOnReadyRef.current) return;
                         playOnReadyRef.current = false;

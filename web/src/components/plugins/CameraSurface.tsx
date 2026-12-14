@@ -462,6 +462,8 @@ export default function CameraSurface() {
   const [savedDuration, setSavedDuration] = useState(0);
   const [paused, setPaused] = useState(true);
   const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
   const playerPanel = useRef<HTMLDivElement>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(false);
@@ -1463,10 +1465,12 @@ export default function CameraSurface() {
 
   const attemptPlay = useCallback((video: HTMLVideoElement, slot: 0 | 1) => {
     const source = video.currentSrc;
+    video.muted = slot === activeSlotRef.current ? mutedRef.current : true;
     return video.play().catch(async error => {
       if (slot !== activeSlotRef.current || video !== slotVideoRefs.current[slot] || video.currentSrc !== source || error.name === 'AbortError') return;
       if (error.name === 'NotAllowedError' && !video.muted) {
         video.muted = true;
+        mutedRef.current = true;
         setMuted(true);
         try {
           await video.play();
@@ -1495,7 +1499,7 @@ export default function CameraSurface() {
       const el = slotVideoRefs.current[slot];
       if (el) el.muted = slot === activeSlot ? muted : true;
     }
-  }, [muted, activeSlot]);
+  }, [muted, activeSlot, videoSlots]);
 
   // Keep slots synced when activeRec is changed externally (e.g. loadRecordings initial pick / date switch)
   useEffect(() => {
@@ -2436,7 +2440,7 @@ export default function CameraSurface() {
                         <span>{analysisResult.model || 'Gemini'}</span>
                         <span>{formatTime(analysisResult.at)}</span>
                       </div>
-                      <p className="whitespace-pre-wrap">{analysisResult.text}</p>
+                      <p className="select-text whitespace-pre-wrap">{analysisResult.text}</p>
                     </div>
                   ) : (
                     <p className="text-muted-foreground">
@@ -2658,6 +2662,7 @@ export default function CameraSurface() {
                         onLoadedMetadata={e => {
                           if (slot !== activeSlotRef.current) return;
                           const video = e.currentTarget;
+                          video.muted = mutedRef.current;
                           video.playbackRate = playbackRate;
                           const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
                             ? Math.max(0, video.duration - 0.5)
@@ -2691,6 +2696,7 @@ export default function CameraSurface() {
                             slotLoadedSrcRef.current[slot] = expectedSrc;
                           }
                           if (slot !== activeSlotRef.current) return;
+                          video.muted = mutedRef.current;
                           setRecStatus('playing');
                           // Consume once per source: buffering must not undo a manual pause.
                           if (!playOnReady.current) return;
