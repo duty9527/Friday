@@ -1,3 +1,4 @@
+import { listPluginViews as memoryPlugins } from './plugin.js';
 import { Conversation } from './conversation.js';
 import type { SemanticEmbedder } from './semantic.js';
 import type {
@@ -136,7 +137,7 @@ export class Store {
     this.conversation = new Conversation(this.sqlite.db, atomic);
     this.tasks = new TaskStore(this.sqlite.db, atomic, this.conversation);
     this.runtimeOps = new RuntimeOpsStore(this.sqlite.db, atomic);
-    this.memories = new MemoryStore(this.sqlite.db, atomic, this.tasks, this.conversation);
+    this.memories = new MemoryStore(this.sqlite.db, atomic, this.tasks, this.conversation,()=>memoryPlugins(home));
     this.notebook = new NotebookStore(this.sqlite.db, atomic);
     this.consolidation = new ConsolidationStore(
       this.sqlite.db,

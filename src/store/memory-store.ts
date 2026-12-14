@@ -1,3 +1,4 @@
+import {compatible,configEvidence,day,historyPlans,mergedEntities,messageKey,retain} from './memory-maintenance.js';
 import { MemoryLedger } from './memory-ledger.js';
 import { historicalSources, auditCards,categories,classify,common,contradict,entities,protectedCard,relevance,risky,sameScope,sources,taskSources } from './memory-policy.js';
 import { randomUUID } from 'node:crypto';
@@ -181,6 +182,7 @@ export class MemoryStore {
     private readonly atomic: <T>(run: () => T) => T,
     private readonly tasks: TaskStore,
     private readonly conversation: Conversation,
+    private readonly plugins: () => import('../view.js').PluginView[] = () => [],
   ) {
     this.ledger = new MemoryLedger(db, atomic, () => this.hydrateEmbeddingCache());
     this.hydrateEmbeddingCache();
@@ -446,6 +448,7 @@ export class MemoryStore {
       ...report,
       items,
       categories,
+      trend: this.conversation.meta('memory_quality_trend') ?? [],
       weekly: this.conversation.meta('memory_weekly_review'),
       lastScan: this.conversation.meta<{ at: number; issues: number; merged: number; weekly: boolean }>(
         'memory_governance_scan',
@@ -469,7 +472,7 @@ export class MemoryStore {
 
   archive(id: string, automatic = true) {
     const c = this.getMemory(id);
-    if (c.supersededBy || (automatic && protectedCard(c))) return false;
+    if (c.supersededBy || (automatic && (retain(c) || this.ledger.revertedAutomaticIds().has(id)))) return false;
     return this.ledger.run(automatic ? '自动归档' : '归档', () => this.deleteMemory(id));
   }
 
@@ -478,6 +481,7 @@ export class MemoryStore {
     if (action === 'undo') return this.ledger.undo(Number(input.seq));
     if (action === 'scan') return this.scan(Date.now(), true);
     const labels: Record<string, string> = {
+      separate: '分别保留',
       verify: '确认',
       correct: '纠正',
       merge: '合并',
@@ -526,17 +530,21 @@ export class MemoryStore {
           if (msg.role !== 'user' || msg.origin?.speakerRole === 'member') throw new Error('仅可引用机主消息');
         }
         for (const id of taskIds) this.tasks.get(id);
+        delete c.historicalEvidence;
         c.sourceMessageIds = [...new Set(messageIds)];
         c.sourceTaskIds = [...new Set(taskIds)];
         c.sourceMessageId = messageIds[0];
         c.sourceTaskId = taskIds[0];
         c.originKind = 'review';
         persist(c);
-      } else if (action === 'merge' || action === 'unlink') {
+      } else if (action === 'merge' || action === 'unlink' || action === 'separate') {
         const other = this.getMemory(str(input.other, 128));
         if (other.id === c.id || other.supersededBy || other.updatedAt !== input.otherUpdatedAt)
           throw new Error('关联版本已改变');
-        if (action === 'unlink') {
+        if (action === 'separate') {
+          c.reviewedPairs = { ...c.reviewedPairs, [other.id]: other.updatedAt };
+          persist(c);
+        } else if (action === 'unlink') {
           c.synapses = c.synapses?.filter((s) => s.targetId !== other.id);
           other.synapses = other.synapses?.filter((s) => s.targetId !== c.id);
           persist(c);
@@ -551,7 +559,7 @@ export class MemoryStore {
             originKind: 'review',
             supersedeIds: [c.id, other.id],
             category: c.category,
-            entities: c.entities,
+            entities: mergedEntities(c, other),
           });
         }
       } else {
@@ -587,52 +595,260 @@ export class MemoryStore {
   }
 
   scan(now: number, force = false) {
-    const last = this.conversation.meta<{ at: number }>('memory_governance_scan');
-    if (!force && last && now - last.at < 23 * 3600_000) return;
-    const weekly = now - (this.conversation.meta<number>('memory_weekly_at') ?? 0) >= 7 * 86400000;
-    const cards = this.listMemories({ limit: Number.MAX_SAFE_INTEGER });
-    const exact = new Map<string, MemoryCard>();
-    let merged = 0;
-    for (const c of cards) {
-      if (protectedCard(c) || c.pendingReview || risky(c)) continue;
-      const key = JSON.stringify([normalizeCwd(c.cwd), classify(c), c.topic, c.content]);
-      const prior = exact.get(key);
-      if (!prior) {
-        exact.set(key, c);
+    const last = this.conversation.meta<{ at: number; monthly?: boolean }>('memory_governance_scan');
+    if (!force && last?.monthly !== undefined && now - last.at < 23 * 3600000) return;
+    const weekly = now - (this.conversation.meta<number>('memory_quality_week') ?? 0) >= 7 * day;
+    const monthly = now - (this.conversation.meta<number>('memory_quality_month') ?? 0) >= 30 * day;
+    const all = () => this.listMemories({ includeSuperseded: true, limit: Number.MAX_SAFE_INTEGER });
+    const before = all(),
+      previous = historicalSources(before);
+    const reverted = this.ledger.revertedAutomaticIds();
+    const skip = new Set(reverted);
+    const plugins = weekly ? this.plugins() : [];
+    const originals = new Map<string, string>();
+    const messages = new Map<string, Array<{ id: string; at: number }>>();
+    for (const m of this.conversation.allUserMessagesChronological()) {
+      if (m.status !== 'completed' || m.source === 'system' || m.origin?.speakerRole === 'member' || m.text.length > 8300)
         continue;
+      originals.set(m.id, m.text);
+      const key = messageKey(m.text);
+      if (key.length >= 8) messages.set(key, [...(messages.get(key) ?? []), { id: m.id, at: m.at }]);
+    }
+    const requested = (c: MemoryCard) =>
+      sources(c).some((id) => /^(?:请|帮我|请帮我)?(?:记住|记下来|牢记|长期记住)/.test(originals.get(id)?.trim() ?? ''));
+    for (const c of before) if (requested(c)) skip.add(c.id);
+    const live = before.filter((c) => !c.supersededBy);
+    const active = new Set(live.map((c) => c.id));
+    const candidates: MemoryCard[] = [];
+    const usage = new Set(
+      this.db
+        .prepare(
+          "SELECT DISTINCT h.value AS id FROM tasks t,json_each(CASE WHEN json_valid(t.body) THEN json_extract(t.body,'$.memoryIds') END) h",
+        )
+        .all()
+        .map((r) => String(r.id)),
+    );
+    let traced = 0,
+      merged = 0,
+      repaired = 0,
+      paused = 0,
+      archived = 0,
+      compressed = 0,
+      links = 0,
+      checked = 0;
+    const write = (c: MemoryCard) => {
+      this.db
+        .prepare('UPDATE memories SET body=?,superseded_by=?,updated_at=?,importance=? WHERE id=?')
+        .run(JSON.stringify(c), c.supersededBy ?? null, c.updatedAt, c.importance ?? null, c.id);
+    };
+    const result = this.atomic(() => {
+      if (weekly) {
+        for (const c of live) {
+          for (const s of c.synapses ?? []) {
+            if (
+              c.id >= s.targetId ||
+              s.weight < 0.6 ||
+              s.relation !== 'shared_tag' ||
+              skip.has(c.id) ||
+              skip.has(s.targetId) ||
+              !active.has(s.targetId)
+            )
+              continue;
+            const a = this.getMemory(c.id),
+              b = this.getMemory(s.targetId);
+            if (
+              common(a, b) ||
+              retain(a) ||
+              retain(b) ||
+              a.tags.some((t) => b.tags.includes(t)) ||
+              (this.similarity(a.id, b.id) ?? 1) >= 0.62 ||
+              b.synapses?.some((t) => t.targetId === a.id && t.relation !== 'shared_tag')
+            )
+              continue;
+            this.ledger.run('自动移除过期标签关联', () =>
+              this.govern({
+                operation: 'unlink',
+                id: a.id,
+                other: b.id,
+                updatedAt: a.updatedAt,
+                otherUpdatedAt: b.updatedAt,
+              }),
+            );
+            links++;
+          }
+        }
       }
-      const saved = this.ledger.run('夜间合并相同正文', () =>
-        this.saveMemory({
-          topic: prior.topic,
-          content: prior.content,
-          cwd: c.cwd,
-          tags: [...prior.tags, ...c.tags],
-          supersedeIds: [prior.id, c.id],
-          originKind: 'review',
-          category: prior.category,
-          entities: prior.entities,
-        }),
-      );
-      exact.set(key, saved);
-      merged++;
-    }
-    if (merged) void this.backfillEmbeddings(merged).catch(() => {});
-    const report = this.health(now);
-    const result = { at: now, issues: report.issues.length, merged, weekly };
-    this.conversation.setMeta('memory_governance_scan', result);
-    if (weekly) {
-      this.conversation.setMeta('memory_weekly_at', now);
-      this.conversation.setMeta('memory_weekly_review', {
+      for (const item of live) {
+        if (reverted.has(item.id)) continue;
+        const c = this.getMemory(item.id);
+        const hints = previous(c);
+        const missing = !sources(c).length && !taskSources(c).length;
+        const matches = messages.get(messageKey(c.content))?.filter((m) => m.at <= c.createdAt) ?? [];
+        const proof = missing ? (matches.find((m) => hints.messages.includes(m.id)) ?? matches[0]) : undefined;
+        const config = weekly ? configEvidence(c, plugins) : undefined;
+        const changes: string[] = [];
+        if (missing && !proof && !c.historicalEvidence && (hints.messages.length || hints.tasks.length)) {
+          const related = (text: string) => {
+            const overlap = computeLexicalConceptOverlap(text, c.topic + ' ' + c.content);
+            return overlap.sharedTerms >= 4 && overlap.jaccard >= 0.05;
+          };
+          const evidence = {
+            messages: hints.messages.filter((id) => related(originals.get(id) ?? '')),
+            tasks: hints.tasks.filter((id) => {
+              try {
+                return related(this.tasks.get(id).prompt);
+              } catch {
+                return false;
+              }
+            }),
+          };
+          if (evidence.messages.length + evidence.tasks.length) {
+            c.historicalEvidence = evidence;
+            traced++;
+            changes.push('追溯旧版证据');
+          }
+        }
+        if (proof) {
+          c.historicalEvidence = undefined;
+          c.sourceMessageIds = matches.map((m) => m.id).slice(-50);
+          c.sourceMessageId = proof.id;
+          if (matches.length >= 2 && classify(c) === '用户偏好') c.importance = Math.max(80, c.importance ?? 0);
+          if (
+            c.pendingReview === '缺少可核验来源' &&
+            !live.some((p) => p.id !== c.id && sameScope(p, c) && contradict(p, c))
+          )
+            delete c.pendingReview;
+          repaired++;
+          changes.push('补录原话');
+        }
+        if (config) {
+          c.configCheck = { ...config, at: now };
+          checked++;
+          changes.push('核对插件配置');
+          if (!config.matches && !c.pendingReview) {
+            c.pendingReview = '当前插件配置与记忆不一致';
+            paused++;
+          } else if (config.matches && c.pendingReview === '当前插件配置与记忆不一致') delete c.pendingReview;
+        }
+        const uncertain = missing && !proof && !(config ?? c.configCheck)?.matches && !c.confirmations && !c.verifiedAt;
+        if (
+          uncertain &&
+          !c.pinned &&
+          !c.pendingReview &&
+          classify(c) === '用户偏好' &&
+          /推测|可能喜欢|似乎偏好|猜测|大概希望|或许偏好/.test(c.content)
+        ) {
+          c.pendingReview = '推断的偏好缺少机主原话';
+          paused++;
+          changes.push('暂停推测偏好');
+        }
+        if (weekly && c.synapses) {
+          const valid = c.synapses.filter((s) => s.targetId !== c.id && active.has(s.targetId));
+          if (valid.length !== c.synapses.length) {
+            links += c.synapses.length - valid.length;
+            c.synapses = valid;
+            changes.push('移除失效关联');
+          }
+        }
+        if (changes.length) {
+          c.updatedAt = Math.max(c.updatedAt + 1, now);
+          this.ledger.run('自动' + changes.join('、'), () => write(c));
+        }
+        if (requested(c)) {
+          skip.add(c.id);
+          continue;
+        }
+        const age = now - Math.max(c.lastAccessedAt ?? 0, c.lastReinforcedAt ?? 0, c.updatedAt);
+        const temporary = classify(c) === '历史事件' && /仅当天|仅本次|临时记录|当日有效/.test(c.content + c.topic);
+        const cold = monthly && uncertain && age >= 90 * day && (c.importance ?? 50) < 40 && classify(c) !== '未来意向';
+        if (
+          (cold || (weekly && temporary && age > day)) &&
+          !retain(c) &&
+          !c.accessCount &&
+          !usage.has(c.id) &&
+          !hints.messages.length &&
+          !hints.tasks.length &&
+          !before.some((p) => p.supersededBy === c.id) &&
+          !c.synapses?.some((s) => s.relation === 'explicit')
+        ) {
+          if (this.archive(c.id)) {
+            archived++;
+            active.delete(c.id);
+          }
+          continue;
+        }
+        const idx = candidates.findIndex((p) => compatible(p, c));
+        if (idx < 0) {
+          candidates.push(c);
+          continue;
+        }
+        const prior = candidates[idx]!;
+        const longer = prior.content.length >= c.content.length ? prior : c;
+        const saved = this.ledger.run('自动合并重复内容', () =>
+          this.saveMemory({
+            topic: longer.topic,
+            content: longer.content,
+            cwd: c.cwd,
+            tags: [...prior.tags, ...c.tags],
+            supersedeIds: [prior.id, c.id],
+            originKind: 'review',
+            category: classify(longer),
+            entities: mergedEntities(prior, c),
+          }),
+        );
+        candidates[idx] = saved;
+        active.delete(c.id);
+        active.delete(prior.id);
+        active.add(saved.id);
+        merged++;
+      }
+      if (monthly) {
+        for (const plan of historyPlans(all(), now, skip)) {
+          this.ledger.run('自动压缩历史版本', () => {
+            for (const c of plan.rewrite) write(c);
+            for (const c of plan.remove) {
+              this.db.prepare('DELETE FROM memories WHERE id=? AND superseded_by IS NOT NULL').run(c.id);
+              compressed++;
+            }
+          });
+        }
+        this.conversation.setMeta('memory_quality_month', now);
+      }
+      const report = this.health(now);
+      const summary = {
         at: now,
-        counts: report.issues.reduce<Record<string, number>>((out, i) => {
-          out[i.kind] = (out[i.kind] ?? 0) + 1;
-          return out;
-        }, {}),
-      });
-    }
+        active: report.active,
+        history: report.history,
+        issues: report.issues.length,
+        merged,
+        weekly,
+        monthly,
+        traced,
+        repaired,
+        paused,
+        archived,
+        compressed,
+        links,
+        checked,
+      };
+      this.conversation.setMeta('memory_governance_scan', summary);
+      const trend = this.conversation.meta<Array<typeof summary>>('memory_quality_trend') ?? [];
+      this.conversation.setMeta('memory_quality_trend', [summary, ...trend].slice(0, 30));
+      if (weekly) {
+        this.conversation.setMeta('memory_quality_week', now);
+        this.conversation.setMeta('memory_weekly_review', {
+          at: now,
+          counts: report.issues.reduce<Record<string, number>>((out, i) => {
+            out[i.kind] = (out[i.kind] ?? 0) + 1;
+            return out;
+          }, {}),
+        });
+      }
+      return summary;
+    });
+    if (merged) void this.backfillEmbeddings(merged).catch(() => {});
     return result;
   }
-
   saveMemory(input: SaveMemoryInput): MemoryCard {
     const topic = String(publicData(input.topic.trim())).slice(0, 160);
     const content = String(publicData(input.content.trim())).slice(0, 8192);
@@ -689,6 +905,9 @@ export class MemoryStore {
             }
             card = {
               ...prev,
+              ...(topic !== prev.topic || content !== prev.content
+                ? { reviewedPairs: undefined, configCheck: undefined, historicalEvidence: undefined }
+                : {}),
               ...(input.originKind ? { originKind: input.originKind } : {}),
               ...(input.originKind === 'review'
                 ? {
@@ -780,7 +999,7 @@ export class MemoryStore {
           const isNewStub = isAutoStubCard({ topic, tags });
           const isDedupCandidate = (prior: MemoryCard): boolean => {
             if (automatic || input.originKind === 'router' || input.originKind === 'manual')
-              return prior.topic === topic && prior.content === content && !protectedCard(prior);
+              return prior.topic === topic && prior.content === content && !retain(prior);
             if (prior.topic === topic) return true;
             if (normDedupTopic.length > 0 && canonicalTopicKey(prior.topic) === normDedupTopic) return true;
             if (prior.pinned) return false;
@@ -819,7 +1038,7 @@ export class MemoryStore {
         if (automatic || input.originKind === 'router') {
           const unsafe = priors.some(
             (c) =>
-              protectedCard(c) ||
+              retain(c) ||
               c.pendingReview ||
               risky(c) ||
               contradict(c, incoming) ||
@@ -892,6 +1111,12 @@ export class MemoryStore {
           category: input.category,
           entities: input.entities,
           pendingReview,
+          archivedHints: priors.some((p) => p.archivedHints)
+            ? {
+                messages: priors.flatMap((p) => p.archivedHints?.messages ?? []),
+                tasks: priors.flatMap((p) => p.archivedHints?.tasks ?? []),
+              }
+            : undefined,
           predecessors: priors.map((p) => p.id),
           sourceMessageId: msgIds[0],
           sourceMessageIds: msgIds,

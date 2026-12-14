@@ -167,6 +167,10 @@ export interface MemorySynapse {
   updatedAt: number;
 }
 export interface MemoryCard {
+  reviewedPairs?:Record<string,number>;
+  historicalEvidence?: {messages:string[];tasks:string[]};
+  archivedHints?: {messages:string[];tasks:string[]};
+  configCheck?: {name:string;enabled:boolean;matches:boolean;at:number};
   category?: import('./store/memory-policy.js').Category;
   entities?: string[];
   sourceMessageIds?: string[];

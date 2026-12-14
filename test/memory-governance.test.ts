@@ -70,3 +70,82 @@ test('自动整理隔离受保护记忆与无依据内容，重复巡检幂等',
   assert.equal(m.scan(now + 86400000)?.merged, 0);
   assert.ok(m.health().weekly);
 });
+
+test('每月压缩版本链，保留规则，撤销后不重复压缩', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mem-compress-'));
+  const db = new Store(dir),
+    m = db.memories;
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const topic of ['机器配置', '授权规则']) {
+    let card = m.saveMemory({ topic, content: '第一版', sourceMessageId: 'origin' });
+    for (let i = 0; i < 6; i++) card = m.saveMemory({ topic, content: '配置' + i, supersedeId: card.id });
+  }
+  const now = Date.now();
+  assert.equal(m.scan(now)?.compressed, 3);
+  assert.equal(m.health().history, 9);
+  assert.ok(!m.health().issues.some((i) => i.kind === '版本断链'));
+  m.ledger.undo(Number(m.ledger.history()[0]!.seq));
+  assert.equal(m.health().history, 12);
+  assert.equal(m.scan(now + 31 * 86400000)?.compressed, 0);
+});
+
+test('只补录机主原话，暂停猜测，按使用时间归档，保留近似且冲突的内容', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mem-evidence-'));
+  const db = new Store(dir),
+    m = db.memories;
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const text = '报告按日期倒序排列并标注年份';
+  for (const id of ['a', 'b', 'system'])
+    db.conversation.create({
+      id,
+      role: 'user',
+      text: '记住：' + text,
+      source: id === 'system' ? 'system' : undefined,
+      paths: [],
+      mode: 'offline',
+      status: 'completed',
+    });
+  const pref = m.saveMemory({ topic: '报告偏好', content: text });
+  const guess = m.saveMemory({ topic: '用户偏好', content: '推测可能喜欢紫色' });
+  const temp = m.saveMemory({ topic: '当时的临时记录', content: '仅当天有效' });
+  const a = m.saveMemory({ independent: true, topic: '同步策略', content: '禁止开启' });
+  const b = m.saveMemory({ independent: true, topic: '同步策略', content: '必须开启' });
+  const now = Date.now() + 2 * 86400000;
+  const summary = m.scan(now)!;
+  assert.equal(summary.repaired, 1);
+  assert.deepEqual(m.inspect(pref.id).messages.sort(), ['a', 'b']);
+  assert.equal(m.getMemory(pref.id).importance, 80);
+  assert.ok(m.getMemory(guess.id).pendingReview);
+  assert.throws(() => m.getMemory(temp.id));
+  assert.ok(m.health().issues.some((i) => i.kind === '可能冲突'));
+  m.govern({ operation: 'separate', id: a.id, updatedAt: a.updatedAt, other: b.id, otherUpdatedAt: b.updatedAt });
+  assert.ok(!m.health().issues.some((i) => i.kind === '可能冲突'));
+  m.saveMemory({ id: b.id, topic: b.topic, content: '必须开启并检测' });
+  assert.ok(m.health().issues.some((i) => i.kind === '可能冲突'));
+});
+
+test('合并完整重复段落并保留新增细节，回滚后不重新合并', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mem-merge-'));
+  const db = new Store(dir),
+    m = db.memories;
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const topic = '打印机配置',
+    content = '打印机采用选定的双面打印模式';
+  const longer = content + '\n纸张为 A4';
+  for (const value of [content, longer]) m.saveMemory({ independent: true, topic, content: value });
+  const now = Date.now();
+  assert.equal(m.scan(now)?.merged, 1);
+  assert.equal(m.listMemories()[0]?.content, longer);
+  m.ledger.undo(Number(m.ledger.history()[0]!.seq));
+  assert.equal(m.scan(now + 86400000)?.merged, 0);
+  assert.equal(m.health().active, 2);
+});

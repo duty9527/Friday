@@ -62,8 +62,24 @@ export function contradict(a: Subject, b: Subject) {
     y = b.topic + ' ' + b.content;
   const opposing = (yes: RegExp, no: RegExp) => (yes.test(x) && no.test(y)) || (yes.test(y) && no.test(x));
   if (common(a, b) && opposing(/以后.{0,18}就叫|那位就是/, /不.{0,16}泛化|不能确认|不.{0,10}认出来/)) return true;
-  if (common(a, b) && opposing(/不生效|回位失败/, /已.{0,12}回位|回位成功/)) return true;
+  if (common(a, b) && /回位/.test(a.topic) && /回位/.test(b.topic) && opposing(/回位失败/, /已.{0,12}回位|回位成功/))
+    return true;
   if (a.topic !== b.topic && (!common(a, b) || computeLexicalConceptOverlap(a.topic, b.topic).sharedTerms < 2)) return false;
+  // A shared device name alone says nothing about whether two directives govern the same action.
+  if (a.topic !== b.topic) {
+    const clashes = (negative: string, positive: string) => {
+      const verbs = Array.from(
+        negative.matchAll(/(?:禁止|不允许|不要|严禁|不得|从不|不能|不应)(?:再|直接)?([一-龥a-zA-Z]{2,8})/g),
+        (m) => m[1]!,
+      );
+      return verbs.some((verb) =>
+        Array.from(positive.matchAll(/(?:必须|总是|默认允许|可以直接|务必)(?:直接)?([一-龥a-zA-Z]{2,8})/g)).some(
+          (m) => m[1]!.slice(0, 2) === verb.slice(0, 2),
+        ),
+      );
+    };
+    return clashes(x, y) || clashes(y, x);
+  }
   return (
     opposing(/禁止|不允许|不要|严禁|不得|从不|不能/, /必须|默认开启|总是|默认允许|可以直接|务必/) ||
     opposing(/默认关闭|已停用/, /默认开启|已启用/)
@@ -93,12 +109,14 @@ export function historicalSources(cards: MemoryCard[]) {
   return (card: MemoryCard) => {
     const seen = new Set([card.id]),
       queue = [...(children.get(card.id) ?? [])],
-      messages = new Set<string>(),
-      tasks = new Set<string>();
+      messages = new Set<string>(card.archivedHints?.messages),
+      tasks = new Set<string>(card.archivedHints?.tasks);
     while (queue.length) {
       const c = queue.pop()!;
       if (seen.has(c.id)) continue;
       seen.add(c.id);
+      c.archivedHints?.messages.forEach((id) => messages.add(id));
+      c.archivedHints?.tasks.forEach((id) => tasks.add(id));
       sources(c).forEach((id) => messages.add(id));
       taskSources(c).forEach((id) => tasks.add(id));
       queue.push(...(children.get(c.id) ?? []));
@@ -120,14 +138,18 @@ export function auditCards(cards: MemoryCard[], similarity: (a: string, b: strin
       continue;
     }
     const add = (kind: string, reason: string) => issues.push({ kind, ids: [a.id], reason });
-    if (!sources(a).length && !taskSources(a).length) {
+    if (!a.verifiedAt && !a.configCheck?.matches && !sources(a).length && !taskSources(a).length) {
       const hints = previous(a);
-      if (hints.messages.length + hints.tasks.length) add('历史来源待核', '旧版本有来源线索，需核对是否支持当前内容');
+      if (a.historicalEvidence) add('已追溯旧版', '找到内容相关的历史依据，仅支持部分内容');
+      else if (hints.messages.length + hints.tasks.length) add('历史来源待核', '旧版本有来源线索，需核对是否支持当前内容');
       else add('缺少来源', '没有可直接核对的消息或任务');
     }
     if (a.pendingReview || risky(a)) add('待复核', a.pendingReview || '单次画面称呼不应泛化成长期身份规则');
     if (!a.verifiedAt && classify(a) === '未来意向' && a.pinned) add('待复核', '置顶计划会挤占常用记忆目录');
-    if (['实体档案', '环境事实', '操作经验'].includes(classify(a)) && now - (a.verifiedAt ?? a.createdAt) > 30 * 86400000)
+    if (
+      ['实体档案', '环境事实', '操作经验'].includes(classify(a)) &&
+      now - (a.configCheck?.at ?? a.verifiedAt ?? a.createdAt) > 30 * 86400000
+    )
       add('待验证', '超过 30 天没有确认');
     for (const link of a.synapses ?? []) {
       const b = byId.get(link.targetId);
@@ -145,6 +167,7 @@ export function auditCards(cards: MemoryCard[], similarity: (a: string, b: strin
     const a = active[i]!;
     for (let j = i + 1; j < active.length; j++) {
       const b = active[j]!;
+      if (a.reviewedPairs?.[b.id] === b.updatedAt || b.reviewedPairs?.[a.id] === a.updatedAt) continue;
       const score = similarity(a.id, b.id);
       const equal = a.content.trim() === b.content.trim();
       const related = a.topic === b.topic || common(a, b);

@@ -15,13 +15,30 @@ type Item = Pick<MemoryCard, 'id' | 'topic' | 'updatedAt' | 'pinned' | 'supersed
   pending: boolean;
   indexed: boolean;
 };
+type Scan = {
+  at: number;
+  active: number;
+  history: number;
+  issues: number;
+  merged: number;
+  compressed: number;
+  archived: number;
+  repaired: number;
+  traced: number;
+  checked: number;
+  paused: number;
+  links: number;
+  weekly: boolean;
+  monthly: boolean;
+};
 type Health = {
   active: number;
   history: number;
   categories: string[];
   items: Item[];
   issues: { kind: string; reason: string; ids: string[]; score?: number }[];
-  lastScan?: { at: number; merged: number };
+  lastScan?: Scan;
+  trend: Scan[];
   weekly?: { at: number; counts: Record<string, number> };
 };
 type RecordRow = { seq: number; at: number; summary: string; action: string; undone: number };
@@ -43,6 +60,7 @@ const actions = {
   correct: '纠正',
   split: '拆分',
   merge: '合并',
+  separate: '分别保留',
   source: '修订来源',
   hold: '暂停召回',
   unlink: '解除关联',
@@ -80,7 +98,7 @@ export function MemoryHealth() {
   const [data, set] = useState<Health>(),
     [history, log] = useState<RecordRow[]>([]),
     [error, fail] = useState('');
-  const [tab, switchTab] = useState('待处理'),
+  const [tab, switchTab] = useState('需要你决定'),
     [filter, choose] = useState('全部问题'),
     [category, group] = useState('全部类别'),
     [entity, focus] = useState('全部实体'),
@@ -145,7 +163,10 @@ export function MemoryHealth() {
   const selected = details[0]?.card;
   const peer = details[1]?.card;
   const info = selected && items.get(selected.id);
-  const issues = data.issues.filter((i) => filter === '全部问题' || i.kind === filter);
+  const decisions = data.issues.filter((i) => ['可能冲突', '待复核'].includes(i.kind));
+  const pool = tab === '需要你决定' ? decisions : data.issues;
+  const scan = data.lastScan;
+  const issues = pool.filter((i) => filter === '全部问题' || i.kind === filter);
   const filtered = live.filter(
     (i) =>
       (category === '全部类别' || i.category === category) &&
@@ -169,15 +190,23 @@ export function MemoryHealth() {
             返回列表
           </Button>
         ) : (
-          ['待处理', '记忆档案', '整理记录'].map((t) => (
-            <Button key={t} size="sm" variant={tab === t ? 'default' : 'ghost'} onClick={() => switchTab(t)}>
+          ['需要你决定', '自动整理', '健康报告', '记忆档案'].map((t) => (
+            <Button
+              key={t}
+              size="sm"
+              variant={tab === t ? 'default' : 'ghost'}
+              onClick={() => {
+                choose('全部问题');
+                switchTab(t);
+              }}
+            >
               {t}
-              {t === '待处理' ? ' ' + data.issues.length : ''}
+              {t === '需要你决定' ? ' ' + decisions.length : ''}
             </Button>
           ))
         )}
       </div>
-      {!sub && tab === '待处理' && (
+      {!sub && tab === '健康报告' && (
         <>
           <div className={block}>
             <div className="grid grid-cols-3 gap-2">
@@ -200,7 +229,10 @@ export function MemoryHealth() {
                 {data.lastScan ? date(data.lastScan.at) + ' · 合并 ' + data.lastScan.merged + ' 条' : '尚未巡检'}
               </span>
             </div>
-            <p className={muted}>仅自动合并同目录、同主题且正文相同的非保护记忆。其余建议需人工核对。</p>
+            <p className={muted}>
+              每天核对来源与重复内容，每周检查配置和关联，每 30 天压缩普通历史版本。普通记忆最多保留 3 个旧版本，超过 30
+              天转入可恢复记录。
+            </p>
             {data.weekly && (
               <details>
                 <summary>每周报告 · {date(data.weekly.at)}</summary>
@@ -213,17 +245,53 @@ export function MemoryHealth() {
               </details>
             )}
           </div>
+          {data.trend.length > 0 && (
+            <details className={block}>
+              <summary>最近 {data.trend.length} 次巡检趋势</summary>
+              <div className="grid grid-cols-[2fr_1fr_1fr_1fr] gap-2 text-xs">
+                <span>日期</span>
+                <span>有效</span>
+                <span>历史</span>
+                <span>检查项</span>
+              </div>
+              {data.trend.map((r) => (
+                <div key={r.at} className="grid grid-cols-[2fr_1fr_1fr_1fr] gap-2 text-xs">
+                  <span>{date(r.at)}</span>
+                  <span>{r.active}</span>
+                  <span>{r.history}</span>
+                  <span>{r.issues}</span>
+                </div>
+              ))}
+            </details>
+          )}
+          <p className={muted}>全部检查项 · 包括已追溯的历史依据和仅供参考的相似内容，同一条记忆可能出现多次。</p>
+        </>
+      )}
+      {!sub && (tab === '需要你决定' || tab === '健康报告') && (
+        <>
+          {tab === '需要你决定' && (
+            <div className={block}>
+              <strong>{decisions.length ? '核对冲突与适用条件' : '目前没有需要你决定的事项'}</strong>
+              <p className={muted}>如果两条记忆适用于不同场景，选择「分别保留」。缺少来源和相似内容可在健康报告中查看。</p>
+              <div className={line}>
+                <Button size="sm" variant="outline" onClick={() => submit('scan')}>
+                  立即巡检
+                </Button>
+                {scan && <span className={muted}>上次巡检 {date(scan.at)}</span>}
+              </div>
+            </div>
+          )}
           {choices(
             '问题类型',
             [
               '全部问题',
-              ...new Set(data.issues.map((i) => i.kind)),
-              ...(data.issues.some((i) => i.kind === filter) || filter === '全部问题' ? [] : [filter]),
+              ...new Set(pool.map((i) => i.kind)),
+              ...(pool.some((i) => i.kind === filter) || filter === '全部问题' ? [] : [filter]),
             ],
             filter,
             choose,
           )}
-          {!issues.length && <p>当前范围内没有待处理项</p>}
+          {!issues.length && pool.length > 0 && <p>当前范围内没有待处理项</p>}
           {issues.map((i, n) => (
             <button key={n} className={block + ' block w-full text-left hover:bg-muted'} onClick={() => open(i.ids)}>
               <p className={muted}>
@@ -263,8 +331,39 @@ export function MemoryHealth() {
           ))}
         </>
       )}
-      {!sub && tab === '整理记录' && (
+      {!sub && tab === '自动整理' && (
         <>
+          <div className={block}>
+            <strong>自动整理完成</strong>
+            {scan?.monthly !== undefined ? (
+              <>
+                <p className={muted}>
+                  {date(scan.at)} · {scan.monthly ? '月度整理' : scan.weekly ? '每周检查' : '每日巡检'}
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    ['合并重复', scan.merged],
+                    ['补录原话', scan.repaired],
+                    ['追溯旧版', scan.traced],
+                    ['压缩历史', scan.compressed],
+                    ['归档', scan.archived],
+                    ['暂停召回', scan.paused],
+                    ['核对配置', scan.checked],
+                    ['清理关联', scan.links],
+                  ].map(([label, n]) => (
+                    <div key={label} className="flex justify-between rounded-lg bg-muted p-2">
+                      <span>{label}</span>
+                      <strong>{n}</strong>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <p>等待首次巡检</p>
+            )}
+          </div>
+          <strong>整理记录</strong>
+          <p className={muted}>包含自动和手动操作，点开可查看前后内容或回滚。</p>
           {!history.length && <p>尚无整理记录</p>}
           {history.map((h) => (
             <button
@@ -324,13 +423,23 @@ export function MemoryHealth() {
               {row?.category} · {c.cwd || '全局'} · {date(c.updatedAt)}
             </p>
             {snapshot(c)}
+            {c.configCheck && (
+              <p className={muted}>
+                插件配置 · {c.configCheck.name} {c.configCheck.enabled ? '启用' : '禁用'} · {date(c.configCheck.at)}
+              </p>
+            )}
             {row?.pending && <p>{c.pendingReview || '涉及身份推断，纠正后方可恢复召回'}</p>}
             <p className={muted}>
               自动召回 {row?.recalls} · 任务引用 {row?.uses} · 确认 {c.confirmations ?? 0} · 纠正 {c.corrections ?? 0}
             </p>
             {[
               { label: '原始来源', messages, tasks },
-              { label: '旧版线索，核对后可修订来源', ...hints },
+              ...(c.historicalEvidence ? [{ label: '历史依据，仅支持部分内容', ...c.historicalEvidence }] : []),
+              {
+                label: '其他旧版线索',
+                messages: hints.messages.filter((id) => !c.historicalEvidence?.messages.includes(id)),
+                tasks: hints.tasks.filter((id) => !c.historicalEvidence?.tasks.includes(id)),
+              },
             ].map(
               (group) =>
                 group.messages.length + group.tasks.length > 0 && (
@@ -405,9 +514,9 @@ export function MemoryHealth() {
             {(Object.keys(actions) as Action[])
               .filter((k) =>
                 peer
-                  ? ['merge', 'unlink'].includes(k) &&
+                  ? ['merge', 'separate', 'unlink'].includes(k) &&
                     (k !== 'unlink' || selected.synapses?.some((s) => s.targetId === peer.id))
-                  : !['merge', 'unlink'].includes(k),
+                  : !['merge', 'separate', 'unlink'].includes(k),
               )
               .map((k) => (
                 <Button key={k} size="sm" variant={action === k ? 'default' : 'outline'} onClick={() => edit(k)}>
@@ -481,7 +590,7 @@ export function MemoryHealth() {
                   </label>
                 </>
               )}
-              <p className={muted}>本次操作会保留版本，可在整理记录中回滚。</p>
+              <p className={muted}>本次操作会保留版本，可在自动整理页回滚。</p>
               <div className={line}>
                 <Button type="submit">{action === 'verify' ? '确认内容并解除手动暂停' : '确认' + actions[action]}</Button>
                 <Button type="button" variant="ghost" onClick={() => edit(undefined)}>

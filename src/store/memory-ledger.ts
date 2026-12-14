@@ -96,6 +96,16 @@ export class MemoryLedger {
     }
   }
 
+  revertedAutomaticIds() {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT json_extract(j.value,'$.before.id') AS id
+       FROM memory_changes m,json_each(m.changes) j WHERE m.undone=1 AND m.action LIKE '自动%'`,
+      )
+      .all();
+    return new Set(rows.map((r) => String(r.id)));
+  }
+
   history(before = Number.MAX_SAFE_INTEGER) {
     return this.db
       .prepare('SELECT seq,at,action,summary,undone FROM memory_changes WHERE seq<? ORDER BY seq DESC LIMIT 30')
