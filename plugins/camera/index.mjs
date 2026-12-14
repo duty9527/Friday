@@ -45,6 +45,7 @@ import {
   getStorageOverview,
   isRecordingContext,
   loadSegmentLabels,
+  pruneUnmarkedDayRecordings,
   RAW_REL_RE,
   resolveSegmentLabelsPath,
   scanCameraRecordings,
@@ -114,6 +115,7 @@ export const ACTIONS = [
   'greeter',
   'recordings',
   'mark-raw',
+  'prune-unmarked-day',
   'archive',
   'delete-raw',
   'delete-saved',
@@ -1658,6 +1660,33 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       const label = String(args?.label ?? '').trim();
       const archived = archiveRecording(cfg.storageDir, cam.id, relPath, label);
       return success('已锁定归档', `原片已永久保存到 saved/${archived.filename}`, archived);
+    }
+
+    if (action === 'prune-unmarked-day') {
+      const dateStr = typeof args.date === 'string' ? args.date.trim() : '';
+      if (args.cameraId !== cam.id || args.confirm !== true || !DATE_DIR_RE.test(dateStr)) {
+        return failure('未清理录像', '请确认摄像头和日期后再执行清理');
+      }
+      const result = pruneUnmarkedDayRecordings(cfg.storageDir, cam.id, dateStr, { nowMs });
+      if (result.deletedCount === 0) {
+        const reasons = [];
+        if (result.keptMarkedCount > 0) reasons.push(`已保留 ${result.keptMarkedCount} 个标记保护片段`);
+        if (result.keptActiveCount > 0) reasons.push(`跳过 ${result.keptActiveCount} 个录制中或刚结束片段`);
+        return success(
+          '无可清理片段',
+          reasons.length ? `${dateStr} 无可清理的未标记片段（${reasons.join('，')}）` : `${dateStr} 没有可清理的未标记片段`,
+          { cameraId: cam.id, ...result },
+        );
+      }
+      const notes = [];
+      if (result.keptMarkedCount > 0) notes.push(`保留 ${result.keptMarkedCount} 个已标记保护片段`);
+      if (result.keptActiveCount > 0) notes.push(`跳过 ${result.keptActiveCount} 个录制中或刚结束片段`);
+      const suffix = notes.length ? `（${notes.join('，')}）` : '';
+      return success(
+        '已清理未标记片段',
+        `已清理 ${dateStr} 共 ${result.deletedCount} 个未标记片段，释放 ${(result.freedBytes / 1024 ** 2).toFixed(1)} MB${suffix}`,
+        { cameraId: cam.id, ...result },
+      );
     }
 
     if (action === 'delete-raw') {

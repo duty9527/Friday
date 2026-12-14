@@ -29,6 +29,7 @@ import {
   ScanEyeIcon,
   SkipBackIcon,
   SkipForwardIcon,
+  Trash2Icon,
   Volume2Icon,
   VolumeXIcon,
 } from 'lucide-react';
@@ -66,8 +67,10 @@ interface CameraInspectDialogProps {
   segmentSeconds: number;
   loading: boolean;
   busyMark: boolean;
+  busyPrune?: boolean;
   onChangeDate: (date: string) => void;
   onToggleMark: (item: InspectRecordingItem) => Promise<boolean | null>;
+  onRequestPruneUnmarkedDay?: () => void;
 }
 
 function emptySlot(): PlaybackSlot<InspectRecordingItem> {
@@ -100,8 +103,10 @@ export function CameraInspectDialog({
   segmentSeconds,
   loading,
   busyMark,
+  busyPrune = false,
   onChangeDate,
   onToggleMark,
+  onRequestPruneUnmarkedDay,
 }: CameraInspectDialogProps) {
   const chronological = useMemo(() => chronologicalRawClips(items), [items]);
   const timeline = useMemo(
@@ -111,6 +116,10 @@ export function CameraInspectDialog({
   const markedEntries = useMemo(
     () => timeline.entries.filter(entry => entry.clip.marked),
     [timeline],
+  );
+  const cleanableCount = useMemo(
+    () => chronological.filter(c => !c.marked && !c.recordingActive).length,
+    [chronological],
   );
 
   const stageRef = useRef<HTMLDivElement>(null);
@@ -512,6 +521,14 @@ export function CameraInspectDialog({
     }
   }, []);
 
+  const triggerPruneDay = useCallback(() => {
+    if (!onRequestPruneUnmarkedDay) return;
+    if (document.fullscreenElement && document.fullscreenElement === stageRef.current) {
+      void document.exitFullscreen().catch(() => undefined);
+    }
+    onRequestPruneUnmarkedDay();
+  }, [onRequestPruneUnmarkedDay]);
+
   const jumpMarked = useCallback((direction: -1 | 1) => {
     if (!markedEntries.length) return;
     if (direction > 0) {
@@ -530,10 +547,11 @@ export function CameraInspectDialog({
       if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
         return;
       }
+      if (document.querySelector('[role="alertdialog"]')) return;
       const target = event.target;
       if (
         target instanceof HTMLElement &&
-        (target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"]'))
+        (target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"], [role="alertdialog"]'))
       ) {
         return;
       }
@@ -683,6 +701,19 @@ export function CameraInspectDialog({
                   下一个标记
                 </Button>
               </div>
+            )}
+            {onRequestPruneUnmarkedDay && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={loading || busyPrune || cleanableCount === 0}
+                className="text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+                onClick={triggerPruneDay}
+              >
+                <Trash2Icon className="size-3.5" />
+                <span>{busyPrune ? '清理中…' : `清理当天未标记 (${cleanableCount})`}</span>
+              </Button>
             )}
           </div>
         </DialogHeader>
@@ -914,6 +945,18 @@ export function CameraInspectDialog({
                         <RotateCcwIcon className="size-3.5" />
                         <span>从头再看</span>
                       </Button>
+                      {onRequestPruneUnmarkedDay && cleanableCount > 0 && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="destructive"
+                          disabled={loading || busyPrune}
+                          onClick={triggerPruneDay}
+                        >
+                          <Trash2Icon className="size-3.5" />
+                          <span>清理当天未标记 ({cleanableCount} 段)</span>
+                        </Button>
+                      )}
                       {newerDate && (
                         <Button type="button" size="xs" onClick={() => onChangeDate(newerDate)}>
                           <span>检查下一天 ({newerDate})</span>

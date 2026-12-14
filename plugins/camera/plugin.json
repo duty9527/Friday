@@ -24,6 +24,7 @@
     "greeter",
     "recordings",
     "mark-raw",
+    "prune-unmarked-day",
     "archive",
     "delete-raw",
     "delete-saved",
@@ -147,6 +148,12 @@
       "name": "archive",
       "label": "锁定归档原片",
       "description": "将指定 raw 分片（relPath）无损复制到 saved/ 目录永久保留，避免被自动循环配额清理。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "prune-unmarked-day",
+      "label": "一键清理某天未标记片段",
+      "description": "需用户明确确认，按摄像头与日期删除当日所有已结束且未标记保护的 raw 录像片段，保留已标记片段、刚结束片段与收藏录像。",
       "defaultArgs": {}
     },
     {

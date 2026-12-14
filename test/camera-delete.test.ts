@@ -71,3 +71,97 @@ test('manual raw deletion validates the entire selection and leaves saved, recen
     rmSync(homeDir, { recursive: true, force: true });
   }
 });
+
+test('prune-unmarked-day removes only finalized unmarked clips for the chosen day and removes empty past date dirs', async () => {
+  const homeDir = mkdtempSync(join(tmpdir(), 'friday-prune-day-'));
+  try {
+    const storageDir = join(homeDir, 'media');
+    const dateA = '2026-12-08';
+    const dateB = '2026-12-07';
+    const rawA = join(storageDir, 'cam', 'raw', dateA);
+    const rawB = join(storageDir, 'cam', 'raw', dateB);
+    const saved = join(storageDir, 'cam', 'saved');
+    const plugin = join(homeDir, 'plugins', 'camera');
+    for (const dir of [plugin, rawA, rawB, saved]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(plugin, 'config.json'), JSON.stringify({
+      storageDir, preserveRecordings: false, cameras: [{ id: 'cam', host: '192.0.2.1' }],
+    }));
+
+    const savedFile = join(saved, '20261208-170000.mp4');
+    writeFileSync(savedFile, 'saved');
+
+    // dateA: two finalized unmarked, one finalized marked, one active (recent mtime)
+    for (const [name, marked, recent] of [
+      ['10-00-00.mp4', false, false],
+      ['10-10-00.mp4', false, false],
+      ['10-20-00.mp4', true, false],
+      ['10-30-00.mp4', false, true],
+    ] as const) {
+      const path = join(rawA, name);
+      writeFileSync(path, 'demo');
+      if (!recent) utimesSync(path, 100, 100);
+      setSegmentLabel(storageDir, 'cam', `${dateA}/${name}`, {
+        label: marked ? 'person' : 'empty',
+        personCount: marked ? 1 : 0,
+        classifiedAt: Date.now(),
+        maxScore: marked ? 0.9 : 0.1,
+        source: 'test',
+        ...(marked ? { marked: true, markedAt: Date.now() } : {}),
+      });
+    }
+
+    // dateB: all unmarked finalized -> directory should be removed once cleaned
+    for (const name of ['09-00-00.mp4', '09-10-00.mp4']) {
+      const path = join(rawB, name);
+      writeFileSync(path, 'old');
+      utimesSync(path, 100, 100);
+      setSegmentLabel(storageDir, 'cam', `${dateB}/${name}`, {
+        label: 'empty',
+        personCount: 0,
+        classifiedAt: Date.now(),
+        maxScore: 0.1,
+        source: 'test',
+      });
+    }
+
+    // Validation rejections
+    for (const bad of [
+      { cameraId: 'cam', date: dateA },
+      { cameraId: 'missing', confirm: true, date: dateA },
+      { cameraId: 'cam', confirm: true, date: '../saved' },
+    ]) {
+      const badRes = await runAction('prune-unmarked-day', bad, { homeDir });
+      assert.equal(badRes.ok, false);
+    }
+
+    // Clean dateA
+    const resA = await runAction('prune-unmarked-day', { cameraId: 'cam', confirm: true, date: dateA }, { homeDir });
+    assert.equal(resA.ok, true, resA.message);
+    assert.equal((resA.data as Record<string, unknown>)?.deletedCount, 2);
+    assert.equal((resA.data as Record<string, unknown>)?.keptMarkedCount, 1);
+    assert.equal((resA.data as Record<string, unknown>)?.keptActiveCount, 1);
+    assert.equal(existsSync(join(rawA, '10-00-00.mp4')), false);
+    assert.equal(existsSync(join(rawA, '10-10-00.mp4')), false);
+    assert.ok(existsSync(join(rawA, '10-20-00.mp4')));
+    assert.ok(existsSync(join(rawA, '10-30-00.mp4')));
+    assert.ok(existsSync(join(rawB, '09-00-00.mp4')));
+    assert.ok(existsSync(savedFile));
+
+    const labelsAfterA = loadSegmentLabels(storageDir, 'cam').segments;
+    assert.equal(labelsAfterA[`${dateA}/10-00-00.mp4`], undefined);
+    assert.equal(labelsAfterA[`${dateA}/10-10-00.mp4`], undefined);
+    assert.equal(labelsAfterA[`${dateA}/10-20-00.mp4`]?.marked, true);
+    assert.ok(labelsAfterA[`${dateA}/10-30-00.mp4`]);
+
+    // Clean dateB completely -> dateB folder should also be removed
+    const resB = await runAction('prune-unmarked-day', { cameraId: 'cam', confirm: true, date: dateB }, { homeDir });
+    assert.equal(resB.ok, true, resB.message);
+    assert.equal((resB.data as Record<string, unknown>)?.deletedCount, 2);
+    assert.equal(existsSync(rawB), false);
+    const labelsAfterB = loadSegmentLabels(storageDir, 'cam').segments;
+    assert.equal(labelsAfterB[`${dateB}/09-00-00.mp4`], undefined);
+    assert.equal(labelsAfterB[`${dateB}/09-10-00.mp4`], undefined);
+  } finally {
+    rmSync(homeDir, { recursive: true, force: true });
+  }
+});

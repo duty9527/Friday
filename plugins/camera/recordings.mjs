@@ -94,6 +94,25 @@ function readDirEntriesSafe(dirPath) {
 }
 
 /**
+ * Remove an empty raw date directory when it is not today's recording folder.
+ * @param {string} dateDir
+ * @param {string} dirName
+ * @param {number} nowMs
+ */
+function cleanupEmptyPastDateDir(dateDir, dirName, nowMs) {
+  if (dirName === localDateStrFromMs(nowMs) || dirName === new Date(nowMs).toISOString().slice(0, 10)) {
+    return;
+  }
+  try {
+    if (readdirSync(dateDir).length === 0) {
+      rmdirSync(dateDir);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
  * Format local YYYY-MM-DD string.
  * @param {number} nowMs
  * @returns {string}
@@ -315,16 +334,7 @@ export function deleteRawRecordingSegment(storageDir, cameraId, relPath, options
 
   unlinkSync(targetPath);
   const dateDir = resolve(targetPath, '..');
-  const dirName = basename(dateDir);
-  if (dirName !== localDateStrFromMs(nowMs) && dirName !== new Date(nowMs).toISOString().slice(0, 10)) {
-    try {
-      if (readdirSync(dateDir).length === 0) {
-        rmdirSync(dateDir);
-      }
-    } catch {
-      /* ignore */
-    }
-  }
+  cleanupEmptyPastDateDir(dateDir, basename(dateDir), nowMs);
 
   try {
     removeSegmentLabels(storageDir, cameraId, [relPath]);
@@ -383,8 +393,98 @@ export function deleteConfirmedRecordings(storageDir, cameraId, date, files, now
       break;
     }
   }
-  if (deleted.length) removeSegmentLabels(storageDir, cameraId, deleted);
+  if (deleted.length) {
+    removeSegmentLabels(storageDir, cameraId, deleted);
+    cleanupEmptyPastDateDir(dir, date, nowMs);
+  }
   return { deletedCount: deleted.length, requestedCount: targets.length, freedBytes };
+}
+
+/**
+ * Delete all finalized, unmarked raw segments for a single date, preserving
+ * marked segments and segments still within the active write grace window.
+ * @param {string} storageDir
+ * @param {string} cameraId
+ * @param {string} date
+ * @param {{ nowMs?: number; activeGraceMs?: number }} [options]
+ * @returns {{
+ *   date: string;
+ *   deletedCount: number;
+ *   freedBytes: number;
+ *   keptMarkedCount: number;
+ *   keptActiveCount: number;
+ * }}
+ */
+export function pruneUnmarkedDayRecordings(storageDir, cameraId, date, options = {}) {
+  if (!CAM_ID_RE.test(cameraId) || !DATE_DIR_RE.test(date)) {
+    throw new Error('摄像头或日期格式无效');
+  }
+  const rawRoot = resolve(storageDir, cameraId, 'raw');
+  const dateDir = resolve(rawRoot, date);
+  if (!isInside(rawRoot, dateDir)) {
+    throw new Error('录像目录无效');
+  }
+  if (!existsSync(dateDir)) {
+    return { date, deletedCount: 0, freedBytes: 0, keptMarkedCount: 0, keptActiveCount: 0 };
+  }
+  const dirStat = lstatSync(dateDir);
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    throw new Error('录像目录无效');
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const activeGraceMs = options.activeGraceMs ?? 120_000;
+  const labelsDoc = loadSegmentLabels(storageDir, cameraId);
+
+  const deleted = [];
+  let freedBytes = 0;
+  let keptMarkedCount = 0;
+  let keptActiveCount = 0;
+
+  for (const entry of readDirEntriesSafe(dateDir)) {
+    if (!entry.isFile() || entry.isSymbolicLink() || !RAW_FILE_RE.test(entry.name)) {
+      continue;
+    }
+    const relPath = `${date}/${entry.name}`;
+    if (labelsDoc.segments[relPath]?.marked === true) {
+      keptMarkedCount += 1;
+      continue;
+    }
+    const fullPath = join(dateDir, entry.name);
+    let st;
+    try {
+      st = lstatSync(fullPath);
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err)?.code === 'ENOENT') continue;
+      throw err;
+    }
+    if (!st.isFile() || st.isSymbolicLink()) continue;
+    if (nowMs - st.mtimeMs <= activeGraceMs) {
+      keptActiveCount += 1;
+      continue;
+    }
+    try {
+      unlinkSync(fullPath);
+      deleted.push(relPath);
+      freedBytes += st.size;
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err)?.code === 'ENOENT') continue;
+      throw err;
+    }
+  }
+
+  if (deleted.length > 0) {
+    removeSegmentLabels(storageDir, cameraId, deleted);
+  }
+  cleanupEmptyPastDateDir(dateDir, date, nowMs);
+
+  return {
+    date,
+    deletedCount: deleted.length,
+    freedBytes,
+    keptMarkedCount,
+    keptActiveCount,
+  };
 }
 
 /**

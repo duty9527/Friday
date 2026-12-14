@@ -491,6 +491,11 @@ export default function CameraSurface() {
     };
   }, []);
   const [rawDeletion, setRawDeletion] = useState<{ files: RecordingItemView[]; description: string } | null>(null);
+  const [pruneDayTarget, setPruneDayTarget] = useState<{
+    cameraId: string;
+    date: string;
+    description: string;
+  } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
   const [inspectOpen, setInspectOpen] = useState(false);
   const slotVideoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
@@ -1441,6 +1446,10 @@ export default function CameraSurface() {
   );
   const periods = useMemo(() => playbackPeriods(recItems, segmentSeconds), [recItems, segmentSeconds]);
   const dayBytes = useMemo(() => recItems.reduce((total, item) => total + item.sizeBytes, 0), [recItems]);
+  const cleanableDayCount = useMemo(
+    () => (recBucket === 'raw' ? recItems.filter(c => !c.marked && !c.recordingActive).length : 0),
+    [recBucket, recItems],
+  );
   const activeIndex = activeRec ? recItems.findIndex(i => i.relPath === activeRec.relPath) : -1;
   const periodIndex = activeRec ? periods.findIndex(p => p.first.relPath <= activeRec.relPath && activeRec.relPath <= p.last.relPath) : -1;
   const period = activeRec?.bucket === 'raw' ? periods[periodIndex] : undefined;
@@ -1824,6 +1833,71 @@ export default function CameraSurface() {
       if (mountedRef.current) {
         setRawDeletion(null);
         await loadRecordings('raw', first.date, first.cameraId);
+        void loadDashboard(false, false);
+      }
+    }
+  };
+
+  const requestPruneUnmarkedDay = useCallback((targetDate: string, clips: RecordingItemView[]) => {
+    const cameraId = selectedCamId || data?.selectedCamera?.id || clips[0]?.cameraId || '';
+    if (!targetDate || !cameraId) {
+      notify('err', '请先选择有效摄像头与录像日期');
+      return;
+    }
+    const unmarked = clips.filter(clip => !clip.marked);
+    const markedCount = clips.length - unmarked.length;
+    if (!unmarked.length) {
+      notify('err', `${targetDate} 的片段均已标记保护，没有可清理的片段`);
+      return;
+    }
+    const cutoff = Date.now() - 120_000;
+    const cleanable = unmarked.filter(clip => !clip.recordingActive && clip.mtimeMs < cutoff);
+    const activeCount = unmarked.length - cleanable.length;
+    if (!cleanable.length) {
+      notify('err', `${targetDate} 未标记的片段仍在录制或刚结束，请两分钟后刷新再试`);
+      return;
+    }
+    const bytes = cleanable.reduce((sum, clip) => sum + clip.sizeBytes, 0);
+    setPruneDayTarget({
+      cameraId,
+      date: targetDate,
+      description: `将永久删除 ${targetDate} 共 ${cleanable.length} 个未标记保护的原片片段（约 ${formatBytes(bytes)}）。` +
+        (markedCount ? `将保留 ${markedCount} 个已标记保护片段。` : '') +
+        (activeCount ? `将跳过正在录制或刚结束的 ${activeCount} 个片段。` : '') +
+        '删除后无法恢复，已收藏的副本不受影响。',
+    });
+  }, [data?.selectedCamera?.id, selectedCamId]);
+
+  const handlePruneUnmarkedDay = async () => {
+    if (!pruneDayTarget || busyAction) return;
+    const target = pruneDayTarget;
+    setBusyAction('prune-unmarked-day');
+    let nextDateToLoad = target.date;
+    try {
+      const res = await callCamera<{
+        date: string;
+        deletedCount: number;
+        freedBytes: number;
+        keptMarkedCount: number;
+        keptActiveCount: number;
+      }>('prune-unmarked-day', {
+        cameraId: target.cameraId,
+        date: target.date,
+        confirm: true,
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      if (res.ok && res.data && res.data.keptMarkedCount === 0 && res.data.keptActiveCount === 0) {
+        nextDateToLoad = '';
+      }
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) {
+        setPruneDayTarget(null);
+        setBusyAction('');
+        if (!nextDateToLoad) setRecDate('');
+        await loadRecordings('raw', nextDateToLoad, target.cameraId);
         void loadDashboard(false, false);
       }
     }
@@ -2975,8 +3049,20 @@ export default function CameraSurface() {
               ) : (
                 <div className="flex flex-col gap-1">
                   {recBucket === 'raw' && (
-                    <div className="px-2 py-1 text-xs text-muted-foreground">
-                      {periods.length} 个时段 · 当日留存 {formatBytes(dayBytes)}
+                    <div className="flex items-center justify-between gap-2 px-2 py-1 text-xs text-muted-foreground">
+                      <span>{periods.length} 个时段 · 当日留存 {formatBytes(dayBytes)}</span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={Boolean(busyAction) || cleanableDayCount === 0}
+                        className="h-6 px-1.5 text-[11px] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        title={cleanableDayCount > 0 ? `一键清理 ${recDate} 的 ${cleanableDayCount} 个未标记片段` : '当前日期无可清理的未标记片段'}
+                        onClick={() => requestPruneUnmarkedDay(recDate, recItems)}
+                      >
+                        <Trash2Icon className="size-3" />
+                        <span>清理未标记</span>
+                      </Button>
                     </div>
                   )}
                   {periods.map(({ first, last, clips, start, end }, index) => {
@@ -3691,8 +3777,19 @@ export default function CameraSurface() {
         segmentSeconds={segmentSeconds}
         loading={busyAction === 'recordings'}
         busyMark={false}
+        busyPrune={busyAction === 'prune-unmarked-day'}
         onChangeDate={date => changeRecordingDate(date)}
         onToggleMark={handleToggleMark}
+        onRequestPruneUnmarkedDay={() => requestPruneUnmarkedDay(recDate, recItems)}
+      />
+      <ConfirmActionDialog
+        open={Boolean(pruneDayTarget)}
+        onOpenChange={open => { if (!open && busyAction !== 'prune-unmarked-day') setPruneDayTarget(null); }}
+        title={pruneDayTarget ? `清理 ${pruneDayTarget.date} 未标记片段？` : ''}
+        description={pruneDayTarget?.description ?? ''}
+        confirmLabel="确认清理"
+        busy={busyAction === 'prune-unmarked-day'}
+        onConfirm={handlePruneUnmarkedDay}
       />
       <ConfirmActionDialog
         open={Boolean(deleteTarget)}
