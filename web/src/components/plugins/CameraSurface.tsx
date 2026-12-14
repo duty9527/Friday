@@ -3667,19 +3667,6 @@ export default function CameraSurface() {
         </div>
       )}
 
-      <CameraInspectDialog
-        open={inspectOpen}
-        onOpenChange={setInspectOpen}
-        cameraName={selectedCam?.name || '摄像头'}
-        date={recDate}
-        dates={recordingDates}
-        items={recBucket === 'raw' ? recItems : []}
-        segmentSeconds={segmentSeconds}
-        loading={busyAction === 'recordings'}
-        busyMark={false}
-        onChangeDate={date => changeRecordingDate(date)}
-        onToggleMark={handleToggleMark}
-      />
       <ConfirmActionDialog
         open={Boolean(rawDeletion)}
         onOpenChange={open => { if (!open && busyAction !== 'delete-raw') setRawDeletion(null); }}
