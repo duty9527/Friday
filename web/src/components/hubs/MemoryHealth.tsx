@@ -428,7 +428,7 @@ export function MemoryHealth() {
                 插件配置 · {c.configCheck.name} {c.configCheck.enabled ? '启用' : '禁用'} · {date(c.configCheck.at)}
               </p>
             )}
-            {row?.pending && <p>{c.pendingReview || '涉及身份推断，纠正后方可恢复召回'}</p>}
+            {row?.pending && <p>{c.pendingReview || '涉及身份推断，确认有效或纠正后方可恢复召回'}</p>}
             <p className={muted}>
               自动召回 {row?.recalls} · 任务引用 {row?.uses} · 确认 {c.confirmations ?? 0} · 纠正 {c.corrections ?? 0}
             </p>
@@ -592,7 +592,7 @@ export function MemoryHealth() {
               )}
               <p className={muted}>本次操作会保留版本，可在自动整理页回滚。</p>
               <div className={line}>
-                <Button type="submit">{action === 'verify' ? '确认内容并解除手动暂停' : '确认' + actions[action]}</Button>
+                <Button type="submit">{action === 'verify' ? '确认有效并解除待复核' : '确认' + actions[action]}</Button>
                 <Button type="button" variant="ghost" onClick={() => edit(undefined)}>
                   取消
                 </Button>

@@ -149,3 +149,58 @@ test('合并完整重复段落并保留新增细节，回滚后不重新合并',
   assert.equal(m.scan(now + 86400000)?.merged, 0);
   assert.equal(m.health().active, 2);
 });
+
+test('身份推断记忆在纠正或确认有效后解除待复核并恢复自动召回', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mem-risky-'));
+  const db = new Store(dir),
+    m = db.memories;
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const a = m.saveMemory({
+    independent: true,
+    topic: '摄像头认人：沙发上那位就是郭蛋蛋',
+    content: '2026-06-06 摄像头里沙发上那位是郭蛋蛋',
+    sourceMessageId: 'm-cam-1',
+  });
+  assert.equal(m.health().items.find((i) => i.id === a.id)?.pending, true);
+  assert.ok(m.health().issues.some((i) => i.kind === '待复核' && i.ids.includes(a.id)));
+  assert.equal(m.searchContext({ query: '摄像头 郭蛋蛋', scope: 'memories', automatic: true }).hits.length, 0);
+
+  m.govern({
+    operation: 'correct',
+    id: a.id,
+    updatedAt: a.updatedAt,
+    topic: '摄像头认人：沙发上那位就是郭蛋蛋',
+    content: '2026-06-06 摄像头里沙发上那位（戴眼镜、浅黄睡衣）是郭蛋蛋',
+  });
+  const corrected = m.getMemory(a.id);
+  assert.ok(corrected.verifiedAt);
+  assert.equal(corrected.pendingReview, undefined);
+  assert.equal(m.health().items.find((i) => i.id === a.id)?.pending, false);
+  assert.ok(!m.health().issues.some((i) => i.kind === '待复核' && i.ids.includes(a.id)));
+
+  m.govern({ operation: 'verify', id: corrected.id, updatedAt: corrected.updatedAt });
+  assert.equal(m.getMemory(a.id).confirmations, 1);
+  assert.ok(m.searchContext({ query: '摄像头 郭蛋蛋', scope: 'memories', automatic: true }).hits.some((h) => h.memoryId === a.id));
+
+  const b = m.saveMemory({
+    independent: true,
+    topic: '客厅画面认人：以后穿黄睡衣就叫郭蛋蛋',
+    content: '单次画面认人记录',
+    sourceMessageId: 'm-cam-2',
+  });
+  assert.equal(m.health().items.find((i) => i.id === b.id)?.pending, true);
+  m.govern({ operation: 'verify', id: b.id, updatedAt: b.updatedAt });
+  const verified = m.getMemory(b.id);
+  assert.equal(verified.confirmations, 1);
+  assert.ok(verified.verifiedAt);
+  assert.equal(m.health().items.find((i) => i.id === b.id)?.pending, false);
+  assert.ok(!m.health().issues.some((i) => i.kind === '待复核' && i.ids.includes(b.id)));
+
+  m.ledger.undo(Number(m.ledger.history()[0]!.seq));
+  assert.equal(m.health().items.find((i) => i.id === b.id)?.pending, true);
+  assert.ok(m.health().issues.some((i) => i.kind === '待复核' && i.ids.includes(b.id)));
+});

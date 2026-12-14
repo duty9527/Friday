@@ -509,7 +509,6 @@ export class MemoryStore {
         this.db.prepare('UPDATE memories SET body=?,updated_at=? WHERE id=?').run(JSON.stringify(card), now, card.id);
       };
       if (action === 'verify') {
-        if (risky(c)) throw new Error('请先纠正身份推断内容');
         c.verifiedAt = now;
         c.confirmations = (c.confirmations ?? 0) + 1;
         delete c.pendingReview;

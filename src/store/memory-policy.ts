@@ -24,7 +24,9 @@ const names: [string, RegExp][] = [
   ['协作方式', /派单|任务授权|复盘|闲聊|反馈|工作方式|汇报/],
   ['文字格式', /标点|表情|逗号/],
 ];
-type Subject = Pick<MemoryCard, 'topic' | 'content' | 'tags' | 'category' | 'entities'>;
+type Subject = Pick<MemoryCard, 'topic' | 'content' | 'tags' | 'category' | 'entities'> & {
+  verifiedAt?: number;
+};
 export function classify(c: Subject): Category {
   if (c.category && categories.includes(c.category)) return c.category;
   const s = c.topic;
@@ -51,6 +53,7 @@ export function protectedCard(c: MemoryCard) {
   );
 }
 export function risky(c: Subject) {
+  if (c.verifiedAt) return false;
   return /摄像头|画面|沙发/.test(c.topic) && /认人|那位就是|以后.{0,18}就叫/.test(c.topic + c.content);
 }
 export function common(a: Subject, b: Subject) {
