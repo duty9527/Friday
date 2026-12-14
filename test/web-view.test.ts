@@ -286,7 +286,16 @@ test('flowchart builders lay out session turns, tasks, search matches, and overv
     }],
   };
   const flowsById = new Map<string, MindmapTaskFlow>([['flow-1', flow]]);
+  const steps = flow.tasks[0]!.workerSteps;
+  for (let i = 2; i <= 5; i++) steps.push({ ...steps[0]!, id: 'ws-' + i });
   const graph = buildSessionFlowchart(session, flowsById, null, new Map(), '流水线');
+  assert.ok(graph.edges.some(e => e.sibling));
+  for (const edge of graph.edges) {
+    assert.equal(edge.points.length, 2);
+    const [a, b] = edge.points;
+    assert.ok(a!.x === b!.x || a!.y === b!.y, 'session edges must be horizontal or vertical');
+    assert.notDeepEqual(a, b);
+  }
   assert.equal(graph.mode, 'session');
   assert.equal(graph.frames.length, 1);
   assert.ok(graph.frames[0]?.accentCategory, 'session frame sets accentCategory');

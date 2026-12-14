@@ -124,6 +124,8 @@ test('real SDK streams through a local OpenAI-compatible fixture and executes on
       } finally { restored.close(); }
       assert.ok(observed.some(event => event.kind === 'tool_start' && event.toolName === 'start_read'));
       assert.ok(observed.some(event => event.kind === 'turn_end'));
+      assert.ok(observed.some(event => event.kind === 'turn_start' && JSON.stringify(event.data).includes('openai-completions')));
+      assert.ok(observed.some(event => event.kind === 'turn_end' && JSON.stringify(event.data).includes('messageCount')));
       assert.doesNotMatch(JSON.stringify(observed), /PRIVATE_REASONING_SENTINEL/);
       stallRequests = true;
       await assert.rejects(worker.prompt('A stream that must be aborted', AbortSignal.timeout(100)));

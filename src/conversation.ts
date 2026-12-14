@@ -359,6 +359,19 @@ export class Conversation {
     const data = event.data as Record<string, unknown> | undefined;
     const detail = (data?.detail ?? data) as Record<string, unknown> | undefined;
     const summary = data?.summary as Record<string, unknown> | undefined;
+    if (event.label === '模型推理调用') {
+      if (event.status === 'started') {
+        return { request: { provider: detail?.provider, model: detail?.model, api: detail?.api,
+          thinkingLevel: detail?.thinkingLevel, tools: detail?.tools } };
+      }
+      return {
+        output: summary?.publicText ?? detail?.publicText,
+        outputTruncated: Boolean(summary?.publicTextTruncated || detail?.publicTextTruncated || detail?.truncated),
+        contextSummary: detail?.contextSummary,
+        failure: detail?.errorMessage ?? detail?.reason,
+        tools: Array.isArray(detail?.toolCalls) ? detail.toolCalls.map(t => t?.name).filter(Boolean) : undefined,
+      };
+    }
     if (event.status === 'started') {
       const input = detail?.input ?? summary?.input ?? detail?.preview;
       const truncated = detail?.truncated || (detail?.input as { truncated?: boolean })?.truncated || (detail?.input == null && summary?.inputTruncated);

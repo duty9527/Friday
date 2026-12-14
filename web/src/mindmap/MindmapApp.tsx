@@ -111,32 +111,6 @@ function edgeStrokeColor(tone: FlowchartEdge['tone']): string {
   }
 }
 
-function pointsToRoundedPath(pts: Array<{ x: number; y: number }>, radius = 8): string {
-  if (pts.length < 2) return '';
-  if (pts.length === 2) return `M ${pts[0]!.x} ${pts[0]!.y} L ${pts[1]!.x} ${pts[1]!.y}`;
-  const cmds: string[] = [`M ${pts[0]!.x} ${pts[0]!.y}`];
-  for (let i = 1; i < pts.length - 1; i += 1) {
-    const prev = pts[i - 1]!;
-    const cur = pts[i]!;
-    const next = pts[i + 1]!;
-    const len1 = Math.hypot(cur.x - prev.x, cur.y - prev.y);
-    const len2 = Math.hypot(next.x - cur.x, next.y - cur.y);
-    if (len1 < 1 || len2 < 1) {
-      cmds.push(`L ${cur.x} ${cur.y}`);
-      continue;
-    }
-    const r = Math.min(radius, len1 / 2, len2 / 2);
-    const xBefore = cur.x - ((cur.x - prev.x) / len1) * r;
-    const yBefore = cur.y - ((cur.y - prev.y) / len1) * r;
-    const xAfter = cur.x + ((next.x - cur.x) / len2) * r;
-    const yAfter = cur.y + ((next.y - cur.y) / len2) * r;
-    cmds.push(`L ${xBefore.toFixed(1)} ${yBefore.toFixed(1)} Q ${cur.x} ${cur.y} ${xAfter.toFixed(1)} ${yAfter.toFixed(1)}`);
-  }
-  const last = pts[pts.length - 1]!;
-  cmds.push(`L ${last.x} ${last.y}`);
-  return cmds.join(' ');
-}
-
 function flowMatchesSearch(flow: MindmapTaskFlow, q: string): boolean {
   const hay = [
     String(flow.seq),
@@ -145,6 +119,7 @@ function flowMatchesSearch(flow: MindmapTaskFlow, q: string): boolean {
     ...flow.memoryRecall.recalledItems.map((m) => `${m.title} ${m.snippet}`),
     ...flow.routerTurns.flatMap((rt) => [
       rt.outputPreview,
+      ...(rt.modelCalls ?? []).map((c) => [c.model, c.provider, c.title].join(' ')),
       ...rt.tools.map((tl) => `${tl.toolName} ${tl.inputPreview ?? ''} ${tl.outputPreview ?? ''}`),
     ]),
     ...flow.tasks.flatMap((t) => [
@@ -153,7 +128,7 @@ function flowMatchesSearch(flow: MindmapTaskFlow, q: string): boolean {
       t.reason,
       t.jevRoute?.response.selectedModel ?? '',
       t.jevRoute?.response.thinkingLevel ?? '',
-      ...t.workerSteps.map((s) => `${s.title} ${s.inputPreview ?? ''} ${s.outputPreview ?? ''}`),
+      ...t.workerSteps.map((s) => `${s.title} ${s.provider ?? ''} ${s.inputPreview ?? ''} ${s.outputPreview ?? ''}`),
     ]),
     ...flow.deliveries.map((d) => d.text),
   ]
@@ -1105,13 +1080,16 @@ export function MindmapApp() {
                   {/* Edges */}
                   {graph.edges.map((edge) => (
                     <g key={edge.id}>
-                      <path
-                        d={pointsToRoundedPath(edge.points)}
+                      <line
+                        x1={edge.points[0]!.x}
+                        y1={edge.points[0]!.y}
+                        x2={edge.points[1]!.x}
+                        y2={edge.points[1]!.y}
                         fill="none"
                         stroke={edgeStrokeColor(edge.tone)}
                         strokeWidth={edge.kind === 'spine' ? 2 : 1.4}
                         strokeDasharray={edge.kind === 'loopback' ? '5 4' : undefined}
-                        markerEnd="url(#mm-arrow)"
+                        markerEnd={edge.sibling ? undefined : 'url(#mm-arrow)'}
                       />
                       {edge.label && edge.labelX !== undefined && edge.labelY !== undefined && (
                         <text

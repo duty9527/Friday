@@ -3,6 +3,7 @@ import {
   ArrowDownIcon,
   ChevronRightIcon,
   CopyIcon,
+  CpuIcon,
   ExpandIcon,
   ListChecksIcon,
   MessageCircleIcon,
@@ -53,6 +54,8 @@ export function sessionEntries(flow: MindmapTaskFlow): Entry[] {
       routerTurn.status,
       routerTurn.durationMs,
     );
+    for (const workerStep of routerTurn.modelCalls ?? [])
+      add(workerStep.id, workerStep.title, { workerStep }, workerStep.at, workerStep.status, workerStep.durationMs);
     for (const routerTool of routerTurn.tools)
       add(
         routerTool.spanId,
@@ -241,6 +244,32 @@ function describe(p: InspectorPayload, kind: string, data: RecordData) {
           (trace.endSeq ? '&end=' + trace.endSeq : ''),
       );
     }
+    if (workerStep?.kind === 'llm_turn') {
+      if (workerStep.requestSpanId && workerStep.requestSeq) {
+        urls.push(
+          '/api/mindmap-detail?spanId=' + encodeURIComponent(workerStep.requestSpanId) + '&start=' + workerStep.requestSeq,
+        );
+      }
+      const request = data.request as RecordData | undefined;
+      if (request && Object.keys(request).length) add('调用配置', request);
+      add('请求上下文统计', data.contextSummary);
+      add('Agent 请求内容', data.input ?? '此调用未留存关联的请求内容', !!data.inputTruncated);
+      add(
+        '公开回复',
+        data.output || workerStep.outputPreview,
+        !!data.outputTruncated || (!data.output && !!workerStep.outputPreview),
+      );
+      if (Array.isArray(data.tools) && data.tools.length) add('请求调用的工具', data.tools);
+      add('错误信息', data.failure);
+      add('调用记录', {
+        spanId: workerStep.id,
+        parent: workerStep.requestSpanId,
+        at: new Date(workerStep.at).toLocaleString(),
+        usage: workerStep.usage,
+        stopReason: workerStep.stopReason,
+      });
+      return { urls, fields };
+    }
     if (workerStep?.operationId && task)
       urls.push(
         '/api/operation?taskId=' +
@@ -254,7 +283,11 @@ function describe(p: InspectorPayload, kind: string, data: RecordData) {
     );
     const input = data.input ?? follow?.text;
     const output = data.result ?? data.error ?? data.output;
-    add('调用参数', input ?? routerTool?.inputPreview ?? workerStep?.inputPreview, input == null || !!data.inputTruncated);
+    add(
+      routerTurn && !routerTool ? 'Agent 请求内容' : '调用参数',
+      input ?? routerTool?.inputPreview ?? workerStep?.inputPreview,
+      input == null || !!data.inputTruncated,
+    );
     add(
       '输出结果',
       output ?? data.preview ?? trace.outputPreview,
@@ -347,8 +380,54 @@ export function Details({ payload, kind, read, open }: Reader & { payload: Inspe
     };
   }, [key, read, attempt]);
   const memories = payload.flow?.memoryRecall.recalledItems;
+  const model = payload.workerStep?.kind === 'llm_turn' ? payload.workerStep : null;
+  const calls =
+    !payload.routerTool && !payload.workerStep
+      ? (payload.routerTurn?.modelCalls ??
+        (payload.phase &&
+          payload.task?.workerSteps.filter((step) => step.kind === 'llm_turn' && step.phaseIndex === payload.phase?.index)))
+      : undefined;
   return (
     <div className="space-y-5 text-sm [overflow-wrap:anywhere]">
+      {model && (
+        <section className="space-y-2 rounded-xl border bg-muted/30 p-3">
+          <h3 className="flex items-center gap-2 font-semibold">
+            <CpuIcon className="size-4 shrink-0" />
+            {model.model || '未记录模型名称'}
+          </h3>
+          <p className="text-xs text-muted-foreground">
+            {model.provider || '未记录服务商'} · {statusLabel(model.status)} ·{' '}
+            {model.durationMs == null ? '耗时未知' : formatDuration(model.durationMs)}
+            {model.stopReason && ' · ' + model.stopReason}
+          </p>
+          {model.usage && (
+            <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {[
+                ['输入', model.usage.input],
+                ['输出', model.usage.output],
+                ['缓存读取', model.usage.cacheRead],
+                ['总 Token', model.usage.totalTokens],
+              ].map(([name, num]) => (
+                <div key={name}>
+                  <dt className="text-xs text-muted-foreground">{name}</dt>
+                  <dd className="font-mono font-semibold">{num?.toLocaleString()}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          <p className="text-xs leading-5 text-muted-foreground">
+            下方展示所属 Agent 的请求。同一请求可触发多次调用，每次发往服务商的完整报文未留存。
+          </p>
+        </section>
+      )}
+      {!!calls?.length && (
+        <section className="space-y-2">
+          <h3 className="font-semibold">模型调用 · {calls.length} 次</h3>
+          {calls.map((call) => (
+            <ModelRow key={call.id} call={call} read={read} open={open} />
+          ))}
+        </section>
+      )}
       {state === 'loading' && key ? (
         <p role="status">正在读取原始记录…</p>
       ) : (
@@ -381,6 +460,32 @@ export function Details({ payload, kind, read, open }: Reader & { payload: Inspe
         </>
       )}
     </div>
+  );
+}
+
+function ModelRow({ call, ...reader }: Reader & { call: MindmapWorkerStep }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <section className="rounded-lg border">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        className="flex w-full items-center gap-2 rounded-lg p-3 text-start hover:bg-muted"
+        onClick={() => setExpanded(!expanded)}
+      >
+        <ChevronRightIcon className={'size-4 shrink-0 ' + (expanded ? 'rotate-90' : '')} />
+        <span className="min-w-0 flex-1">{call.title}</span>
+        <span className="text-xs text-muted-foreground">
+          {call.usage ? call.usage.totalTokens + ' tok · ' : ''}
+          {call.durationMs == null ? statusLabel(call.status) : formatDuration(call.durationMs)}
+        </span>
+      </button>
+      {expanded && (
+        <div className="p-3">
+          <Details {...reader} kind="llm_turn" payload={{ flow: null, workerStep: call }} />
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -429,6 +534,7 @@ export function Timeline({
             e.brief,
             e.payload.routerTool?.inputPreview,
             e.payload.routerTool?.outputPreview,
+            e.payload.workerStep?.provider,
             e.payload.workerStep?.outputPreview,
             e.payload.workerStep?.inputPreview,
             e.payload.routerTurn?.outputPreview,
@@ -574,7 +680,14 @@ export function Timeline({
                 const { payload: p, id, label } = entry;
                 const kind = id.slice(flow.id.length + 1);
                 const isMessage = !!p.delivery || kind === 'input';
-                const Icon = isMessage ? MessageCircleIcon : p.workerStep || p.routerTool ? WrenchIcon : ListChecksIcon;
+                const Icon =
+                  p.workerStep?.kind === 'llm_turn'
+                    ? CpuIcon
+                    : isMessage
+                      ? MessageCircleIcon
+                      : p.workerStep || p.routerTool
+                        ? WrenchIcon
+                        : ListChecksIcon;
                 const shown = expanded.has(id);
                 return (
                   <li key={id} id={id} className="relative scroll-mt-16 py-1">

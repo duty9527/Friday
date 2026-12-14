@@ -121,6 +121,28 @@ export function extractTaskHeadline(prompt: string): string | undefined {
   return title.length <= 36 ? title : `${title.slice(0, 35)}…`;
 }
 
+function modelCall(pair: { start?: TraceEvent; end?: TraceEvent }, request: TraceEvent | undefined, title: string): MindmapWorkerStep {
+  const first = pair.start ?? pair.end!;
+  const last = pair.end ?? pair.start!;
+  const start = asRecord(asRecord(pair.start?.data)?.detail);
+  const end = asRecord(asRecord(pair.end?.data)?.detail);
+  const model = end?.model ?? start?.model;
+  const provider = end?.provider ?? start?.provider;
+  const publicText = asRecord(asRecord(pair.end?.data)?.summary)?.publicText ?? end?.publicText;
+  return {
+    id: first.spanId ?? first.id, kind: 'llm_turn', at: first.at, status: last.status,
+    title: typeof model === 'string' ? title + ' · ' + model : title,
+    model: typeof model === 'string' ? model : undefined,
+    provider: typeof provider === 'string' ? provider : undefined,
+    startSeq: pair.start?.seq, endSeq: pair.end?.seq,
+    requestSeq: request?.seq, requestSpanId: request?.spanId,
+    durationMs: pair.start && pair.end ? Math.max(0, last.at - first.at) : undefined,
+    usage: readUsageNumbers(end?.usage),
+    stopReason: typeof end?.stopReason === 'string' ? end.stopReason : undefined,
+    outputPreview: typeof publicText === 'string' ? clipText(publicText, 320).text : undefined,
+  };
+}
+
 /**
  * Reconstructs ordered Router reasoning/tool-call turns from a message flow's journal events.
  */
@@ -186,6 +208,8 @@ export function buildRouterTurns(events: TraceEvent[]): MindmapRouterTurn[] {
     const turn = parentId ? turnsById.get(parentId) : undefined;
     if (!turn) continue;
     turn.llmTurns += 1;
+    const calls = turn.modelCalls ??= [];
+    calls.push(modelCall(pair, reqSpans.get(turn.spanId)?.start, `主控模型调用 #${turn.llmTurns}`));
     const detail = asRecord(asRecord(pair.end?.data)?.detail);
     const u = readUsageNumbers(detail?.usage);
     if (u) {
@@ -447,24 +471,8 @@ export function buildTaskDetail(
   for (const pair of sortedLlm) {
     llmIdx += 1;
     const first = pair.start ?? pair.end!;
-    const last = pair.end ?? pair.start!;
-    const detail = asRecord(asRecord(pair.end?.data)?.detail);
-    const summary = asRecord(asRecord(pair.end?.data)?.summary);
-    const usage = readUsageNumbers(detail?.usage);
-    const stopReason = typeof detail?.stopReason === 'string' ? detail.stopReason : undefined;
-    const pubText = typeof summary?.publicText === 'string' ? summary.publicText : undefined;
-    allSteps.push({
-      id: last.spanId ?? last.id,
-      startSeq: pair.start?.seq, endSeq: pair.end?.seq,
-      kind: 'llm_turn',
-      at: first.at,
-      durationMs: pair.end && pair.start ? Math.max(0, pair.end.at - pair.start.at) : undefined,
-      status: last.status,
-      title: `Worker 第 ${llmIdx} 轮推理`,
-      usage,
-      stopReason,
-      outputPreview: pubText ? clipText(pubText, 320).text : undefined,
-    });
+    const request = workerPhaseSpans.get(first.parentSpanId ?? '')?.start;
+    allSteps.push(modelCall(pair, request, `Worker 第 ${llmIdx} 轮推理`));
   }
 
   const sortedTools = [...workerTools.values()].sort((a, b) => (a.start?.at ?? a.end?.at ?? 0) - (b.start?.at ?? b.end?.at ?? 0));

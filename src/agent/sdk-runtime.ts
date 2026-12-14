@@ -423,10 +423,17 @@ export class SdkAgent implements AgentPort {
   ) {
     this.configuredModel = session.model;
     let turn: string | undefined;
+    let contextSummary: { messageCount: number; roles: Record<string, number> } | undefined;
     const transform = session.agent.transformContext;
     session.agent.transformContext = async (messages, signal) => {
       const context = transform ? await transform(messages, signal) : messages;
-      return transformAgentContextMessages(context, this.role);
+      const prepared = transformAgentContextMessages(context, this.role);
+      if (turn && onEvent) {
+        const roles: Record<string, number> = Object.create(null);
+        for (const message of prepared) roles[message.role] = (roles[message.role] ?? 0) + 1;
+        contextSummary = { messageCount: prepared.length, roles };
+      }
+      return prepared;
     };
     let compaction: string | undefined;
     let retry: string | undefined;
@@ -468,10 +475,14 @@ export class SdkAgent implements AgentPort {
       if (!onEvent) return;
       if (event.type === 'turn_start') {
         turn = randomUUID();
+        contextSummary = undefined;
         onEvent({
           kind: 'turn_start',
           id: turn,
           data: {
+            api: this.session.model?.api,
+            thinkingLevel: this.session.thinkingLevel,
+            tools: this.session.getActiveToolNames?.().slice(0, 40),
             provider: this.session.model?.provider || this.configuredModel?.provider,
             model: this.session.model?.id || this.configuredModel?.id,
           },
@@ -506,22 +517,12 @@ export class SdkAgent implements AgentPort {
         const errorMessage = message.role === 'assistant' && 'errorMessage' in message && typeof message.errorMessage === 'string'
           ? message.errorMessage.slice(0, 600)
           : undefined;
-        const thinkingText = message.role === 'assistant'
-          ? content
-              .map(item => item as unknown as { type?: unknown; thinking?: unknown; text?: unknown })
-              .filter(item => item && item.type === 'thinking')
-              .map(item => (typeof item.thinking === 'string' ? item.thinking : typeof item.text === 'string' ? item.text : ''))
-              .filter(Boolean)
-              .join('\n\n')
-          : '';
-        if (thinkingText) {
-          onEvent({ kind: 'thinking', id: turn, text: thinkingText, data: { final: true } });
-        }
         onEvent({
           kind: 'turn_end',
           id: turn,
           data: message.role === 'assistant'
             ? {
+                contextSummary,
                 stopReason: message.stopReason,
                 ...(errorMessage ? { errorMessage } : {}),
                 ...(message.provider ? { provider: message.provider } : {}),
@@ -536,14 +537,9 @@ export class SdkAgent implements AgentPort {
       } else if (event.type === 'message_update') {
         if (event.assistantMessageEvent.type === 'text_delta') {
           onEvent({ kind: 'text_delta', id: turn, text: event.assistantMessageEvent.delta });
-        } else if (event.assistantMessageEvent.type === 'thinking_delta') {
-          onEvent({ kind: 'activity', id: turn });
-          const delta = (event.assistantMessageEvent as { delta?: unknown }).delta;
-          if (typeof delta === 'string' && delta) {
-            onEvent({ kind: 'thinking', id: turn, text: delta });
-          }
         } else if (
-          event.assistantMessageEvent.type === 'thinking_start'
+          event.assistantMessageEvent.type === 'thinking_delta'
+          || event.assistantMessageEvent.type === 'thinking_start'
           || event.assistantMessageEvent.type === 'toolcall_start'
           || event.assistantMessageEvent.type === 'toolcall_delta'
         ) {

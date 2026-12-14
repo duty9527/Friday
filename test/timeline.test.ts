@@ -4,6 +4,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
+import { buildRouterTurns } from '../src/mindmap/trace-parser.js';
 import { buildMindmapSnapshot } from '../src/mindmap-flow.js';
 import { timelineSteps } from '../src/web/model.js';
 import type { TraceEvent } from '../src/view.js';
@@ -252,6 +253,38 @@ test('mindmap spans return the stored tool content, redaction and truncation sta
     assert.deepEqual(chat.mindmapSpan(start.seq, 'other'), {});
     const clipped = chat.span(ctx, 'router', 'tool', 'completed', {detail:{truncated:true},summary:{output:'preview',outputTruncated:true}});
     assert.equal(chat.mindmapSpan(clipped.seq, 'tool').outputTruncated,true);
+  } finally {
+    store.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('model calls keep the actual model, parent request and public response per turn', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-model-'));
+  const store = new Store(home);
+  try {
+    const chat = store.conversation;
+    const req = chat.span({ rootId: 'r', spanId: 'req' }, 'router', 'Agent 请求', 'started', { input: { prompt: 'hello' } });
+    const events = [req];
+    for (const model of ['first', 'fallback']) {
+      const ctx = { rootId: 'r', parentSpanId: 'req', spanId: model };
+      events.push(chat.span(ctx, 'router', '模型推理调用', 'started', { detail: { model, provider: 'demo', api: 'test' } }));
+      events.push(chat.span(ctx, 'router', '模型推理调用', 'completed', {
+        detail: { usage: { input: 10, output: 7 }, stopReason: 'stop', thinking: 'private' },
+        summary: { publicText: 'answer', publicTextTruncated: true },
+      }));
+    }
+    const turn = buildRouterTurns(events)[0]!;
+    assert.deepEqual(turn.modelCalls?.map(c => c.model), ['first', 'fallback']);
+    assert.equal(turn.usage?.totalTokens, 34);
+    const call = turn.modelCalls![1]!;
+    assert.equal(call.provider, 'demo');
+    assert.equal(call.usage?.totalTokens, 17);
+    assert.deepEqual(chat.mindmapSpan(call.requestSeq!, call.requestSpanId!).input, { prompt: 'hello' });
+    const result = chat.mindmapSpan(call.endSeq!, call.id);
+    assert.equal(result.output, 'answer');
+    assert.equal(result.outputTruncated, true);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
   } finally {
     store.close();
     await rm(home, { recursive: true, force: true });

@@ -338,12 +338,10 @@ const FC_SPINE_X = 90;
 const FC_SPINE_W = 306;
 const FC_SPINE_CX = FC_SPINE_X + FC_SPINE_W / 2; // 243
 const FC_SPINE_H = 100;
-const FC_SIDE_TRUNK_X = 432;
 const FC_SIDE1_X = 468;
 const FC_SIDE_W = 258;
 const FC_SIDE2_X = 758;
-const FC_SIDE_H = 98;
-const FC_LOOP_X = 46;
+const FC_SIDE_H = FC_SPINE_H;
 const FC_SIDE_ROW_GAP = 18;
 const FC_SIDE_BUS_GAP = 22;
 
@@ -374,6 +372,11 @@ interface SessionLayoutState {
 function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlow, turnIdx: number): void {
   const { session, turns, snapshot, collapseMap, needle, frames, nodes, edges } = state;
   const pushNode = (raw: Omit<FlowchartNode, 'searchText' | 'match'>, extraSearch?: string): FlowchartNode => {
+    const calls = raw.kind === 'router_turn' ? raw.inspector.routerTurn?.modelCalls : undefined;
+    if (calls?.length) {
+      const models = [...new Set(calls.map(c => c.model).filter(Boolean))].join(' / ');
+      if (models) raw.subtitle = models + ' · ' + raw.subtitle;
+    }
     const searchText = nodeSearchBlob(raw.badge, raw.title, raw.subtitle, `${raw.metric ?? ''} ${extraSearch ?? ''}`);
     const match = Boolean(needle) && searchText.includes(needle);
     const node: FlowchartNode = { ...raw, searchText, match };
@@ -483,70 +486,27 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
       });
     };
 
-    const emitSidePair = (spineNode: FlowchartNode, leftCard: FlowchartNode, rightCard: FlowchartNode, branchLabel: string, tone: FlowchartEdgeTone = 'accent') => {
-      const sy = Math.round(spineNode.y + spineNode.h / 2);
-      const ly = Math.round(leftCard.y + leftCard.h / 2);
-      const ry = Math.round(rightCard.y + rightCard.h / 2);
+    // Join adjacent ports only. Siblings share a guide, not a causal arrow.
+    const sideLink = (from: FlowchartNode, to: FlowchartNode, label?: string, tone: FlowchartEdgeTone = 'default', sibling = false) => {
+      const x = from.x + from.w / 2;
+      const y = from.y + from.h / 2;
       edges.push({
-        id: nextEdgeId('branch'),
-        fromId: spineNode.id,
-        toId: leftCard.id,
-        kind: 'branch',
-        tone,
-        points: sy === ly
-          ? [{ x: spineNode.x + spineNode.w, y: sy }, { x: leftCard.x, y: ly }]
-          : [{ x: spineNode.x + spineNode.w, y: sy }, { x: FC_SIDE_TRUNK_X, y: sy }, { x: FC_SIDE_TRUNK_X, y: ly }, { x: leftCard.x, y: ly }],
-        label: branchLabel,
-        labelX: Math.round((spineNode.x + spineNode.w + leftCard.x) / 2),
-        labelY: sy - 11,
-      });
-      edges.push({
-        id: nextEdgeId('pair'),
-        fromId: leftCard.id,
-        toId: rightCard.id,
-        kind: 'branch',
-        tone,
-        points: [{ x: leftCard.x + leftCard.w, y: ly }, { x: rightCard.x, y: ry }],
+        id: nextEdgeId('branch'), fromId: from.id, toId: to.id, kind: 'branch', tone,
+        sibling,
+        points: from.x === to.x
+          ? [{ x, y: from.y + from.h }, { x, y: to.y }]
+          : [{ x: from.x + from.w, y }, { x: to.x, y }],
+        ...(label ? { label, labelX: (from.x + from.w + to.x) / 2, labelY: y - 10 } : {}),
       });
     };
-
-    const emitSideGrid = (spineNode: FlowchartNode, cards: FlowchartNode[], twoCols: boolean, branchLabel?: string) => {
-      if (cards.length === 0) return;
-      const sy = Math.round(spineNode.y + spineNode.h / 2);
+    const emitSidePair = (root: FlowchartNode, left: FlowchartNode, right: FlowchartNode, label: string, tone: FlowchartEdgeTone = 'accent') => {
+      sideLink(root, left, label, tone);
+      sideLink(left, right, undefined, tone);
+    };
+    const emitSideGrid = (root: FlowchartNode, cards: FlowchartNode[], twoCols: boolean, label?: string) => {
       cards.forEach((card, i) => {
-        const isCol2 = twoCols && (i % 2 === 1);
-        if (!isCol2) {
-          const cy = Math.round(card.y + card.h / 2);
-          edges.push({
-            id: nextEdgeId('branch'),
-            fromId: spineNode.id,
-            toId: card.id,
-            kind: 'branch',
-            tone: 'default',
-            points: sy === cy
-              ? [{ x: spineNode.x + spineNode.w, y: sy }, { x: card.x, y: cy }]
-              : [{ x: spineNode.x + spineNode.w, y: sy }, { x: FC_SIDE_TRUNK_X, y: sy }, { x: FC_SIDE_TRUNK_X, y: cy }, { x: card.x, y: cy }],
-            ...(i === 0 && branchLabel ? { label: branchLabel, labelX: Math.round((spineNode.x + spineNode.w + FC_SIDE_TRUNK_X) / 2), labelY: sy - 11 } : {}),
-          });
-        } else {
-          // Route cleanly via top bus above row so no line crosses col-1 card
-          const busY = card.y - 11;
-          const targetTopX = card.x + 28;
-          edges.push({
-            id: nextEdgeId('branch'),
-            fromId: spineNode.id,
-            toId: card.id,
-            kind: 'branch',
-            tone: 'default',
-            points: [
-              { x: spineNode.x + spineNode.w, y: sy },
-              { x: FC_SIDE_TRUNK_X, y: sy },
-              { x: FC_SIDE_TRUNK_X, y: busY },
-              { x: targetTopX, y: busY },
-              { x: targetTopX, y: card.y },
-            ],
-          });
-        }
+        if (!i) sideLink(root, card, label);
+        else sideLink(cards[i - (twoCols && i % 2 === 0 ? 2 : 1)]!, card, undefined, 'default', true);
       });
     };
 
@@ -769,7 +729,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
           y: bandY,
           w: FC_SPINE_W,
           h: FC_SPINE_H,
-          inspector: { flow, routerTurn: initialTurn, routerTool: startTool, session },
+          inspector: { flow, routerTurn: initialTurn, session },
         }, initialTurn.outputPreview);
         connectDown(prevSpine, initNode, '分析任务需求');
 
@@ -917,7 +877,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
               ...(task.jevQualityGates[0] ? { qualityGateIndex: task.jevQualityGates[0].index } : {}),
             }];
 
-        let pendingLoopSourceNode: FlowchartNode | undefined;
+
 
         phases.forEach((phase, pIdx) => {
           const bandY = curY;
@@ -966,30 +926,8 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
             workerNode,
             pIdx > 0 ? '🔁 continue_work 补充执行' : (task.jevRoute ? '启动 Worker 阶段 #1' : `${taskTag}启动 Worker`),
             pIdx > 0 ? 'warn' : 'default',
+            pIdx > 0 ? 'loopback' : 'spine',
           );
-
-          // Left-margin Loopback dashed arrow from previous Router evaluation node!
-          if (pendingLoopSourceNode) {
-            const sy = Math.round(pendingLoopSourceNode.y + pendingLoopSourceNode.h / 2);
-            const ty = Math.round(workerNode.y + workerNode.h / 2);
-            edges.push({
-              id: nextEdgeId('loopback'),
-              fromId: pendingLoopSourceNode.id,
-              toId: workerNode.id,
-              kind: 'loopback',
-              tone: 'warn',
-              points: [
-                { x: pendingLoopSourceNode.x, y: sy },
-                { x: FC_LOOP_X, y: sy },
-                { x: FC_LOOP_X, y: ty },
-                { x: workerNode.x, y: ty },
-              ],
-              label: '↺ 打回补查',
-              labelX: FC_LOOP_X + 18,
-              labelY: Math.round((sy + ty) / 2),
-            });
-            pendingLoopSourceNode = undefined;
-          }
 
           // Side grid for Worker execution steps in this phase
           const stepCards: FlowchartNode[] = visibleSteps.map((step, sIdx) => {
@@ -1159,7 +1097,7 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
               y: rBandY,
               w: FC_SPINE_W,
               h: FC_SPINE_H,
-              inspector: { flow, routerTurn: matchedReportTurn, routerTool: contTool, task, session },
+              inspector: { flow, routerTurn: matchedReportTurn, task, session },
             }, matchedReportTurn.outputPreview);
 
             connectDown(prevSpine, evalNode, nextEdgeFromQgLabel, nextEdgeFromQgTone);
@@ -1209,12 +1147,9 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
             if (sideCards.length === 2) emitSidePair(evalNode, sideCards[0]!, sideCards[1]!, '同步并打回');
             else if (sideCards.length === 1) emitSideGrid(evalNode, sideCards, false, '验收动作');
 
-            if (hasMorePhases) pendingLoopSourceNode = evalNode;
+
             prevSpine = evalNode;
             curY = rBandY + Math.max(FC_SPINE_H, sideCards.length ? FC_SIDE_H : 0) + advanceGap(hasMorePhases ? '准备补充指令' : undefined);
-          } else if (nextEdgeFromQgLabel && prevSpine) {
-            // Preserve loop origin when this quality-gate pass hands directly into the next phase
-            if (pIdx < phases.length - 1) pendingLoopSourceNode = prevSpine;
           }
         });
       }
@@ -1507,6 +1442,11 @@ function appendOverviewSessionLayout(state: OverviewLayoutState, session: Mindma
   const totalJev = session.jevCallCount;
 
   const addStage = (col: number, raw: Omit<FlowchartNode, 'x' | 'y' | 'w' | 'h' | 'searchText' | 'match'>, extra?: string) => {
+    const calls = raw.kind === 'router_turn' ? raw.inspector.routerTurn?.modelCalls : undefined;
+    if (calls?.length) {
+      const models = [...new Set(calls.map(c => c.model).filter(Boolean))].join(' / ');
+      if (models) raw.subtitle = models + ' · ' + raw.subtitle;
+    }
     const searchText = nodeSearchBlob(raw.badge, raw.title, raw.subtitle, `${session.title} ${extra ?? ''}`);
     const match = Boolean(needle) && searchText.includes(needle);
     const node: FlowchartNode = {

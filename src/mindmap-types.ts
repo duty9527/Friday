@@ -70,6 +70,7 @@ export interface MindmapRouterTurn {
   durationMs?: number;
   status: string;
   llmTurns: number;
+  modelCalls?: MindmapWorkerStep[];
   usage?: { input: number; output: number; cacheRead: number; reasoning: number; totalTokens: number };
   startSeq?: number;
   endSeq?: number;
@@ -143,6 +144,10 @@ export interface MindmapJevQualityGateItem {
 }
 
 export interface MindmapWorkerStep {
+  provider?: string;
+  model?: string;
+  requestSpanId?: string;
+  requestSeq?: number;
   id: string;
   kind: 'llm_turn' | 'tool_call' | 'ask_boss' | 'followup';
   at: number;
@@ -462,6 +467,7 @@ export interface FlowchartEdge {
   toId: string;
   kind: FlowchartEdgeKind;
   tone: FlowchartEdgeTone;
+  sibling?: boolean;
   points: Array<{ x: number; y: number }>;
   label?: string;
   labelX?: number;
