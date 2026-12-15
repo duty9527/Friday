@@ -29,7 +29,7 @@ const READ_ONLY_ACTIONS = new Set([
   'scan-lan',
 ]);
 
-const MUSIC_SILENT_ACTIONS = new Set(['resume', 'next', 'prev', 'volume', 'loop']);
+const MUSIC_SILENT_ACTIONS = new Set(['play', 'resume', 'next', 'prev', 'volume', 'loop']);
 const CONFIG_READ_ONLY_KEYS = new Set(['action', 'dryRun', 'live', 'refresh', 'verbose']);
 
 function sanitizeSpokenAck(raw: string): string | undefined {

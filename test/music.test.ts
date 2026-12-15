@@ -18,7 +18,7 @@ import {
   signMusicStreamToken,
   verifyMusicStreamToken,
 } from '../src/music-media.js';
-import { tryPluginVoiceFastpath } from '../src/plugin.js';
+import { listPluginsSync, tryPluginVoiceFastpath } from '../src/plugin.js';
 import { runAction, stopAllMusicWatchers } from '../plugins/music/index.mjs';
 import { parseMusicVoiceUtterance, handleMusicVoiceFastpath } from '../plugins/music/fastpath.mjs';
 import {
@@ -288,6 +288,7 @@ test('LX06 playback, queue, volume/loop/timer, stop fallback, and auto-advance w
     const deps = {
       watcherIntervalMs: 60,
       watcherFastIntervalMs: 60,
+      playConfirmIntervalMs: 10,
       ffmpegPath: 'ffmpeg',
       execFileFn: async (cmd: string, args: string[]) => {
         if (cmd.includes('ffmpeg')) {
@@ -300,6 +301,7 @@ test('LX06 playback, queue, volume/loop/timer, stop fallback, and auto-advance w
       },
       sshRunner: async (_target: unknown, remoteCmd: string) => {
         sshCalls.push(remoteCmd);
+        if (remoteCmd.includes('player_play_url')) lxStatusCode = 1;
         if (remoteCmd.includes('player_get_play_status')) {
           return { stdout: JSON.stringify({ code: 0, info: JSON.stringify({ status: lxStatusCode, volume: 48, loop_type: 0 }) }), stderr: '', code: 0 };
         }
@@ -318,7 +320,7 @@ test('LX06 playback, queue, volume/loop/timer, stop fallback, and auto-advance w
     assert.match(String(p1.data?.streamUrl), /^http:\/\/192\.168\.31\.124:3210\/media\/music\/[a-f0-9]+\.mp3\?exp=\d+&sig=[a-f0-9]{64}$/);
     assert.ok(sshCalls.some(c => c.includes('player_play_url')));
 
-    // Wait for watcher to observe status=1 (sawPlaying=true) then switch to status=0 -> auto-advances to 十年 (.ogg -> transcoded .mp3)
+    // Switch to status=0 after confirmed playback -> auto-advances to 十年 (.ogg -> transcoded .mp3)
     await delay(110);
     lxStatusCode = 0;
     await delay(140);
@@ -356,7 +358,7 @@ test('LX06 playback, queue, volume/loop/timer, stop fallback, and auto-advance w
   }
 });
 
-test('music watcher treats early status=0 on a known-duration track as stopped instead of advancing', async () => {
+test('music watcher treats LX06 idle status=3 mid-track as stopped instead of advancing', async () => {
   const { root, homeDir, musicDir } = makeTempWorkspace();
   try {
     writeFileSync(join(musicDir, '许嵩 - 大千世界.mp3'), Buffer.from('ID3daqianshijie'));
@@ -382,6 +384,7 @@ test('music watcher treats early status=0 on a known-duration track as stopped i
     const deps = {
       watcherIntervalMs: 50,
       watcherFastIntervalMs: 50,
+      playConfirmIntervalMs: 10,
       sshRunner: async (_target: unknown, remoteCmd: string) => {
         if (remoteCmd.includes('player_play_url')) {
           playUrlCalls += 1;
@@ -398,15 +401,112 @@ test('music watcher treats early status=0 on a known-duration track as stopped i
     assert.equal(playUrlCalls, 1);
 
     await delay(90);
-    lxStatusCode = 0;
+    lxStatusCode = 3;
     await delay(170);
 
     const dash = await runAction('dashboard', { live: false }, { homeDir, pluginDataDir }, deps);
-    assert.equal(playUrlCalls, 1, 'Watcher must NOT advance to next song on premature status=0 stop');
+    assert.equal(playUrlCalls, 1, 'Watcher must NOT advance to next song on premature idle');
     assert.equal(dash.data?.status, 'stopped');
     assert.equal(dash.data?.currentTrack?.title, '大千世界');
   } finally {
     stopAllMusicWatchers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('music.play waits for sustained LX06 playback before returning success or persisting playing', async () => {
+  const { root, homeDir, musicDir } = makeTempWorkspace();
+  const pluginDataDir = join(homeDir, 'plugins', 'music');
+  try {
+    writeFileSync(join(musicDir, '测试.mp3'), 'ID3mock');
+    await runAction('config', { musicDir, speakerSsh: 'lx06=root@192.0.2.102' }, { homeDir, pluginDataDir });
+    const state = () => JSON.parse(readFileSync(join(pluginDataDir, 'playback-state.json'), 'utf8'));
+    const rpc = (code: number, status?: number) => ({
+      stdout: JSON.stringify({ code, ...(status === undefined ? {} : { info: JSON.stringify({ status, volume: 41 }) }) }),
+      code: 0,
+      stderr: '',
+    });
+
+    let probes = 0;
+    const play = (ack: number, statuses: number[]) => runAction('play', {}, { homeDir, pluginDataDir }, {
+      disableWatcher: true,
+      playConfirmTimeoutMs: 150,
+      playConfirmIntervalMs: 10,
+      sshRunner: async (_target: unknown, cmd: string) => {
+        if (cmd.includes('player_play_url')) return rpc(ack);
+        assert.match(cmd, /player_get_play_status/);
+        if (statuses.length) assert.notEqual(state().status, 'playing', 'startup must not report playing before verification');
+        probes++;
+        return rpc(0, statuses.shift() ?? 3);
+      },
+    });
+
+    const refused = await play(7, []);
+    assert.equal(refused.ok, false);
+    assert.match(refused.message ?? '', /返回码 7/);
+    assert.equal(probes, 0, 'ubus refusal must fail even with SSH exit 0');
+
+    const interrupted = await play(0, [1, 3]);
+    assert.equal(interrupted.ok, false);
+    assert.match(interrupted.message ?? '', /未确认开始播放/);
+    assert.equal(state().status, 'stopped');
+    assert.equal(state().startedAtMs, null);
+    assert.equal(state().playEpoch, 0);
+
+    probes = 0;
+    const played = await play(0, [3, 1, 1]);
+    assert.equal(played.ok, true);
+    assert.equal(probes, 3);
+    assert.equal(state().sawPlaying, true);
+    assert.equal(state().playEpoch, 1);
+    assert.equal(state().volume, 41);
+  } finally {
+    stopAllMusicWatchers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cancelling a music request during transcode never sends a delayed play command', async () => {
+  const { root, homeDir, musicDir } = makeTempWorkspace();
+  const pluginDataDir = join(homeDir, 'plugins', 'music');
+  const controller = new AbortController();
+  try {
+    writeFileSync(join(musicDir, '测试.flac'), 'fLaCmock');
+    await runAction('config', { musicDir, speakerSsh: 'lx06=root@192.0.2.102' }, { homeDir, pluginDataDir });
+    let sshCalls = 0;
+    let transcoded = false;
+    const result = await runAction('play', {}, { homeDir, pluginDataDir, signal: controller.signal }, {
+      ffmpegPath: 'ffmpeg',
+      execFileFn: async (binary: string, args: string[], options: { signal?: AbortSignal }) => {
+        if (!binary.includes('ffmpeg')) return { stdout: '{}', stderr: '' };
+        assert.equal(options.signal, controller.signal);
+        transcoded = true;
+        controller.abort();
+        writeFileSync(args.at(-1)!, Buffer.alloc(200));
+        return { stdout: '', stderr: '' };
+      },
+      sshRunner: async () => {
+        sshCalls++;
+        return { stdout: '{"code":0}', stderr: '', code: 0 };
+      },
+    });
+    assert.equal(transcoded, true);
+    assert.equal(result.ok, false);
+    assert.equal(sshCalls, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('music manifest exposes voiceFastpathTimeoutMs and per-action timeouts via listPluginsSync', () => {
+  const { root, homeDir } = makeTempWorkspace();
+  try {
+    const manifest = listPluginsSync(homeDir).find(p => p.name === 'music');
+    assert.ok(manifest, 'music plugin manifest must be discovered');
+    assert.equal(manifest.voiceFastpathTimeoutMs, 30_000);
+    assert.equal(manifest.actionTimeouts?.play, 45_000);
+    assert.equal(manifest.actionTimeouts?.download, 180_000);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -1134,7 +1234,7 @@ if renderer.cairo is not None:
     surf = renderer.cairo.ImageSurface(renderer.cairo.FORMAT_RGB16_565, 800, 1280)
     ctx = renderer.cairo.Context(surf)
     for ws, hs, w, h in ((1, 1, 356.0, 220.0), (2, 1, 728.0, 220.0), (1, 2, 356.0, 456.0), (2, 2, 728.0, 456.0)):
-        card = PlacedCard(card_id=f"m-{ws}x{hs}", kind="music", x=36.0, y=560.0, w=w, h=h, w_span=ws, h_span=hs, title="音乐播放")
+        card = PlacedCard(card_id=f"m-{ws}x{hs}", kind="music", col=0, row=0, w_span=ws, h_span=hs, configured_size=f"{ws}x{hs}", effective_size=f"{ws}x{hs}", x=36.0, y=560.0, w=w, h=h, title="音乐播放")
         fr._card_music(ctx, card, data)
 print("CS80_MUSIC_OK")
 `;

@@ -948,13 +948,14 @@ export async function ensurePlayableFile(track, pluginDataDir, deps = {}) {
     }
   }
 
+  deps.signal?.throwIfAborted();
   const execFn = deps.execFileFn ?? ((cmd, args, opts) => execFileAsync(cmd, args, opts));
   const ffmpegBin = deps.ffmpegPath || (existsSync('/usr/bin/ffmpeg') ? '/usr/bin/ffmpeg' : 'ffmpeg');
   const tmpPath = join(cacheDir, `.tmp-${track.id}-${process.pid}.mp3`);
   try {
     await execFn(
       ffmpegBin,
-      ['-y', '-v', 'error', '-i', track.filePath, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', tmpPath],
+      ['-y', '-v', 'error', '-i', track.filePath, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', '-compression_level', '7', tmpPath],
       { encoding: 'utf8', timeout: 120_000, ...(deps.signal ? { signal: deps.signal } : {}) },
     );
     renameSync(tmpPath, outPath);

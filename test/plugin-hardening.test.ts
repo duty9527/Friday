@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { listPluginsSync, listPluginViews, runPlugin } from '../src/plugin.js';
+import { listPluginsSync, listPluginViews, runPlugin, tryPluginVoiceFastpath } from '../src/plugin.js';
 import { runAction as runHealthScaleAction } from '../plugins/health-scale/index.mjs';
 import { runAction as runLaifenAction } from '../plugins/laifen/index.mjs';
 import { runAction as runFundTrackerAction } from '../plugins/fund-tracker/index.mjs';
@@ -250,5 +250,66 @@ test('miot defaultFetchHubRawRows extracts hub DBs inside private 0o700 <homeDir
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(fixtureSrc, { recursive: true, force: true });
+  }
+});
+
+test('runPlugin and tryPluginVoiceFastpath honor manifest actionTimeouts and voiceFastpathTimeoutMs unless explicitly overridden', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'friday-plugin-timeout-'));
+  try {
+    const pluginDir = join(home, 'plugins', 'slow-probe');
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(pluginDir, 'plugin.json'), JSON.stringify({
+      name: 'slow-probe',
+      entry: 'index.mjs',
+      runtime: 'in-process',
+      voiceFastpath: true,
+      voiceFastpathTimeoutMs: 1200,
+      actionTimeouts: { slow: 1500 },
+      actions: ['slow', 'fast'],
+    }));
+    writeFileSync(join(pluginDir, 'index.mjs'), `
+      export async function runAction(action, _args, context) {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 250);
+          context.signal?.addEventListener('abort', () => { clearTimeout(t); reject(context.signal.reason || new Error('aborted')); }, { once: true });
+        });
+        return { ok: true, notify: false, message: action };
+      }
+      export async function handleVoiceFastpath(_req, context) {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 200);
+          context.signal?.addEventListener('abort', () => { clearTimeout(t); reject(context.signal.reason || new Error('aborted')); }, { once: true });
+        });
+        return { handled: true, plugin: 'slow-probe', action: 'fast', ok: true, speech: 'ok' };
+      }
+    `);
+
+    const slowRes = await runPlugin(home, 'slow-probe', 'slow', {});
+    assert.equal(slowRes.ok, true);
+    assert.equal(slowRes.message, 'slow');
+
+    await assert.rejects(
+      runPlugin(home, 'slow-probe', 'slow', {}, 80),
+      /timed out after 80ms/,
+    );
+
+    const fpRes = await tryPluginVoiceFastpath(home, {
+      text: 'test',
+      channelId: 'xiaoai-lx06',
+      platform: 'xiaoai',
+      targetId: 'lx06',
+    });
+    assert.equal(fpRes?.handled, true);
+    assert.equal(fpRes?.ok, true);
+
+    const fpTimedOut = await tryPluginVoiceFastpath(home, {
+      text: 'test',
+      channelId: 'xiaoai-lx06',
+      platform: 'xiaoai',
+      targetId: 'lx06',
+    }, { timeoutMs: 60 });
+    assert.equal(fpTimedOut, undefined);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

@@ -609,7 +609,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     }
     const targetId = route.conversationId ?? route.senderId;
     if (!targetId) return;
-    if (this.activeLiveCalls.has(`${channelId}:${targetId}`)) {
+    if (this.activeLiveCalls.has(`${channelId}:${targetId}`) || msg.suppressXiaoaiSpeech) {
       return;
     }
     this.enqueueTargetTask(channelId, targetId, async ({ channel, sshTarget }) => {

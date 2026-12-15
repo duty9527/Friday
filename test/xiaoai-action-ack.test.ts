@@ -7,7 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { handleAppleVoiceFastpath } from '../plugins/apple-devices/fastpath.mjs';
 import { handleMiotVoiceFastpath } from '../plugins/miot/fastpath.mjs';
 import { handleTvIrVoiceFastpath } from '../plugins/tv-ir/voice-fastpath.mjs';
-import { offlineFactory } from '../src/agent.js';
+import { offlineFactory, type AgentFactory } from '../src/agent.js';
+import { runAction as runMusicAction, stopAllMusicWatchers } from '../plugins/music/index.mjs';
 import { Coordinator } from '../src/coordinator.js';
 import { createRouterTools, createRouterTurnScope } from '../src/orchestrator/router-tools.js';
 import { resolvePluginDataDir } from '../src/paths.js';
@@ -33,6 +34,7 @@ test('1. action-ack classifies device-control/write vs read-only fast queries an
   assert.equal(shouldEmitVoiceActionAck('health-scale', 'measure-start', {}), false);
   assert.equal(shouldEmitVoiceActionAck('laifen', 'monitor-start', {}), false);
   assert.equal(shouldEmitVoiceActionAck('music', 'next', {}), false);
+  assert.equal(resolveVoiceActionAckText('music', 'play', {}, '好的，开始播放音乐。'), undefined);
   assert.equal(shouldEmitVoiceActionAck('miot', 'say', { text: '测试' }), false);
   assert.equal(resolveVoiceActionAckText('miot', 'get', {}, '好的，查询中'), undefined);
 
@@ -326,6 +328,89 @@ test('4. Router run_plugin emits pre-action ack once per xiaoai turn for control
     assert.equal(emitted.length, 1);
   } finally {
     await coordinator.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('XiaoAI Router playback keeps success in history without TTS and still speaks a failure', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-music-speech-'));
+  const originalPath = process.env.PATH ?? '';
+  const bin = join(home, 'bin');
+  const musicDir = join(home, 'tracks');
+  const refusal = join(home, 'reject-play');
+  const factory: AgentFactory = {
+    mode: 'real',
+    nativeTools: true,
+    async create(role, id, tools) {
+      if (role !== 'router') return offlineFactory().create(role, id, tools);
+      return {
+        close() {},
+        async prompt() {
+          const output = await tools.find(t => t.name === 'run_plugin')!.execute(JSON.stringify({
+            action: 'run', plugin: 'music', pluginAction: 'play', ack: '好的，开始播放音乐。',
+          }));
+          const result = JSON.parse(output) as { ok: boolean };
+          return result.ok ? '音乐已经开始。[[END]]' : '音乐没能开始。[[END]]';
+        },
+      };
+    },
+  };
+  const coordinator = new Coordinator(home, factory, { skipExecutor: true });
+  try {
+    await coordinator.ready();
+    await mkdir(bin);
+    await mkdir(musicDir);
+    await writeFile(join(musicDir, '测试.mp3'), 'ID3mock');
+    await writeFile(join(bin, 'ssh'), `#!/bin/sh
+case "$*" in
+  *player_get_play_status*) echo '{"code":0,"info":{"status":1,"volume":41}}' ;;
+  *player_play_url*) if [ -f '${refusal}' ]; then echo '{"code":7}'; else echo '{"code":0}'; fi ;;
+  *) echo '{"code":0}' ;;
+esac
+`, { mode: 0o700 });
+    process.env.PATH = `${bin}:${originalPath}`;
+    await runMusicAction('config', { musicDir, speakerSsh: 'lx06=root@192.0.2.102' }, { homeDir: home });
+
+    const spoken: string[] = [];
+    coordinator.im.xiaoaiDeps = {
+      sshRunner: async (_target, cmd) => {
+        if (cmd.includes('text_to_speech')) spoken.push(cmd);
+        return { stdout: '{"code":0}', stderr: '', code: 0 };
+      },
+    };
+    coordinator.im.saveChannel({
+      id: 'xiaoai-lx06', platform: 'xiaoai', name: '测试小爱',
+      apiBase: 'ssh://lx06=root@192.0.2.102', defaultTarget: 'lx06', enabled: true,
+    });
+    coordinator.im.start();
+    const send = (id: string) => coordinator.im.ingestMessage({
+      channelId: 'xiaoai-lx06', externalId: id, senderId: 'lx06', target: 'lx06',
+      text: '播放音乐。', explicitWake: false,
+    });
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 250; i++) {
+        if (check()) return;
+        await delay(20);
+      }
+      assert.fail('timed out waiting for XiaoAI reply');
+    };
+    const reply = (text: string) => coordinator.store.conversation.history().items.find(
+      msg => msg.role === 'assistant' && msg.status === 'completed' && msg.text.includes(text),
+    );
+
+    assert.equal((await send('music-ok')).action, 'routed_to_chat');
+    await until(() => Boolean(reply('音乐已经开始')));
+    assert.equal(reply('音乐已经开始')?.suppressXiaoaiSpeech, true);
+
+    await writeFile(refusal, '1');
+    assert.equal((await send('music-refused')).action, 'routed_to_chat');
+    await until(() => spoken.some(cmd => cmd.includes('音乐没能开始')));
+    assert.equal(reply('音乐没能开始')?.suppressXiaoaiSpeech, undefined);
+    assert.equal(spoken.length, 1, 'neither the successful reply nor either pre-ack should be spoken');
+  } finally {
+    stopAllMusicWatchers();
+    await coordinator.close();
+    process.env.PATH = originalPath;
     await rm(home, { recursive: true, force: true });
   }
 });

@@ -247,6 +247,8 @@ export interface AttachmentView {
 }
 export interface ChatMessage {
   attachments?: AttachmentView[];
+  /** Keep this reply in history without interrupting playback on the XiaoAI speaker. */
+  suppressXiaoaiSpeech?: boolean;
   origin?: MessageOrigin;
   sessionId?: string;
   sessionLink?: SessionTurnLink;

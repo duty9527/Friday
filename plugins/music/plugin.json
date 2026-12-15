@@ -5,6 +5,15 @@
   "entry": "index.mjs",
   "runtime": "in-process",
   "voiceFastpath": true,
+  "voiceFastpathTimeoutMs": 30000,
+  "actionTimeouts": {
+    "play": 45000,
+    "next": 45000,
+    "prev": 45000,
+    "resume": 45000,
+    "scan": 120000,
+    "download": 180000
+  },
   "promptHint": "本地音乐库、小爱音箱LX06语音/控制台点歌播控（播放/暂停/切歌/音量/循环/睡眠定时）、歌单队列、按歌名或链接搜索下载音频到本地曲库（搜歌先用 search-online 或直接 download）。",
   "actions": [
     "dashboard",

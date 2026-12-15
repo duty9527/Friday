@@ -1246,6 +1246,7 @@ export class Coordinator {
                   text: this.publicText(result),
                   status: 'completed',
                   ...(context.deliveryOrigin ? { origin: context.deliveryOrigin } : {}),
+                  ...(turn.xiaoaiMusicPlaybackStarted ? { suppressXiaoaiSpeech: true } : {}),
                 });
                 if (!chat.get(message.id).routing?.actions.length) {
                   chat.routeAction(message.id, { id: randomUUID(), kind: 'reply', status: 'accepted', at: Date.now() });

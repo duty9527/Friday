@@ -90,6 +90,7 @@ export interface RouterTurnScope {
   reportTurnSentFile: boolean;
   reportTurnSavedMemory: boolean;
   voiceAckEmitted?: boolean;
+  xiaoaiMusicPlaybackStarted?: boolean;
 }
 
 export function createRouterTurnScope(init?: Partial<RouterTurnScope>): RouterTurnScope {
@@ -1312,7 +1313,7 @@ export function createRouterTools(
         ?? turn?.chatContext?.controller.signal
         ?? turn?.reportChatContext?.controller.signal;
       const currentOrigin = turn?.chatContext?.deliveryOrigin ?? turn?.chatContext?.message.origin;
-      if (currentOrigin?.channel === 'xiaoai' && turn && !turn.voiceAckEmitted) {
+      if (currentOrigin?.channel === 'xiaoai' && turn && !turn.voiceAckEmitted && !turn.xiaoaiMusicPlaybackStarted) {
         const customAck = args.ack === undefined ? undefined : text(args.ack, 'ack', 80);
         const ackText = resolveVoiceActionAckText(pluginName, subAction, pluginArgs, customAck);
         if (ackText && host.emitVoiceActionAck?.(currentOrigin, ackText)) {
@@ -1323,6 +1324,19 @@ export function createRouterTools(
         signal,
         ...(allowedPlugins ? { allowedPlugins } : {}),
       });
+      if (currentOrigin?.channel === 'xiaoai' && turn && pluginName === 'music') {
+        const action = subAction.trim().toLowerCase();
+        const resultData = result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+          ? (result.data as Record<string, unknown>)
+          : undefined;
+        if (action === 'play' || action === 'resume' || action === 'next' || action === 'prev') {
+          turn.xiaoaiMusicPlaybackStarted = result.ok && resultData?.status === 'playing';
+        } else if (action === 'download' && result.ok && resultData?.played === true) {
+          turn.xiaoaiMusicPlaybackStarted = true;
+        } else if ((action === 'stop' || action === 'pause') && result.ok) {
+          turn.xiaoaiMusicPlaybackStarted = false;
+        }
+      }
       return JSON.stringify(compactPluginResultForRouter(result, subAction, pluginArgs));
     },
   }, {

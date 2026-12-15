@@ -196,7 +196,7 @@ test('recovery marks an unfinished native operation unknown even when its task w
 
 
 test('native shell distinguishes explicit exit 255, signal termination, host abort, default timeout, and lingering stdio pipes', async () => {
-  assert.equal(DEFAULT_NATIVE_COMMAND_TIMEOUT_SEC, 180);
+  assert.equal(DEFAULT_NATIVE_COMMAND_TIMEOUT_SEC, 300);
   const shell = nativeShellOperations();
   const settings = { onData: () => {}, env: { PATH: process.env.PATH } };
   assert.deepEqual(await shell.exec('exit 255', process.cwd(), settings), { exitCode: 255 });

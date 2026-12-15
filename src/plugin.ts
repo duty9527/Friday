@@ -24,6 +24,8 @@ export interface PluginManifest extends PluginView {
   platforms?: string[];
   runtime: PluginRuntimeMode;
   voiceFastpath: boolean;
+  voiceFastpathTimeoutMs?: number;
+  actionTimeouts?: Record<string, number>;
   isBuiltin?: boolean;
 }
 
@@ -79,6 +81,33 @@ export interface VoiceFastpathResult {
   sessionState?: Record<string, unknown>;
   clearSessionState?: boolean;
   data?: unknown;
+}
+
+const DEFAULT_PLUGIN_ACTION_TIMEOUT_MS = 30_000;
+const DEFAULT_VOICE_FASTPATH_TIMEOUT_MS = 10_000;
+
+function parseBoundedTimeoutMs(raw: unknown, minMs: number, maxMs: number): number | undefined {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.max(minMs, Math.min(maxMs, Math.round(n)));
+}
+
+function parseActionTimeouts(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = k.trim().toLowerCase();
+    const parsed = parseBoundedTimeoutMs(v, 1_000, 300_000);
+    if (cleanKey && parsed !== undefined) {
+      out[cleanKey] = parsed;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function resolvePluginActionTimeoutMs(manifest: Pick<PluginManifest, 'actionTimeouts'>, action: string): number {
+  const key = action.trim().toLowerCase();
+  return manifest.actionTimeouts?.[key] ?? DEFAULT_PLUGIN_ACTION_TIMEOUT_MS;
 }
 
 const VALID_PLUGIN_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -271,6 +300,8 @@ function loadCachedPluginManifest(
   const staticEnabled = raw.enabled !== false;
   const runtime = resolveRuntimeMode(pluginName, entryPath, raw.runtime);
   const voiceFastpath = raw.voiceFastpath === true;
+  const voiceFastpathTimeoutMs = parseBoundedTimeoutMs(raw.voiceFastpathTimeoutMs, 1_000, 60_000);
+  const actionTimeouts = parseActionTimeouts(raw.actionTimeouts);
 
   const base: CachedManifestBase = {
     name: pluginName,
@@ -284,6 +315,8 @@ function loadCachedPluginManifest(
     runtime,
     ...(promptHint ? { promptHint } : {}),
     voiceFastpath,
+    ...(voiceFastpathTimeoutMs !== undefined ? { voiceFastpathTimeoutMs } : {}),
+    ...(actionTimeouts ? { actionTimeouts } : {}),
     isBuiltin,
     actions,
     actionSpecs,
@@ -615,10 +648,11 @@ export async function runPluginInProcess(
   name: string,
   action = 'status',
   args: Record<string, unknown> = {},
-  timeoutMs = 30_000,
+  timeoutMs?: number,
   options?: PluginRunOptions,
 ): Promise<PluginRunResult> {
   const { resolvedHome, cleanName, manifest } = findPluginManifest(home, name);
+  const effectiveTimeoutMs = timeoutMs ?? resolvePluginActionTimeoutMs(manifest, action);
   const allowedPlugins = normalizeAllowedPlugins(options?.allowedPlugins);
   assertPluginAllowedAndEnabled(cleanName, manifest, allowedPlugins);
   const callDepth = options?.callDepth ?? 0;
@@ -636,13 +670,13 @@ export async function runPluginInProcess(
   }
 
   const rawResult = await runWithAbortTimeout(
-    timeoutMs,
-    `Plugin "${cleanName}" action "${action}" timed out after ${timeoutMs}ms`,
+    effectiveTimeoutMs,
+    `Plugin "${cleanName}" action "${action}" timed out after ${effectiveTimeoutMs}ms`,
     options?.signal,
     signal => runner(
       action,
       args,
-      buildInProcessContext(resolvedHome, pluginDataDir, signal, timeoutMs, manifest, {
+      buildInProcessContext(resolvedHome, pluginDataDir, signal, effectiveTimeoutMs, manifest, {
         ...(allowedPlugins ? { allowedPlugins } : {}),
         callDepth,
       }),
@@ -656,10 +690,11 @@ export async function runPlugin(
   name: string,
   action = 'status',
   args: Record<string, unknown> = {},
-  timeoutMs = 30_000,
+  timeoutMs?: number,
   options?: PluginRunOptions,
 ): Promise<PluginRunResult> {
   const { resolvedHome, cleanName, manifest } = findPluginManifest(home, name);
+  const effectiveTimeoutMs = timeoutMs ?? resolvePluginActionTimeoutMs(manifest, action);
   const allowedPlugins = normalizeAllowedPlugins(options?.allowedPlugins);
   assertPluginAllowedAndEnabled(cleanName, manifest, allowedPlugins);
   const callDepth = options?.callDepth ?? 0;
@@ -701,7 +736,7 @@ export async function runPlugin(
   if (manifest.runtime === 'in-process') {
     let ok = false;
     try {
-      const res = await runPluginInProcess(resolvedHome, cleanName, action, args, timeoutMs, {
+      const res = await runPluginInProcess(resolvedHome, cleanName, action, args, effectiveTimeoutMs, {
         ...options,
         ...(allowedPlugins ? { allowedPlugins } : {}),
         callDepth,
@@ -724,7 +759,7 @@ export async function runPlugin(
       [manifest.entryPath, action, JSON.stringify(args)],
       {
         cwd: manifest.dir,
-        timeout: timeoutMs,
+        timeout: effectiveTimeoutMs,
         maxBuffer: 4 * 1024 * 1024,
         env: buildPluginEnv(resolvedHome, pluginDataDir),
         ...(options?.signal ? { signal: options.signal } : {}),
@@ -802,7 +837,6 @@ export async function tryPluginVoiceFastpath(
   },
 ): Promise<VoiceFastpathResult | undefined> {
   const resolvedHome = resolveFridayHome(homeDir);
-  const timeoutMs = options?.timeoutMs ?? 10_000;
   let ackSent = false;
   const emitAck = options?.onAck
     ? (ackText: string) => {
@@ -832,13 +866,14 @@ export async function tryPluginVoiceFastpath(
       if (typeof mod.handleVoiceFastpath !== 'function') continue;
       const pluginDataDir = resolvePluginDataDir(resolvedHome, manifest.name);
       await mkdir(pluginDataDir, { recursive: true, mode: 0o700 });
+      const pluginTimeoutMs = options?.timeoutMs ?? manifest.voiceFastpathTimeoutMs ?? DEFAULT_VOICE_FASTPATH_TIMEOUT_MS;
       const result = await runWithAbortTimeout(
-        timeoutMs,
-        `Plugin "${manifest.name}" voice fastpath timed out after ${timeoutMs}ms`,
+        pluginTimeoutMs,
+        `Plugin "${manifest.name}" voice fastpath timed out after ${pluginTimeoutMs}ms`,
         options?.signal,
         signal => mod.handleVoiceFastpath!(
           request,
-          buildInProcessContext(resolvedHome, pluginDataDir, signal, timeoutMs, manifest, {
+          buildInProcessContext(resolvedHome, pluginDataDir, signal, pluginTimeoutMs, manifest, {
             ...(effectiveAllowed ? { allowedPlugins: effectiveAllowed } : {}),
             callDepth: 0,
             ...(emitAck ? { emitAck } : {}),

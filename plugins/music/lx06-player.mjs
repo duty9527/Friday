@@ -1,4 +1,6 @@
 import { resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   discoverOptionalXiaoaiSshFromSqlite,
   execSshText,
@@ -62,9 +64,9 @@ export function parseLx06PlayStatus(stdout) {
   if (!info || typeof info !== 'object') {
     info = outer;
   }
-  const stRaw = Number(info?.status);
-  const volRaw = Number(info?.volume);
-  const loopRaw = Number(info?.loop_type);
+  const stRaw = Number(info?.status ?? NaN);
+  const volRaw = Number(info?.volume ?? NaN);
+  const loopRaw = Number(info?.loop_type ?? NaN);
   return {
     status: Number.isInteger(stRaw) ? stRaw : null,
     volume: Number.isFinite(volRaw) ? Math.max(0, Math.min(100, Math.round(volRaw))) : null,
@@ -80,6 +82,7 @@ export function parseLx06PlayStatus(stdout) {
  * @returns {Promise<import('../_shared/types.d.ts').SshExecResult>}
  */
 async function runLx06Cmd(target, remoteCmd, deps = {}) {
+  deps.signal?.throwIfAborted();
   const runner = deps.sshRunner ?? ((t, cmd, opts) => execSshText(t, cmd, opts));
   return runner(target, remoteCmd, {
     timeoutMs: deps.timeoutMs ?? 8000,
@@ -102,7 +105,26 @@ export async function getLx06PlayStatus(target, deps = {}) {
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || `查询小爱播放状态失败 (exit=${res.code})`);
   }
-  return parseLx06PlayStatus(res.stdout);
+  assertUbusResult(res.stdout, '查询小爱播放状态');
+  const state = parseLx06PlayStatus(res.stdout);
+  if (state.status === null) throw new Error('小爱播放状态响应无效');
+  return state;
+}
+
+/**
+ * @param {string} stdout
+ * @param {string} action
+ */
+function assertUbusResult(stdout, action) {
+  let response;
+  try {
+    response = JSON.parse(stdout);
+  } catch {
+    return;
+  }
+  if (response?.code != null && Number(response.code) !== 0) {
+    throw new Error(`${action}失败（LX06 返回码 ${Number(response.code) || '无效'}）`);
+  }
 }
 
 /**
@@ -121,7 +143,42 @@ export async function lx06PlayUrl(target, streamUrl, deps = {}) {
   if (res.code !== 0) {
     throw new Error(res.stderr.trim() || `推送音乐到小爱失败 (exit=${res.code})`);
   }
+  assertUbusResult(res.stdout, '推送音乐到小爱');
   return res;
+}
+
+/**
+ * Wait until LX06 reports two consecutive playing samples separated in time so a
+ * transient status=1 or immediate TTS preemption is not mistaken for playback.
+ * @param {import('../_shared/types.d.ts').SshTarget} target
+ * @param {{ sshRunner?: SshExecFn; homeDir?: string; signal?: AbortSignal; playConfirmTimeoutMs?: number; playConfirmIntervalMs?: number }} [deps]
+ */
+export async function confirmLx06Playback(target, deps = {}) {
+  const deadline = performance.now() + (deps.playConfirmTimeoutMs ?? 6000);
+  const intervalMs = deps.playConfirmIntervalMs ?? 650;
+  let consecutivePlaying = 0;
+  let lastStatus = '无有效响应';
+  while (performance.now() < deadline) {
+    deps.signal?.throwIfAborted();
+    try {
+      const state = await getLx06PlayStatus(target, {
+        ...deps,
+        timeoutMs: Math.min(2500, Math.max(1, Math.ceil(deadline - performance.now()))),
+      });
+      deps.signal?.throwIfAborted();
+      lastStatus = String(state.status);
+      consecutivePlaying = state.status === 1 ? consecutivePlaying + 1 : 0;
+      if (consecutivePlaying >= 2 && performance.now() < deadline) return state;
+    } catch {
+      deps.signal?.throwIfAborted();
+      consecutivePlaying = 0;
+      lastStatus = '查询失败';
+    }
+    const remainingMs = deadline - performance.now();
+    if (remainingMs <= 0) break;
+    await delay(Math.min(intervalMs, remainingMs), undefined, { signal: deps.signal });
+  }
+  throw new Error(`小爱音箱未确认开始播放（最后状态：${lastStatus}）`);
 }
 
 /**

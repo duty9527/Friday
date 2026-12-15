@@ -5,7 +5,7 @@ export class NativeCommandInterrupted extends Error {}
 export class NativeCommandTimeoutError extends Error {}
 export class NativeCommandSignalError extends Error {}
 
-export const DEFAULT_NATIVE_COMMAND_TIMEOUT_SEC = 180;
+export const DEFAULT_NATIVE_COMMAND_TIMEOUT_SEC = 300;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface NativeShellOptions {

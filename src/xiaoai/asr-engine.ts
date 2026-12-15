@@ -10,7 +10,7 @@ import { stripLeadingAsrControlTags } from './utterance-utils.js';
 
 export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 export const DEFAULT_GEMINI_LIVE_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe-live';
-export const DEFAULT_GEMINI_TRANSCRIBE_TIMEOUT_MS = 6_500;
+export const DEFAULT_GEMINI_TRANSCRIBE_TIMEOUT_MS = 9_000;
 export const DEFAULT_GEMINI_LIVE_FINISH_TIMEOUT_MS = 1_800;
 const HOTWORD_CACHE_TTL_MS = 60_000;
 const DEFAULT_MAX_HOTWORDS = 100;

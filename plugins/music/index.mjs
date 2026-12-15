@@ -40,6 +40,7 @@ import {
   searchLocalTracks,
 } from './library.mjs';
 import {
+  confirmLx06Playback,
   getLx06PlayStatus,
   lx06PlayOperation,
   lx06PlayUrl,
@@ -352,6 +353,8 @@ function asWatcherMs(raw, fallback) {
  */
 function startPlaybackWatcher(pluginDataDir, homeDir, configPath, epoch, deps = {}) {
   if (deps.disableWatcher === true) return;
+  // Watcher belongs to the playback epoch, not the triggering request's timeout signal.
+  deps = { ...deps, signal: undefined };
   const intervalMs = asWatcherMs(deps.watcherIntervalMs, 3500);
   const fastIntervalMs = asWatcherMs(deps.watcherFastIntervalMs, 1800);
   startMusicWatcher({
@@ -420,7 +423,7 @@ function startPlaybackWatcher(pluginDataDir, homeDir, configPath, epoch, deps = 
           return false;
         }
 
-        if (lx.status === 0) {
+        if (lx.status === 0 || lx.status === 3) {
           curState.stoppedPolls += 1;
           const elapsedMs = curState.startedAtMs ? Date.now() - curState.startedAtMs : 0;
           const curLib = loadLibrary(pluginDataDir);
@@ -500,7 +503,22 @@ async function playQueueAtIndex(pluginDataDir, homeDir, configPath, index, deps 
   const baseUrl = resolveStreamBaseUrl(config.streamBaseUrl, asEnvRecord(deps.env));
   const fullStreamUrl = `${baseUrl}${relStreamUrl}`;
 
-  await lx06PlayUrl(speaker.target, fullStreamUrl, { ...deps, homeDir });
+  const speakerDeps = { ...deps, homeDir };
+  /** @type {AbortSignal | undefined} */ (deps.signal)?.throwIfAborted();
+  await lx06PlayUrl(speaker.target, fullStreamUrl, speakerDeps);
+
+  let live;
+  try {
+    live = await confirmLx06Playback(speaker.target, speakerDeps);
+  } catch (err) {
+    stopMusicWatcher(pluginDataDir);
+    state.status = 'stopped';
+    state.startedAtMs = null;
+    state.positionSec = 0;
+    state.sawPlaying = false;
+    savePlaybackState(pluginDataDir, state);
+    throw err;
+  }
 
   const nextEpoch = state.playEpoch + 1;
   state.status = 'playing';
@@ -509,7 +527,8 @@ async function playQueueAtIndex(pluginDataDir, homeDir, configPath, index, deps 
   state.startedAtMs = Date.now();
   state.positionSec = 0;
   state.playEpoch = nextEpoch;
-  state.sawPlaying = false;
+  state.sawPlaying = true;
+  if (live.volume !== null) state.volume = live.volume;
   state.consecutivePollErrors = 0;
   state.stoppedPolls = 0;
   savePlaybackState(pluginDataDir, state);
@@ -592,7 +611,7 @@ async function buildDashboard(pluginDataDir, homeDir, configPath, options = {}, 
         state.positionSec = computePositionSec(state);
         state.startedAtMs = null;
         state.status = 'paused';
-      } else if (speakerLive.status === 0 && state.status === 'playing') {
+      } else if ((speakerLive.status === 0 || speakerLive.status === 3) && state.status === 'playing') {
         state.status = 'stopped';
         state.startedAtMs = null;
       }
@@ -657,6 +676,7 @@ async function buildDashboard(pluginDataDir, homeDir, configPath, options = {}, 
 export async function runAction(action, args = {}, context = {}, deps = {}) {
   const cleanAction = String(action ?? 'dashboard').trim().toLowerCase() || 'dashboard';
   const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  deps = { ...deps, signal: deps.signal ?? context.signal };
   const paths = resolvePluginPaths('music', context);
   const homeDir = paths.homeDir;
   const pluginDataDir = paths.pluginDataDir;
@@ -665,7 +685,8 @@ export async function runAction(action, args = {}, context = {}, deps = {}) {
 
   if (cleanAction === 'dashboard' || cleanAction === 'status') {
     const live = cleanAction === 'status' ? safeArgs.live !== false : Boolean(safeArgs.live);
-    const data = await buildDashboard(pluginDataDir, homeDir, configPath, { live }, deps);
+    const load = () => buildDashboard(pluginDataDir, homeDir, configPath, { live }, deps);
+    const data = await (live ? withFileLock(join(pluginDataDir, 'playback-state.json'), load) : load());
     const cur = data.currentTrack;
     const msg = cur && (data.status === 'playing' || data.status === 'paused')
       ? `${data.status === 'paused' ? '已暂停' : '正在播放'}《${cur.title}》${cur.artist ? ` - ${cur.artist}` : ''} · 音量 ${data.volume}% · ${data.loopLabel}`
@@ -725,6 +746,7 @@ export async function runAction(action, args = {}, context = {}, deps = {}) {
 
   if (cleanAction === 'play') {
     return withFileLock(join(pluginDataDir, 'playback-state.json'), async () => {
+      /** @type {AbortSignal | undefined} */ (deps.signal)?.throwIfAborted();
       const config = loadEffectiveConfig(configPath, homeDir);
       let lib = loadLibrary(pluginDataDir);
       if (lib.tracks.length === 0 && existsSync(config.musicDir)) {
@@ -802,6 +824,9 @@ export async function runAction(action, args = {}, context = {}, deps = {}) {
       savePlaybackState(pluginDataDir, state);
       try {
         const played = await playQueueAtIndex(pluginDataDir, homeDir, configPath, chosenIndex, deps);
+        if (played.ended) {
+          return { ok: false, notify: true, title: '播放失败', message: '队列中没有可播放的曲目' };
+        }
         return {
           ok: true,
           notify: true,
@@ -840,6 +865,7 @@ export async function runAction(action, args = {}, context = {}, deps = {}) {
 
   if (cleanAction === 'resume') {
     return withFileLock(join(pluginDataDir, 'playback-state.json'), async () => {
+      /** @type {AbortSignal | undefined} */ (deps.signal)?.throwIfAborted();
       const config = loadEffectiveConfig(configPath, homeDir);
       const speaker = resolveMusicSpeakerTarget(config.speakerSsh, homeDir);
       if (!speaker) return { ok: false, notify: true, title: '音箱未配置', message: '未找到可用的小爱音箱 SSH 配置' };
@@ -899,6 +925,7 @@ export async function runAction(action, args = {}, context = {}, deps = {}) {
 
   if (cleanAction === 'next' || cleanAction === 'prev') {
     return withFileLock(join(pluginDataDir, 'playback-state.json'), async () => {
+      /** @type {AbortSignal | undefined} */ (deps.signal)?.throwIfAborted();
       const config = loadEffectiveConfig(configPath, homeDir);
       let lib = loadLibrary(pluginDataDir);
       if (lib.tracks.length === 0 && existsSync(config.musicDir)) {
