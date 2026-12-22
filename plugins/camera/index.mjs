@@ -1105,6 +1105,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           current.storageAlert = normalizeStorageAlertConfig({
             ...current.storageAlert,
             ...(args?.enabled !== undefined ? { enabled: Boolean(args.enabled) } : {}),
+            ...(args?.deliveryChannel !== undefined ? { deliveryChannel: args.deliveryChannel } : {}),
             ...(args?.warnFreeBufferGb !== undefined ? { warnFreeBufferGb: Number(args.warnFreeBufferGb) } : {}),
             ...(args?.criticalFreeBufferGb !== undefined ? { criticalFreeBufferGb: Number(args.criticalFreeBufferGb) } : {}),
             ...(args?.protectedQuotaWarnPct !== undefined ? { protectedQuotaWarnPct: Number(args.protectedQuotaWarnPct) } : {}),
@@ -1122,9 +1123,14 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         const recorderStatus = readJsonSafe(join(updated.storageDir, '.recorder-status.json'), null);
         const health = evaluateCameraStorageHealth({ config: updated, overview, recorderStatus, nowMs });
         const state = loadStorageAlertState(paths.pluginDataDir);
+        const channelLabel = updated.storageAlert.deliveryChannel === 'telegram_only'
+          ? '仅 Telegram 私聊'
+          : updated.storageAlert.deliveryChannel === 'both'
+            ? '微信 + Telegram 私聊双发'
+            : '微信优先（受限时自动兜底 Telegram 私聊）';
         return success(
           '存储告警配置已保存',
-          `摄像头存储告警${updated.storageAlert.enabled ? '已开启' : '已关闭'}（余量预警 +${updated.storageAlert.warnFreeBufferGb} GB / 严重 +${updated.storageAlert.criticalFreeBufferGb} GB，受保护占比 ${updated.storageAlert.protectedQuotaWarnPct}%/${updated.storageAlert.protectedQuotaCriticalPct}%）`,
+          `摄像头存储告警${updated.storageAlert.enabled ? '已开启' : '已关闭'}（渠道：${channelLabel}，余量预警 +${updated.storageAlert.warnFreeBufferGb} GB / 严重 +${updated.storageAlert.criticalFreeBufferGb} GB，受保护占比 ${updated.storageAlert.protectedQuotaWarnPct}%/${updated.storageAlert.protectedQuotaCriticalPct}%）`,
           {
             storageAlert: {
               config: updated.storageAlert,

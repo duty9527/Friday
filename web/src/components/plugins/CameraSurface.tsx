@@ -251,6 +251,7 @@ interface GreeterView {
 interface StorageAlertView {
   config: {
     enabled: boolean;
+    deliveryChannel?: 'wechat_first' | 'telegram_only' | 'both';
     warnFreeBufferGb: number;
     criticalFreeBufferGb: number;
     protectedQuotaWarnPct: number;
@@ -597,6 +598,7 @@ export default function CameraSurface() {
 
   // Storage alert state
   const [saEnabled, setSaEnabled] = useState(true);
+  const [saDeliveryChannel, setSaDeliveryChannel] = useState<'wechat_first' | 'telegram_only' | 'both'>('wechat_first');
   const [saNotifyRecovery, setSaNotifyRecovery] = useState(true);
   const [saWarnFreeBufGb, setSaWarnFreeBufGb] = useState('5');
   const [saCritFreeBufGb, setSaCritFreeBufGb] = useState('1.5');
@@ -686,6 +688,7 @@ export default function CameraSurface() {
         }
         if (d.storageAlert?.config) {
           setSaEnabled(Boolean(d.storageAlert.config.enabled));
+          setSaDeliveryChannel(d.storageAlert.config.deliveryChannel ?? 'wechat_first');
           setSaNotifyRecovery(Boolean(d.storageAlert.config.notifyRecovery));
           setSaWarnFreeBufGb(String(d.storageAlert.config.warnFreeBufferGb ?? 5));
           setSaCritFreeBufGb(String(d.storageAlert.config.criticalFreeBufferGb ?? 1.5));
@@ -1219,6 +1222,7 @@ export default function CameraSurface() {
     if (!sa) return;
     setData(prev => (prev ? { ...prev, storageAlert: sa } : prev));
     setSaEnabled(Boolean(sa.config.enabled));
+    setSaDeliveryChannel(sa.config.deliveryChannel ?? 'wechat_first');
     setSaNotifyRecovery(Boolean(sa.config.notifyRecovery));
     setSaWarnFreeBufGb(String(sa.config.warnFreeBufferGb ?? 5));
     setSaCritFreeBufGb(String(sa.config.criticalFreeBufferGb ?? 1.5));
@@ -1234,6 +1238,7 @@ export default function CameraSurface() {
       const res = await callCamera<{ storageAlert?: StorageAlertView }>('storage-alert', {
         op: 'config',
         enabled: saEnabled,
+        deliveryChannel: saDeliveryChannel,
         notifyRecovery: saNotifyRecovery,
         warnFreeBufferGb: Number(saWarnFreeBufGb) || 5,
         criticalFreeBufferGb: Number(saCritFreeBufGb) || 1.5,
@@ -3749,7 +3754,7 @@ export default function CameraSurface() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <CardTitle className="inline-flex items-center gap-1.5 text-sm">
                     <AlertTriangleIcon className="size-4 text-amber-500" />
-                    <span>存储接近不可用告警（Telegram 私聊）</span>
+                    <span>存储接近不可用告警</span>
                   </CardTitle>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge
@@ -3781,7 +3786,7 @@ export default function CameraSurface() {
                   </div>
                 </div>
                 <CardDescription className="text-xs">
-                  后台每 2 分钟零 Token 巡检：覆盖磁盘余量逼近保留底线、录像暂停/守护异常、以及已标记与收藏片段挤占配额缓冲；异常时仅推送至 Telegram 私聊，并在恢复后补发通知。
+                  后台每 2 分钟零 Token 巡检：覆盖磁盘余量逼近保留底线、录像暂停/守护异常、以及已标记与收藏片段挤占配额缓冲；推送渠道可按需配置（默认微信优先，受限时自动兜底 Telegram 私聊）。
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -3795,6 +3800,19 @@ export default function CameraSurface() {
                       <Checkbox checked={saNotifyRecovery} onCheckedChange={v => setSaNotifyRecovery(Boolean(v))} />
                       <span>恢复正常时推送通知</span>
                     </label>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5 sm:col-span-2">
+                      <Label className="shrink-0 text-xs">推送渠道</Label>
+                      <SelectField
+                        aria-label="存储告警推送渠道"
+                        className="h-7 flex-1 text-xs"
+                        value={saDeliveryChannel}
+                        onValueChange={val => setSaDeliveryChannel((val as 'wechat_first' | 'telegram_only' | 'both') || 'wechat_first')}
+                      >
+                        <SelectItem value="wechat_first">微信优先（受限时自动兜底 Telegram）</SelectItem>
+                        <SelectItem value="telegram_only">仅 Telegram 私聊</SelectItem>
+                        <SelectItem value="both">微信 + Telegram 私聊双发</SelectItem>
+                      </SelectField>
+                    </div>
                     <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
                       <Label htmlFor="sa-warn-buf" className="shrink-0 text-xs">预警余量(+GB)</Label>
                       <Input

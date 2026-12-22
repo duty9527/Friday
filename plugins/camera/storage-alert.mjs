@@ -10,8 +10,13 @@ export const STORAGE_ALERT_STATE_FILENAME = 'storage-alert-state.json';
  */
 
 /**
+ * @typedef {'wechat_first' | 'telegram_only' | 'both'} StorageAlertDeliveryChannel
+ */
+
+/**
  * @typedef {{
  *   enabled: boolean;
+ *   deliveryChannel: StorageAlertDeliveryChannel;
  *   warnFreeBufferGb: number;
  *   criticalFreeBufferGb: number;
  *   protectedQuotaWarnPct: number;
@@ -80,6 +85,7 @@ export const STORAGE_ALERT_STATE_FILENAME = 'storage-alert-state.json';
 
 export const DEFAULT_STORAGE_ALERT_CONFIG = Object.freeze(/** @type {StorageAlertConfig} */ ({
   enabled: true,
+  deliveryChannel: 'wechat_first',
   warnFreeBufferGb: 5,
   criticalFreeBufferGb: 1.5,
   protectedQuotaWarnPct: 75,
@@ -90,6 +96,18 @@ export const DEFAULT_STORAGE_ALERT_CONFIG = Object.freeze(/** @type {StorageAler
   recorderStaleSeconds: 180,
   notifyRecovery: true,
 }));
+
+/**
+ * Normalize delivery channel preference.
+ * @param {unknown} raw
+ * @returns {StorageAlertDeliveryChannel}
+ */
+export function normalizeStorageAlertDeliveryChannel(raw) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'telegram_only' || s === 'telegram' || s === 'tg') return 'telegram_only';
+  if (s === 'both' || s === 'all' || s === 'wechat_and_telegram') return 'both';
+  return 'wechat_first';
+}
 
 /**
  * Clamp a floating number cleanly.
@@ -130,6 +148,9 @@ export function normalizeStorageAlertConfig(raw) {
 
   return {
     enabled: obj.enabled !== undefined ? Boolean(obj.enabled) : DEFAULT_STORAGE_ALERT_CONFIG.enabled,
+    deliveryChannel: obj.deliveryChannel !== undefined
+      ? normalizeStorageAlertDeliveryChannel(obj.deliveryChannel)
+      : DEFAULT_STORAGE_ALERT_CONFIG.deliveryChannel,
     warnFreeBufferGb,
     criticalFreeBufferGb,
     protectedQuotaWarnPct,

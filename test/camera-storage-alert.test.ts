@@ -228,7 +228,7 @@ test('evaluateStorageAlertTransition handles escalation, cooldown, new critical 
   assert.equal(tr7.kind, 'silent');
 });
 
-test('camera plugin storage-alert action and CameraStorageWatchdog deliver alerts strictly to Telegram private chat', async () => {
+test('camera plugin storage-alert action and CameraStorageWatchdog honor configurable deliveryChannel (wechat_first, telegram_only, both)', async () => {
   const home = mkdtempSync(join(tmpdir(), 'friday-cam-alert-wd-'));
   const storageDir = join(home, 'cam-storage');
   mkdirSync(storageDir, { recursive: true });
@@ -256,7 +256,7 @@ test('camera plugin storage-alert action and CameraStorageWatchdog deliver alert
     }),
   );
 
-  // Verify plugin storage-alert op=config & op=check directly
+  // Default deliveryChannel is wechat_first; verify config op updates repeatCooldownMinutes & deliveryChannel
   const cfgRes = await runCameraAction('storage-alert', { op: 'config', repeatCooldownMinutes: 90 }, {
     homeDir: home,
     pluginDataDir: pluginDir,
@@ -265,10 +265,10 @@ test('camera plugin storage-alert action and CameraStorageWatchdog deliver alert
   });
   assert.equal(cfgRes.ok, true);
   assert.equal(cfgRes.data.storageAlert.config.repeatCooldownMinutes, 90);
+  assert.equal(cfgRes.data.storageAlert.config.deliveryChannel, 'wechat_first');
 
   const store = new Store(home);
   try {
-    // Save BOTH WeChat and Telegram channels; watchdog must ONLY route to Telegram private chat!
     store.saveImChannel({
       id: 'wechat-main',
       platform: 'wechat',
@@ -278,6 +278,8 @@ test('camera plugin storage-alert action and CameraStorageWatchdog deliver alert
       botToken: 'wx-tok',
       defaultTarget: 'wx-boss',
       allowedSenders: ['wx-boss'],
+      contextTokens: { 'wx-boss': 'fresh-ctx-tok' },
+      contextTokenUpdatedAt: { 'wx-boss': nowMs - 60_000 },
       inboundCount: 0,
       outboundCount: 0,
       createdAt: nowMs,
@@ -344,16 +346,16 @@ test('camera plugin storage-alert action and CameraStorageWatchdog deliver alert
       },
     });
 
+    // 1) Default wechat_first routes to WeChat
     await wd.runCheckOnce();
     assert.equal(outboundCalls, 1);
 
     const msgs = store.conversation.history(undefined, 10).items;
     const alertReply = msgs.find(m => m.role === 'assistant');
     assert.ok(alertReply, 'expected persisted alert assistant message');
-    assert.equal(alertReply.origin?.channel, 'telegram');
-    assert.equal(alertReply.origin?.channelId, 'tg-main');
-    assert.equal(alertReply.origin?.conversationId, '5094804721');
-    assert.equal(alertReply.origin?.messageThreadId, undefined);
+    assert.equal(alertReply.origin?.channel, 'wechat');
+    assert.equal(alertReply.origin?.channelId, 'wechat-main');
+    assert.equal(alertReply.origin?.conversationId, 'wx-boss');
     assert.match(alertReply.text, /严重/);
     assert.match(alertReply.text, /自动暂停/);
 
@@ -361,7 +363,13 @@ test('camera plugin storage-alert action and CameraStorageWatchdog deliver alert
     await wd.runCheckOnce();
     assert.equal(outboundCalls, 1);
 
-    // Storage recovers -> sends recovery notification once
+    // 2) Switch to telegram_only -> recovery routes strictly to Telegram private chat
+    await runCameraAction('storage-alert', { op: 'config', deliveryChannel: 'telegram_only' }, {
+      homeDir: home,
+      pluginDataDir: pluginDir,
+      nowFn: () => nowMs,
+      statfsFn: () => ({ bavail: 40 * GIB, bsize: 1, blocks: 100 * GIB }),
+    });
     freeGb = 40;
     writeFileSync(
       join(storageDir, '.recorder-status.json'),
@@ -378,6 +386,35 @@ test('camera plugin storage-alert action and CameraStorageWatchdog deliver alert
     assert.equal(latest?.origin?.channel, 'telegram');
     assert.equal(latest?.origin?.conversationId, '5094804721');
     assert.match(latest?.text ?? '', /恢复正常/);
+
+    // 3) Switch to both with fresh WeChat + force check -> sends both WeChat and Telegram
+    await runCameraAction('storage-alert', { op: 'config', deliveryChannel: 'both' }, {
+      homeDir: home,
+      pluginDataDir: pluginDir,
+      nowFn: () => nowMs,
+      statfsFn: () => ({ bavail: 40 * GIB, bsize: 1, blocks: 100 * GIB }),
+    });
+    const beforeBothCount = store.conversation.history(undefined, 20).items.filter(m => m.role === 'assistant').length;
+    await wd.runCheckOnce({ force: true });
+    const afterBothAssistants = store.conversation.history(undefined, 20).items.filter(m => m.role === 'assistant');
+    assert.equal(afterBothAssistants.length, beforeBothCount + 2);
+    const lastTwoChannels = afterBothAssistants.slice(-2).map(m => m.origin?.channel).sort();
+    assert.deepEqual(lastTwoChannels, ['telegram', 'wechat']);
+
+    // 4) wechat_first when WeChat channel is disabled -> falls back directly to Telegram private chat
+    const wx = store.getImChannel('wechat-main');
+    wx.enabled = false;
+    store.saveImChannel(wx);
+    await runCameraAction('storage-alert', { op: 'config', deliveryChannel: 'wechat_first' }, {
+      homeDir: home,
+      pluginDataDir: pluginDir,
+      nowFn: () => nowMs,
+      statfsFn: () => ({ bavail: 40 * GIB, bsize: 1, blocks: 100 * GIB }),
+    });
+    await wd.runCheckOnce({ force: true });
+    const fallbackMsg = store.conversation.history(undefined, 20).items.at(-1);
+    assert.equal(fallbackMsg?.origin?.channel, 'telegram');
+    assert.match(fallbackMsg?.text ?? '', /Telegram 私聊兜底/);
   } finally {
     store.close();
     rmSync(home, { recursive: true, force: true });

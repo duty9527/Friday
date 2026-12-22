@@ -51,7 +51,7 @@
     {
       "name": "storage-alert",
       "label": "存储健康巡检与告警配置",
-      "description": "检查录像磁盘余量、受保护片段占比、录制暂停与守护进程心跳状态（op=status|check|config；op=check 自动按分级冷却决定是否告警/恢复，异常由后台巡检经 Telegram 私聊推送）。",
+      "description": "检查录像磁盘余量、受保护片段占比、录制暂停与守护进程心跳状态（op=status|check|config；支持配置 deliveryChannel: wechat_first|telegram_only|both，默认微信优先并在 22h 窗口受限时自动兜底 Telegram 私聊）。",
       "defaultArgs": {
         "op": "status"
       }
