@@ -1011,3 +1011,150 @@ export async function evaluateSessionContinuity(
     };
   }
 }
+
+export type WeiboTopicCategory =
+  | 'tech_ai'
+  | 'security_engineering'
+  | 'society_economy'
+  | 'life_observation'
+  | 'culture_humor'
+  | 'trivial_noise'
+  | 'unknown';
+
+export interface WeiboInterestInput {
+  source: 'weibo_post' | 'weibo_groupchat';
+  author: string;
+  content: string;
+  isRetweet?: boolean;
+  contextLines?: string[];
+  recentCommentedExcerpts?: string[];
+  images?: Array<{ data: string; mime_type: string }>;
+}
+
+export interface WeiboInterestResult {
+  worthCommenting: boolean;
+  probability: number;
+  confidence?: number;
+  category: WeiboTopicCategory;
+  source: DecisionSource;
+  attempted: boolean;
+  usage?: { inputTokens: number; outputTokens?: number; cacheReadTokens?: number; totalTokens: number };
+  fallbackReason?: string;
+}
+
+const VALID_WEIBO_CATEGORIES = new Set<WeiboTopicCategory>([
+  'tech_ai',
+  'security_engineering',
+  'society_economy',
+  'life_observation',
+  'culture_humor',
+  'trivial_noise',
+]);
+
+/**
+ * Calibrated Stage-1 filter for proactive Weibo post / groupchat commentary using Gemini Decision 1.
+ * Supports multimodal inputs (text + local images) so image-only or meme-heavy posts are judged accurately.
+ */
+export async function evaluateWeiboInterest(
+  input: WeiboInterestInput,
+  credentials?: DecisionCredentials,
+  minProbability = 0.62,
+): Promise<WeiboInterestResult> {
+  const threshold = Number.isFinite(minProbability) ? Math.max(0.1, Math.min(0.95, minProbability)) : 0.62;
+  const fallback: WeiboInterestResult = {
+    worthCommenting: true,
+    probability: Number(Math.max(threshold, 0.65).toFixed(3)),
+    category: 'unknown',
+    source: 'heuristic',
+    attempted: false,
+  };
+
+  if (!credentials?.apiKey?.trim()) {
+    return fallback;
+  }
+
+  const textPayload = JSON.stringify({
+    source: input.source,
+    author: input.author,
+    ...(input.isRetweet ? { isRetweet: true } : {}),
+    content: input.content.slice(0, 2400),
+    ...(input.contextLines?.length ? { surroundingContext: input.contextLines.slice(-18).map(l => l.slice(0, 260)) } : {}),
+    ...(input.recentCommentedExcerpts?.length
+      ? { recentCommentedTopics: input.recentCommentedExcerpts.slice(-6).map(l => l.slice(0, 140)) }
+      : {}),
+    attachedImageCount: input.images?.length ?? 0,
+  });
+
+  const blocks: DecisionContentBlock[] = [{ type: 'text', text: textPayload }];
+  for (const img of (input.images ?? []).slice(0, 3)) {
+    if (img.data && img.mime_type) {
+      blocks.push({ type: 'image', data: img.data, mime_type: img.mime_type });
+    }
+  }
+
+  try {
+    const res = await requestGeminiDecisions(
+      { ...credentials, timeoutMs: credentials.timeoutMs ?? 6000 },
+      blocks,
+      {
+        worth_commenting: {
+          type: 'noul',
+          instructions: 'Return high probability (>=0.65) ONLY when this Weibo post or groupchat message (together with its surroundingContext and attached images) contains genuinely interesting, insightful, surprising, thought-provoking, or substantive technical/economic/social/life commentary where an intelligent assistant adding one concise original observation in a Telegram group genuinely enriches the discussion. Return low probability (<0.4) for mundane small talk, brief acknowledgements ("嗯/哈哈/收到/确实"), bare reposts/links without clear angle, unintelligible fragments lacking context, administrative notices, or topics already covered in recentCommentedTopics.',
+        },
+        topic_category: {
+          type: 'choice',
+          instructions: 'Classify the dominant topic category of this item.',
+          criteria: {
+            tech_ai: 'AI, software, hardware, computing, internet products, or technology trends.',
+            security_engineering: 'Cybersecurity, engineering craft, vulnerabilities, systems design, or science.',
+            society_economy: 'Economics, workplace, business, geopolitics, public affairs, or social phenomena.',
+            life_observation: 'Reflective life insight, career story, methodology, or sharp personal observation.',
+            culture_humor: 'Clever wit, cultural reference, history, or genuinely funny/memorable commentary.',
+            trivial_noise: 'Routine banter, brief reaction, greeting, unintelligible fragment, ad, or low-signal chatter.',
+          },
+        },
+      },
+    );
+
+    const worthAns = res.answers.worth_commenting;
+    const rawProb = typeof worthAns?.noul === 'number'
+      ? worthAns.noul
+      : typeof worthAns?.probabilities?.true === 'number'
+        ? worthAns.probabilities.true
+        : NaN;
+    if (!Number.isFinite(rawProb)) {
+      return {
+        ...fallback,
+        attempted: true,
+        usage: mergeDecisionUsage(res),
+        fallbackReason: 'Gemini Decision API returned non-numeric worth_commenting probability',
+      };
+    }
+
+    const probability = Number(Math.max(0, Math.min(1, rawProb)).toFixed(3));
+    const catPick = resolveChoiceAnswer(res.answers.topic_category, VALID_WEIBO_CATEGORIES as Set<string>);
+    const category = (catPick.key as WeiboTopicCategory | undefined) ?? 'unknown';
+    const worthCommenting = category !== 'trivial_noise' && probability >= threshold;
+    const confParts = [worthAns?.confidence, res.answers.topic_category?.confidence]
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const confidence = confParts.length
+      ? Number((confParts.reduce((a, b) => a + b, 0) / confParts.length).toFixed(2))
+      : undefined;
+
+    return {
+      worthCommenting,
+      probability,
+      ...(confidence !== undefined ? { confidence } : {}),
+      category,
+      source: 'gemini-decision-1',
+      attempted: true,
+      usage: mergeDecisionUsage(res),
+    };
+  } catch (error) {
+    return {
+      ...fallback,
+      attempted: true,
+      fallbackReason: error instanceof Error ? error.message : String(error),
+    };
+  }
+}

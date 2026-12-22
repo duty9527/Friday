@@ -477,6 +477,18 @@ export function offlineFactory(delayMs = 100): AgentFactory {
               salience: 'faint',
             }));
           }
+          if (role === 'observer') {
+            const content = String(event.content ?? '').trim();
+            if (!content || /跳过|忽略|skip/i.test(content)) {
+              return respond(JSON.stringify({ speak: false, reason: '离线模拟判断内容平淡，保持静默' }));
+            }
+            const snippet = content.replace(/\s+/g, ' ').slice(0, 24);
+            return respond(JSON.stringify({
+              speak: true,
+              reason: '离线模拟命中高信息量观点',
+              commentary: `看到提到「${snippet}」，背后的关键在于激励结构与反馈闭环，而不只是表面现象。`,
+            }));
+          }
           const files = event.files as Array<{ id: string; name: string }> | undefined;
           if (files) for (const file of files) {
             if (!read.has(file.id)) { await call('start_read', file.id); read.add(file.id); }

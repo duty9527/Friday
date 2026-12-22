@@ -12,6 +12,7 @@
   "actions": [
     "dashboard",
     "status",
+    "storage-alert",
     "snapshot",
     "analyze",
     "ptz",
@@ -46,6 +47,14 @@
       "label": "查询摄像头与录像状态",
       "description": "检查摄像头 ONVIF 在线状态、设备时间、go2rtc 代理健康及 196 本地 4K 原片录制状态与磁盘配额。",
       "defaultArgs": {}
+    },
+    {
+      "name": "storage-alert",
+      "label": "存储健康巡检与告警配置",
+      "description": "检查录像磁盘余量、受保护片段占比、录制暂停与守护进程心跳状态（op=status|check|config；op=check 自动按分级冷却决定是否告警/恢复，异常由后台巡检经 Telegram 私聊推送）。",
+      "defaultArgs": {
+        "op": "status"
+      }
     },
     {
       "name": "snapshot",

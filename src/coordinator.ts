@@ -47,6 +47,14 @@ import {
   type AgentBlogRuntime,
   type AgentBlogStatusView,
 } from './orchestrator/agent-blog.js';
+import { CameraStorageWatchdog } from './orchestrator/camera-storage-watchdog.js';
+import {
+  WeiboCommentaryController,
+  type WeiboCommentaryRuntime,
+  type WeiboCommentaryStatusView,
+  type WeiboScanNowResult,
+} from './orchestrator/weibo-commentary.js';
+import type { WeiboCommentaryConfig } from './weibo-observer.js';
 import {
   SubconsciousController,
   computeSleepDrive,
@@ -206,6 +214,8 @@ export class Coordinator {
   private readonly subconscious: SubconsciousController;
   private readonly agentBlog: AgentBlogController;
   private readonly pluginRefresh: PluginRefreshScheduler;
+  private readonly cameraStorageWatchdog: CameraStorageWatchdog;
+  private readonly weiboCommentary: WeiboCommentaryController;
   private timer?: NodeJS.Timeout;
   private closing = false;
   private closingPromise?: Promise<void>;
@@ -218,7 +228,11 @@ export class Coordinator {
   constructor(
     private readonly home: string,
     private readonly factory: AgentFactory,
-    private readonly subconsciousRuntime?: SubconsciousRuntime & AgentBlogRuntime,
+    private readonly subconsciousRuntime?: SubconsciousRuntime & AgentBlogRuntime & WeiboCommentaryRuntime & {
+      cameraStorageWatchdogEnabled?: boolean;
+      cameraStorageCheckIntervalMs?: number;
+      cameraStorageInitialDelayMs?: number;
+    },
   ) {
     this.store = new Store(home);
     this.store.recover();
@@ -310,6 +324,30 @@ export class Coordinator {
       enabled: this.subconsciousRuntime?.pluginAutoRefresh,
       nowFn: this.subconsciousRuntime?.now,
     });
+
+    this.cameraStorageWatchdog = new CameraStorageWatchdog({
+      home: this.home,
+      store: this.store,
+      mode: this.factory.mode,
+      closingSignal: this.closingAbort.signal,
+      isClosing: () => this.closing,
+      notifyOutbound: () => this.notifyOutbound(),
+      enabled: this.subconsciousRuntime?.cameraStorageWatchdogEnabled,
+      nowFn: this.subconsciousRuntime?.now,
+      checkIntervalMs: this.subconsciousRuntime?.cameraStorageCheckIntervalMs,
+      initialDelayMs: this.subconsciousRuntime?.cameraStorageInitialDelayMs,
+    });
+
+    this.weiboCommentary = new WeiboCommentaryController({
+      home: this.home,
+      store: this.store,
+      factory: this.factory,
+      modelHub: this.modelHub,
+      mode: this.factory.mode,
+      runtime: this.subconsciousRuntime,
+      isClosing: () => this.closing,
+      notifyOutbound: () => this.notifyOutbound(),
+    });
   }
 
   get homeDir(): string {
@@ -332,6 +370,22 @@ export class Coordinator {
     notify?: boolean;
   }): Promise<{ started: boolean; status: AgentBlogStatusView }> {
     return this.agentBlog.triggerAutonomousBackground(input);
+  }
+
+  getWeiboCommentaryStatus(): Promise<WeiboCommentaryStatusView> {
+    return this.weiboCommentary.getStatus();
+  }
+
+  configureWeiboCommentary(patch: Partial<WeiboCommentaryConfig>): WeiboCommentaryConfig {
+    return this.weiboCommentary.updateConfig(patch);
+  }
+
+  scanWeiboCommentaryNow(options?: { force?: boolean; dryRun?: boolean; itemId?: string }): Promise<WeiboScanNowResult> {
+    return this.weiboCommentary.scanNow(options);
+  }
+
+  checkCameraStorageNow(options?: { force?: boolean }) {
+    return this.cameraStorageWatchdog.runCheckOnce(options);
   }
 
   subscribeOutbound(listener: () => void): () => void {
@@ -570,6 +624,11 @@ export class Coordinator {
         writeAutonomous: input => this.agentBlog.writeAutonomous(input),
         startDiscussion: input => this.agentBlog.startDiscussion(input),
         endDiscussion: origin => this.agentBlog.endDiscussion(origin),
+      },
+      weibo: {
+        getStatus: () => this.weiboCommentary.getStatus(),
+        updateConfig: patch => this.weiboCommentary.updateConfig(patch),
+        scanNow: input => this.weiboCommentary.scanNow(input),
       },
     };
   }
@@ -2828,6 +2887,8 @@ export class Coordinator {
     }
     this.timers.tick();
     this.pluginRefresh.tick();
+    this.cameraStorageWatchdog.tick();
+    this.weiboCommentary.tick();
     this.subconscious.tickDistiller();
     this.subconscious.tickSubconscious();
     this.subconscious.tickEveningDiary();
@@ -2846,6 +2907,7 @@ export class Coordinator {
       this.semanticAbort.abort(new Error('Service shutdown'));
       this.subconscious.abortAll('Service shutdown');
       this.agentBlog.abortAll('Service shutdown');
+      this.weiboCommentary.abortAll('Service shutdown');
       await this.im.close();
       for (const context of this.chatRuns.values()) {
         context.controller.abort(new Error('Service shutdown; reply interrupted without replay'));
@@ -2860,6 +2922,8 @@ export class Coordinator {
       await this.subconscious.awaitSettled();
       await this.agentBlog.awaitSettled();
       await this.pluginRefresh.awaitSettled();
+      await this.cameraStorageWatchdog.awaitSettled();
+      await this.weiboCommentary.awaitSettled();
       if (this.executor) await this.executor.close();
       await Promise.allSettled([...this.jobs]);
       await Promise.allSettled([...this.chatJobs]);

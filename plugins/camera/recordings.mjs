@@ -709,9 +709,11 @@ export function getStorageOverview(storageDir, options = {}) {
     personCount += scan.personCount;
     emptyCount += scan.emptyCount;
     unclassifiedCount += scan.unclassifiedCount;
+    markedCount += scan.markedCount;
     personBytes += scan.personBytes;
     emptyBytes += scan.emptyBytes;
     unclassifiedBytes += scan.unclassifiedBytes;
+    markedBytes += scan.markedBytes;
     allRaw.push(...scan.raw);
   }
 
@@ -739,9 +741,11 @@ export function getStorageOverview(storageDir, options = {}) {
     personCount,
     emptyCount,
     unclassifiedCount,
+    markedCount,
     personBytes,
     emptyBytes,
     unclassifiedBytes,
+    markedBytes,
     allRaw,
     fsFreeBytes,
     fsTotalBytes,

@@ -98,11 +98,21 @@ import {
   shouldSkipAutoBackfillSegment,
 } from './person-classifier.mjs';
 
+import {
+  DEFAULT_STORAGE_ALERT_CONFIG,
+  evaluateCameraStorageHealth,
+  evaluateStorageAlertTransition,
+  loadStorageAlertState,
+  normalizeStorageAlertConfig,
+  saveStorageAlertState,
+} from './storage-alert.mjs';
+
 const execFileAsync = promisify(execFile);
 
 export const ACTIONS = [
   'dashboard',
   'status',
+  'storage-alert',
   'snapshot',
   'analyze',
   'ptz',
@@ -144,6 +154,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   greeter: DEFAULT_GREETER_CONFIG,
   privacyGuard: DEFAULT_PRIVACY_GUARD_CONFIG,
   personClassifier: DEFAULT_PERSON_CLASSIFIER_CONFIG,
+  storageAlert: DEFAULT_STORAGE_ALERT_CONFIG,
 });
 
 /**
@@ -313,6 +324,7 @@ export function loadCameraConfig(paths) {
     greeter: normalizeGreeterConfig(raw.greeter),
     privacyGuard: normalizePrivacyGuardConfig(raw.privacyGuard),
     personClassifier: normalizePersonClassifierConfig(raw.personClassifier),
+    storageAlert: normalizeStorageAlertConfig(raw.storageAlert),
   };
 }
 
@@ -334,6 +346,7 @@ function configToPersistable(cfg) {
     greeter: cfg.greeter,
     privacyGuard: cfg.privacyGuard,
     personClassifier: cfg.personClassifier,
+    storageAlert: cfg.storageAlert,
   };
 }
 
@@ -354,6 +367,7 @@ function sanitizeConfigForView(cfg) {
     greeter: cfg.greeter,
     privacyGuard: cfg.privacyGuard,
     personClassifier: cfg.personClassifier,
+    storageAlert: cfg.storageAlert,
   };
 }
 
@@ -1043,6 +1057,12 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           if (args?.preserveRecordings !== undefined) {
             current.preserveRecordings = Boolean(args.preserveRecordings);
           }
+          if (args?.storageAlert && typeof args.storageAlert === 'object') {
+            current.storageAlert = normalizeStorageAlertConfig({
+              ...current.storageAlert,
+              ...args.storageAlert,
+            });
+          }
         } else if (op === 'upsert-camera') {
           const camPayload = /** @type {Record<string, any>} */ (
             args?.camera && typeof args.camera === 'object' ? args.camera : args
@@ -1077,11 +1097,105 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       });
     }
 
+    if (action === 'storage-alert') {
+      const op = String(args?.op ?? 'status').trim().toLowerCase();
+      if (op === 'config') {
+        const updated = await withFileLock(paths.configPath, async () => {
+          const current = loadCameraConfig(paths);
+          current.storageAlert = normalizeStorageAlertConfig({
+            ...current.storageAlert,
+            ...(args?.enabled !== undefined ? { enabled: Boolean(args.enabled) } : {}),
+            ...(args?.warnFreeBufferGb !== undefined ? { warnFreeBufferGb: Number(args.warnFreeBufferGb) } : {}),
+            ...(args?.criticalFreeBufferGb !== undefined ? { criticalFreeBufferGb: Number(args.criticalFreeBufferGb) } : {}),
+            ...(args?.protectedQuotaWarnPct !== undefined ? { protectedQuotaWarnPct: Number(args.protectedQuotaWarnPct) } : {}),
+            ...(args?.protectedQuotaCriticalPct !== undefined ? { protectedQuotaCriticalPct: Number(args.protectedQuotaCriticalPct) } : {}),
+            ...(args?.minRollingBufferWarnGb !== undefined ? { minRollingBufferWarnGb: Number(args.minRollingBufferWarnGb) } : {}),
+            ...(args?.minRollingBufferCriticalGb !== undefined ? { minRollingBufferCriticalGb: Number(args.minRollingBufferCriticalGb) } : {}),
+            ...(args?.repeatCooldownMinutes !== undefined ? { repeatCooldownMinutes: Number(args.repeatCooldownMinutes) } : {}),
+            ...(args?.recorderStaleSeconds !== undefined ? { recorderStaleSeconds: Number(args.recorderStaleSeconds) } : {}),
+            ...(args?.notifyRecovery !== undefined ? { notifyRecovery: Boolean(args.notifyRecovery) } : {}),
+          });
+          writeConfig(paths.configPath, configToPersistable(current));
+          return current;
+        });
+        const overview = getStorageOverview(updated.storageDir, { nowMs, statfsFn: deps.statfsFn });
+        const recorderStatus = readJsonSafe(join(updated.storageDir, '.recorder-status.json'), null);
+        const health = evaluateCameraStorageHealth({ config: updated, overview, recorderStatus, nowMs });
+        const state = loadStorageAlertState(paths.pluginDataDir);
+        return success(
+          '存储告警配置已保存',
+          `摄像头存储告警${updated.storageAlert.enabled ? '已开启' : '已关闭'}（余量预警 +${updated.storageAlert.warnFreeBufferGb} GB / 严重 +${updated.storageAlert.criticalFreeBufferGb} GB，受保护占比 ${updated.storageAlert.protectedQuotaWarnPct}%/${updated.storageAlert.protectedQuotaCriticalPct}%）`,
+          {
+            storageAlert: {
+              config: updated.storageAlert,
+              health,
+              state,
+            },
+          },
+        );
+      }
+
+      const overview = getStorageOverview(cfg.storageDir, { nowMs, statfsFn: deps.statfsFn });
+      const recorderStatus = readJsonSafe(join(cfg.storageDir, '.recorder-status.json'), null);
+      const health = evaluateCameraStorageHealth({ config: cfg, overview, recorderStatus, nowMs });
+      const prevState = loadStorageAlertState(paths.pluginDataDir);
+
+      if (op === 'check') {
+        const force = Boolean(args?.force);
+        const dryRun = Boolean(args?.dryRun);
+        const transition = evaluateStorageAlertTransition({
+          health,
+          prevState,
+          alertConfig: cfg.storageAlert,
+          nowMs,
+          force,
+        });
+        if (!dryRun) {
+          saveStorageAlertState(paths.pluginDataDir, transition.nextState);
+        }
+        return {
+          ok: true,
+          notify: transition.shouldNotify,
+          title: transition.title,
+          message: transition.message,
+          data: {
+            kind: transition.kind,
+            dryRun,
+            storageAlert: {
+              config: cfg.storageAlert,
+              health,
+              state: dryRun ? prevState : transition.nextState,
+            },
+          },
+        };
+      }
+
+      if (op === 'status') {
+        const levelLabel = health.level === 'critical' ? '严重告警' : health.level === 'warn' ? '空间预警' : '正常';
+        const detail = health.issues.length > 0 ? health.issues.map(i => i.summary).join('；') : `磁盘余 ${health.metrics.fsFreeGb ?? '?'} GB，受保护占比 ${health.metrics.protectedPct}%`;
+        return success(
+          '摄像头存储健康状态',
+          `[${levelLabel}] ${detail}`,
+          {
+            storageAlert: {
+              config: cfg.storageAlert,
+              health,
+              state: prevState,
+            },
+          },
+        );
+      }
+
+      return failure('未知 storage-alert 操作', `不支持 op=${op}，请使用 status / check / config`);
+    }
+
     if (action === 'dashboard' || action === 'status') {
       const secret = ensureStreamSecretSync(paths.pluginDataDir);
-      const overview = getStorageOverview(cfg.storageDir, { nowMs });
+      const overview = getStorageOverview(cfg.storageDir, { nowMs, statfsFn: deps.statfsFn });
       const go2rtc = await probeGo2rtc(cfg.go2rtcUrl, fetchFn);
       const recorderStatus = readJsonSafe(join(cfg.storageDir, '.recorder-status.json'), null);
+      const storageHealth = evaluateCameraStorageHealth({ config: cfg, overview, recorderStatus, nowMs });
+      const storageAlertState = loadStorageAlertState(paths.pluginDataDir);
 
       const selectedCam = cfg.cameras.length > 0 ? pickCamera(cfg, args) : null;
       const scan = selectedCam
@@ -1168,6 +1282,11 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         privacyGuard: buildPrivacyGuardView(cfg, paths),
         personClassifier: buildPersonClassifierView(cfg, paths, overview),
         greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+        storageAlert: {
+          config: cfg.storageAlert,
+          health: storageHealth,
+          state: storageAlertState,
+        },
         storage: {
           storageDir: overview.storageDir,
           rawBytes: overview.rawBytes,
@@ -1181,6 +1300,9 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           fsTotalBytes: overview.fsTotalBytes,
           rawCount: overview.rawCount,
           savedCount: overview.savedCount,
+          markedCount: overview.markedCount,
+          markedBytes: overview.markedBytes,
+          protectedBytes: overview.markedBytes + overview.savedBytes,
           personCount: overview.personCount,
           emptyCount: overview.emptyCount,
           unclassifiedCount: overview.unclassifiedCount,

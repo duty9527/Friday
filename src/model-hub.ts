@@ -8,6 +8,7 @@ import {
   decideWorkerRoute,
   DEFAULT_GEMINI_DECISION_BASE_URL,
   evaluateSessionContinuity,
+  evaluateWeiboInterest,
   evaluateWorkCompletion,
   GEMINI_DECISION_MODEL,
   getNativeThinkingLevels,
@@ -19,6 +20,8 @@ import {
   type SessionContinuityInput,
   type SessionContinuityResult,
   type ThinkingLevel,
+  type WeiboInterestInput,
+  type WeiboInterestResult,
 } from './decision.js';
 import { resolveEnv } from './paths.js';
 import type {
@@ -1462,6 +1465,14 @@ export class ModelHub {
     const runtime = await this.ensureRuntime();
     const { credentials } = await this.resolveDecisionInfo(runtime);
     const res = await evaluateSessionContinuity(input, credentials);
+    this.emitDecisionUsage(res.usage);
+    return res;
+  }
+
+  async evaluateWeiboInterest(input: WeiboInterestInput, minProbability?: number): Promise<WeiboInterestResult> {
+    const runtime = await this.ensureRuntime();
+    const { credentials } = await this.resolveDecisionInfo(runtime);
+    const res = await evaluateWeiboInterest(input, credentials, minProbability);
     this.emitDecisionUsage(res.usage);
     return res;
   }

@@ -74,6 +74,17 @@ export function isReadonlyBlogAction(input: string): boolean {
   }
 }
 
+export function isReadonlyWeiboAction(input: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const action = (parsed as Record<string, unknown>).action;
+    return action === undefined || action === 'status';
+  } catch {
+    return false;
+  }
+}
+
 export interface RouterToolsOptions {
   allowedPlugins?: ReadonlySet<string>;
   toolNames?: ReadonlySet<string>;
@@ -418,6 +429,11 @@ export interface RouterToolsHost {
     }) => Promise<unknown>;
     endDiscussion?: (origin?: MessageOrigin) => boolean;
   };
+  weibo?: {
+    getStatus: () => unknown | Promise<unknown>;
+    updateConfig: (patch: Record<string, unknown>) => unknown;
+    scanNow: (input?: { force?: boolean; dryRun?: boolean; itemId?: string }) => Promise<unknown>;
+  };
 }
 
 const ROUTE_TOOL_KINDS: Record<string, RouteKind> = {
@@ -432,6 +448,7 @@ const ROUTE_TOOL_KINDS: Record<string, RouteKind> = {
   manage_note: 'note',
   manage_diary: 'diary',
   manage_blog: 'blog',
+  manage_weibo: 'weibo',
   manage_timer: 'timer',
   run_plugin: 'plugin',
   send_file: 'send_file',
@@ -556,7 +573,8 @@ export function createRouterTools(
     }
     const isReadonlyCall = READONLY_ROUTER_TOOLS.has(name)
       || ((name === 'manage_note' || name === 'manage_diary') && isReadonlyNotebookAction(input))
-      || (name === 'manage_blog' && isReadonlyBlogAction(input));
+      || (name === 'manage_blog' && isReadonlyBlogAction(input))
+      || (name === 'manage_weibo' && isReadonlyWeiboAction(input));
     if (turn?.chatContext && !isReadonlyCall) {
       const ctx = turn.chatContext;
       if (ctx.activeAttemptVersion !== undefined
@@ -1601,6 +1619,56 @@ export function createRouterTools(
         return JSON.stringify({ action: 'end_discussion', ended });
       }
       throw new Error(`Unknown manage_blog action: ${action}`);
+    },
+  }, {
+    name: 'manage_weibo',
+    description: 'Manage F.R.I.D.A.Y.\'s proactive Weibo post & Weibo groupchat observer/commentator for Telegram groups. Input JSON {action?: "status"|"config"|"scan_now", enabled?, watchWeiboPosts?, watchGroupChat?, targetChatId?, targetThreadId?, targetSenderUids?, minInterestScore?, cooldownMinutes?, maxPerHour?, maxPerDay?, quietStartHHMM?, quietEndHHMM?, model?, force?, dryRun?, itemId?, summary?}.',
+    execute: async input => {
+      if (host.isClosing()) throw new Error('Service is shutting down');
+      if (!host.weibo) throw new Error('微博主动观测模块尚未初始化');
+      const turn = host.getTurn();
+      const callerOrigin = turn?.chatContext?.message.origin
+        ?? turn?.activeReportTask?.origin
+        ?? turn?.reportChatContext?.message.origin;
+      if (callerOrigin?.speakerRole === 'member') {
+        throw new Error('权限不足：当前声纹成员无权操作微博主动观测模块');
+      }
+      const args = toolInput(input, [
+        'action', 'enabled', 'watchWeiboPosts', 'watchGroupChat', 'targetChatId', 'targetThreadId',
+        'targetSenderUids', 'minInterestScore', 'cooldownMinutes', 'maxPerHour', 'maxPerDay',
+        'quietStartHHMM', 'quietEndHHMM', 'model', 'force', 'dryRun', 'itemId', 'summary',
+      ]);
+      const action = args.action === undefined ? 'status' : text(args.action, 'action', 32);
+      if (action === 'status') {
+        return JSON.stringify({ action: 'status', status: await host.weibo.getStatus() });
+      }
+      if (action === 'config') {
+        const patch: Record<string, unknown> = {};
+        if (args.enabled !== undefined) patch.enabled = Boolean(args.enabled);
+        if (args.watchWeiboPosts !== undefined) patch.watchWeiboPosts = Boolean(args.watchWeiboPosts);
+        if (args.watchGroupChat !== undefined) patch.watchGroupChat = Boolean(args.watchGroupChat);
+        if (args.targetChatId !== undefined) patch.targetChatId = text(args.targetChatId, 'targetChatId', 64);
+        if (args.targetThreadId !== undefined) patch.targetThreadId = args.targetThreadId === null ? null : integer(args.targetThreadId, 16, 0, 1_000_000_000);
+        if (args.targetSenderUids !== undefined) patch.targetSenderUids = parseStringArray(args.targetSenderUids, 'targetSenderUids', 20, 32);
+        if (args.minInterestScore !== undefined) patch.minInterestScore = Number(args.minInterestScore);
+        if (args.cooldownMinutes !== undefined) patch.cooldownMinutes = integer(args.cooldownMinutes, 20, 1, 720);
+        if (args.maxPerHour !== undefined) patch.maxPerHour = integer(args.maxPerHour, 2, 1, 20);
+        if (args.maxPerDay !== undefined) patch.maxPerDay = integer(args.maxPerDay, 8, 1, 100);
+        if (args.quietStartHHMM !== undefined) patch.quietStartHHMM = text(args.quietStartHHMM, 'quietStartHHMM', 16);
+        if (args.quietEndHHMM !== undefined) patch.quietEndHHMM = text(args.quietEndHHMM, 'quietEndHHMM', 16);
+        if (args.model !== undefined) patch.model = text(args.model, 'model', 120);
+        const config = host.weibo.updateConfig(patch);
+        return JSON.stringify({ action: 'config', config });
+      }
+      if (action === 'scan_now') {
+        const result = await host.weibo.scanNow({
+          force: args.force === undefined ? true : Boolean(args.force),
+          dryRun: args.dryRun === undefined ? false : Boolean(args.dryRun),
+          ...(args.itemId !== undefined ? { itemId: text(args.itemId, 'itemId', 64) } : {}),
+        });
+        return JSON.stringify({ action: 'scan_now', result });
+      }
+      throw new Error(`Unknown manage_weibo action: ${action}`);
     },
   }];
 

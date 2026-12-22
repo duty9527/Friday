@@ -18,6 +18,7 @@ import { hasOpenAuthCookie, OPEN_AUTH_SENTINEL_TOKEN } from '@friday/web/shared/
 import { errorText } from '@friday/web/shared/format.js';
 import {
   AlertCircleIcon,
+  AlertTriangleIcon,
   ArrowDownIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -247,6 +248,49 @@ interface GreeterView {
   people: GreeterPersonView[];
 }
 
+interface StorageAlertView {
+  config: {
+    enabled: boolean;
+    warnFreeBufferGb: number;
+    criticalFreeBufferGb: number;
+    protectedQuotaWarnPct: number;
+    protectedQuotaCriticalPct: number;
+    minRollingBufferWarnGb: number;
+    minRollingBufferCriticalGb: number;
+    repeatCooldownMinutes: number;
+    recorderStaleSeconds: number;
+    notifyRecovery: boolean;
+  };
+  health: {
+    level: 'ok' | 'warn' | 'critical';
+    issues: Array<{ code: string; severity: 'warn' | 'critical'; summary: string }>;
+    metrics: {
+      fsFreeGb: number | null;
+      minFreeGb: number;
+      warnFreeGb: number;
+      criticalFreeGb: number;
+      totalGb: number;
+      maxStorageGb: number;
+      markedCount: number;
+      savedCount: number;
+      protectedGb: number;
+      protectedPct: number;
+      rollingHeadroomGb: number;
+      storagePaused: boolean;
+      recorderRunning: boolean | null;
+      recorderAgeSec: number | null;
+    };
+  };
+  state: {
+    level: 'ok' | 'warn' | 'critical';
+    lastAlertAt: number;
+    lastCheckedAt: number;
+    lastRecoveryAt: number;
+    alertCount: number;
+    lastSummary: string;
+  };
+}
+
 interface CameraDashboardPayload {
   updatedAt?: number;
   config: {
@@ -279,6 +323,7 @@ interface CameraDashboardPayload {
   privacyGuard?: PrivacyGuardView | null;
   personClassifier?: PersonClassifierView | null;
   greeter?: GreeterView | null;
+  storageAlert?: StorageAlertView | null;
   go2rtc: {
     running: boolean;
     streamCount: number;
@@ -550,6 +595,15 @@ export default function CameraSurface() {
   const [pcDeleteEmpty, setPcDeleteEmpty] = useState(true);
   const [pcBackfillEnabled, setPcBackfillEnabled] = useState(true);
 
+  // Storage alert state
+  const [saEnabled, setSaEnabled] = useState(true);
+  const [saNotifyRecovery, setSaNotifyRecovery] = useState(true);
+  const [saWarnFreeBufGb, setSaWarnFreeBufGb] = useState('5');
+  const [saCritFreeBufGb, setSaCritFreeBufGb] = useState('1.5');
+  const [saProtWarnPct, setSaProtWarnPct] = useState('75');
+  const [saProtCritPct, setSaProtCritPct] = useState('90');
+  const [saCooldownMin, setSaCooldownMin] = useState('180');
+
   // Greeter state
   const [grEnabled, setGrEnabled] = useState(true);
   const [grQuietStart, setGrQuietStart] = useState('23:30');
@@ -629,6 +683,15 @@ export default function CameraSurface() {
           setPcThreshold(String(d.personClassifier.config.threshold ?? 0.3));
           setPcDeleteEmpty(Boolean(d.personClassifier.config.deleteEmpty));
           setPcBackfillEnabled(Boolean(d.personClassifier.config.backfillEnabled));
+        }
+        if (d.storageAlert?.config) {
+          setSaEnabled(Boolean(d.storageAlert.config.enabled));
+          setSaNotifyRecovery(Boolean(d.storageAlert.config.notifyRecovery));
+          setSaWarnFreeBufGb(String(d.storageAlert.config.warnFreeBufferGb ?? 5));
+          setSaCritFreeBufGb(String(d.storageAlert.config.criticalFreeBufferGb ?? 1.5));
+          setSaProtWarnPct(String(d.storageAlert.config.protectedQuotaWarnPct ?? 75));
+          setSaProtCritPct(String(d.storageAlert.config.protectedQuotaCriticalPct ?? 90));
+          setSaCooldownMin(String(d.storageAlert.config.repeatCooldownMinutes ?? 180));
         }
         if (d.greeter?.config) {
           setGrEnabled(Boolean(d.greeter.config.enabled));
@@ -1150,6 +1213,58 @@ export default function CameraSurface() {
     setPcThreshold(String(pc.config.threshold ?? 0.3));
     setPcDeleteEmpty(Boolean(pc.config.deleteEmpty));
     setPcBackfillEnabled(Boolean(pc.config.backfillEnabled));
+  };
+
+  const applyStorageAlertPayload = (sa: StorageAlertView | undefined) => {
+    if (!sa) return;
+    setData(prev => (prev ? { ...prev, storageAlert: sa } : prev));
+    setSaEnabled(Boolean(sa.config.enabled));
+    setSaNotifyRecovery(Boolean(sa.config.notifyRecovery));
+    setSaWarnFreeBufGb(String(sa.config.warnFreeBufferGb ?? 5));
+    setSaCritFreeBufGb(String(sa.config.criticalFreeBufferGb ?? 1.5));
+    setSaProtWarnPct(String(sa.config.protectedQuotaWarnPct ?? 75));
+    setSaProtCritPct(String(sa.config.protectedQuotaCriticalPct ?? 90));
+    setSaCooldownMin(String(sa.config.repeatCooldownMinutes ?? 180));
+  };
+
+  const handleSaveStorageAlert = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyAction('sa:config');
+    try {
+      const res = await callCamera<{ storageAlert?: StorageAlertView }>('storage-alert', {
+        op: 'config',
+        enabled: saEnabled,
+        notifyRecovery: saNotifyRecovery,
+        warnFreeBufferGb: Number(saWarnFreeBufGb) || 5,
+        criticalFreeBufferGb: Number(saCritFreeBufGb) || 1.5,
+        protectedQuotaWarnPct: Number(saProtWarnPct) || 75,
+        protectedQuotaCriticalPct: Number(saProtCritPct) || 90,
+        repeatCooldownMinutes: Number(saCooldownMin) || 180,
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyStorageAlertPayload(res.data?.storageAlert);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleCheckStorageAlert = async () => {
+    setBusyAction('sa:status');
+    try {
+      const res = await callCamera<{ storageAlert?: StorageAlertView }>('storage-alert', {
+        op: 'status',
+      });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyStorageAlertPayload(res.data?.storageAlert);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
   };
 
   const handleSavePersonClassifier = async (e: FormEvent) => {
@@ -2192,6 +2307,41 @@ export default function CameraSurface() {
           </Button>
         </div>
       </div>
+
+      {data?.storageAlert?.health && data.storageAlert.health.level !== 'ok' && (
+        <div
+          className={
+            data.storageAlert.health.level === 'critical'
+              ? 'flex shrink-0 items-start justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive'
+              : 'flex shrink-0 items-start justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300'
+          }
+        >
+          <div className="flex min-w-0 items-start gap-2">
+            <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="font-medium">
+                {data.storageAlert.health.level === 'critical'
+                  ? '摄像头存储严重告警（已接近不可用，可能漏录画面）'
+                  : '摄像头存储空间预警'}
+              </div>
+              <ul className="list-disc pl-4 space-y-0.5">
+                {data.storageAlert.health.issues.map(issue => (
+                  <li key={issue.code}>{issue.summary}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            className="shrink-0"
+            onClick={() => handleTabChange('recordings')}
+          >
+            去清理录像
+          </Button>
+        </div>
+      )}
 
       {tab === 'live' && (
         !selectedCam ? (
@@ -3590,6 +3740,122 @@ export default function CameraSurface() {
                   <Button type="submit" size="sm" variant="outline" loading={busyAction === 'save-global'}>
                     保存存储与模型配置
                   </Button>
+                </form>
+              </CardContent>
+            </Card>
+
+            <Card className="lg:col-span-2">
+              <CardHeader className="pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="inline-flex items-center gap-1.5 text-sm">
+                    <AlertTriangleIcon className="size-4 text-amber-500" />
+                    <span>存储接近不可用告警（Telegram 私聊）</span>
+                  </CardTitle>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge
+                      variant={
+                        data?.storageAlert?.health.level === 'critical'
+                          ? 'destructive'
+                          : data?.storageAlert?.health.level === 'warn'
+                            ? 'secondary'
+                            : 'default'
+                      }
+                      className="text-[10px]"
+                    >
+                      {data?.storageAlert?.health.level === 'critical'
+                        ? '当前：严重告警'
+                        : data?.storageAlert?.health.level === 'warn'
+                          ? '当前：预警'
+                          : '当前：健康'}
+                    </Badge>
+                    {data?.storageAlert?.health.metrics && (
+                      <Badge variant="outline" className="text-[10px]">
+                        受保护 {data.storageAlert.health.metrics.protectedGb.toFixed(1)} GB ({data.storageAlert.health.metrics.protectedPct}%) · 缓冲余 {data.storageAlert.health.metrics.rollingHeadroomGb.toFixed(1)} GB
+                      </Badge>
+                    )}
+                    {Boolean(data?.storageAlert?.state.alertCount) && (
+                      <Badge variant="secondary" className="text-[10px]">
+                        累计告警 {data?.storageAlert?.state.alertCount} 次
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                <CardDescription className="text-xs">
+                  后台每 2 分钟零 Token 巡检：覆盖磁盘余量逼近保留底线、录像暂停/守护异常、以及已标记与收藏片段挤占配额缓冲；异常时仅推送至 Telegram 私聊，并在恢复后补发通知。
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={e => void handleSaveStorageAlert(e)} className="flex flex-col gap-3">
+                  <div className="grid gap-2.5 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={saEnabled} onCheckedChange={v => setSaEnabled(Boolean(v))} />
+                      <span>开启自动巡检告警</span>
+                    </label>
+                    <label className="flex items-center gap-2 rounded-lg border px-2.5 py-2">
+                      <Checkbox checked={saNotifyRecovery} onCheckedChange={v => setSaNotifyRecovery(Boolean(v))} />
+                      <span>恢复正常时推送通知</span>
+                    </label>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
+                      <Label htmlFor="sa-warn-buf" className="shrink-0 text-xs">预警余量(+GB)</Label>
+                      <Input
+                        id="sa-warn-buf"
+                        value={saWarnFreeBufGb}
+                        onChange={e => setSaWarnFreeBufGb(e.target.value)}
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
+                      <Label htmlFor="sa-crit-buf" className="shrink-0 text-xs">严重余量(+GB)</Label>
+                      <Input
+                        id="sa-crit-buf"
+                        value={saCritFreeBufGb}
+                        onChange={e => setSaCritFreeBufGb(e.target.value)}
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
+                      <Label htmlFor="sa-prot-warn" className="shrink-0 text-xs">受保护预警(%)</Label>
+                      <Input
+                        id="sa-prot-warn"
+                        value={saProtWarnPct}
+                        onChange={e => setSaProtWarnPct(e.target.value)}
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5">
+                      <Label htmlFor="sa-prot-crit" className="shrink-0 text-xs">受保护严重(%)</Label>
+                      <Input
+                        id="sa-prot-crit"
+                        value={saProtCritPct}
+                        onChange={e => setSaProtCritPct(e.target.value)}
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 rounded-lg border px-2.5 py-1.5 sm:col-span-2">
+                      <Label htmlFor="sa-cooldown" className="shrink-0 text-xs">同级复报冷却(分)</Label>
+                      <Input
+                        id="sa-cooldown"
+                        value={saCooldownMin}
+                        onChange={e => setSaCooldownMin(e.target.value)}
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      loading={busyAction === 'sa:status'}
+                      disabled={Boolean(busyAction)}
+                      onClick={() => void handleCheckStorageAlert()}
+                    >
+                      立即检查存储健康
+                    </Button>
+                    <Button type="submit" size="sm" loading={busyAction === 'sa:config'} disabled={Boolean(busyAction)}>
+                      保存存储告警配置
+                    </Button>
+                  </div>
                 </form>
               </CardContent>
             </Card>

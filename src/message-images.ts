@@ -7,7 +7,13 @@ import { imageMime, MEDIA_LIMIT } from './wechat-inbound.js';
 export async function messageImages(text: string, supportsImages: boolean) {
   let event: { kind?: string; attachments?: AttachmentView[]; message?: { attachments?: AttachmentView[] } };
   try { event = JSON.parse(text); } catch { return { text, images: [] }; }
-  if (event.kind !== 'CHAT' && event.kind !== 'TASK' && event.kind !== 'FOLLOWUP' && event.kind !== 'BOSS_DECISION') {
+  if (
+    event.kind !== 'CHAT'
+    && event.kind !== 'TASK'
+    && event.kind !== 'FOLLOWUP'
+    && event.kind !== 'BOSS_DECISION'
+    && event.kind !== 'WEIBO_COMMENTARY'
+  ) {
     return { text, images: [] };
   }
   const attachments = event.kind === 'CHAT'

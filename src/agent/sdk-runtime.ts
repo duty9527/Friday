@@ -82,7 +82,7 @@ export interface AgentFactory {
   resolveWorkerModel?: (input: WorkerModelResolutionInput) => { model: string; tier: ModelTier };
   updateModelConfig?: (tiers: ModelTierConfig, nextRouterProvider: string, nextRouterModelId: string, disabledProviders?: string[]) => void;
   onModelUsage?: (entry: {
-    actor: Exclude<Role, 'blogger'> | 'compaction';
+    actor: Exclude<Role, 'blogger' | 'observer'> | 'compaction';
     sessionId: string;
     provider: string;
     model: string;
@@ -414,7 +414,7 @@ export class SdkAgent implements AgentPort {
     private readonly role: Role = 'worker',
     private readonly primaryModel?: () => NonNullable<AgentSession['model']> | undefined,
     private readonly onModelUsage?: (entry: {
-      actor: Exclude<Role, 'blogger'> | 'compaction';
+      actor: Exclude<Role, 'blogger' | 'observer'> | 'compaction';
       provider: string;
       model: string;
       status: 'completed' | 'failed' | 'interrupted';
@@ -448,7 +448,7 @@ export class SdkAgent implements AgentPort {
               : 'completed';
           try {
             this.onModelUsage?.({
-              actor: this.role === 'blogger' ? 'dreamer' : this.role,
+              actor: (this.role === 'blogger' || this.role === 'observer') ? 'dreamer' : this.role,
               provider: event.message.provider || this.session.model?.provider || this.configuredModel?.provider || 'unknown',
               model: event.message.model || this.session.model?.id || this.configuredModel?.id || 'unknown',
               status: usageStatus,
@@ -1018,7 +1018,7 @@ export async function realFactory(home: string, config: {
       let selectedModel = role === 'router' ? activeRouterModel : activeWorkerModel;
       let effectiveProvider = role === 'router' ? routerProvider : activeProvider;
       let cliModelId: string | undefined;
-      const isEphemeralRole = role === 'dreamer' || role === 'distiller' || role === 'blogger';
+      const isEphemeralRole = role === 'dreamer' || role === 'distiller' || role === 'blogger' || role === 'observer';
       const requestedWorkerModel = (role === 'worker' || isEphemeralRole)
         ? (options?.model || options?.tier
             ? resolveWorkerModelFromTiers(currentModelTiers, { model: options.model, tier: options.tier, profile: options.profile }).model
