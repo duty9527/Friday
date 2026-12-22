@@ -432,7 +432,7 @@ export interface RouterToolsHost {
   weibo?: {
     getStatus: () => unknown | Promise<unknown>;
     updateConfig: (patch: Record<string, unknown>) => unknown;
-    scanNow: (input?: { force?: boolean; dryRun?: boolean; itemId?: string }) => Promise<unknown>;
+    scanNow: (input?: { force?: boolean; dryRun?: boolean; itemId?: string; mode?: 'commentary' | 'relay' | 'both' }) => Promise<unknown>;
   };
 }
 
@@ -1622,7 +1622,7 @@ export function createRouterTools(
     },
   }, {
     name: 'manage_weibo',
-    description: 'Manage F.R.I.D.A.Y.\'s proactive Weibo post & Weibo groupchat observer/commentator for Telegram groups. Input JSON {action?: "status"|"config"|"scan_now", enabled?, watchWeiboPosts?, watchGroupChat?, targetChatId?, targetThreadId?, targetSenderUids?, minInterestScore?, cooldownMinutes?, maxPerHour?, maxPerDay?, quietStartHHMM?, quietEndHHMM?, model?, force?, dryRun?, itemId?, summary?}.',
+    description: 'Manage F.R.I.D.A.Y.\'s Weibo groupchat context-aware Telegram relay and proactive Weibo/groupchat commentary. Input JSON {action?: "status"|"config"|"scan_now", enabled?, watchWeiboPosts?, watchGroupChat?, relayGroupChat?, relaySettleSec?, relayMaxContextMessages?, relayContextWindowMin?, relayAiContextFilter?, relayContextModel?, targetChatId?, targetThreadId?, targetSenderUids?, minInterestScore?, cooldownMinutes?, maxPerHour?, maxPerDay?, quietStartHHMM?, quietEndHHMM?, model?, mode?: "commentary"|"relay"|"both", force?, dryRun?, itemId?, summary?}.',
     execute: async input => {
       if (host.isClosing()) throw new Error('Service is shutting down');
       if (!host.weibo) throw new Error('微博主动观测模块尚未初始化');
@@ -1634,9 +1634,12 @@ export function createRouterTools(
         throw new Error('权限不足：当前声纹成员无权操作微博主动观测模块');
       }
       const args = toolInput(input, [
-        'action', 'enabled', 'watchWeiboPosts', 'watchGroupChat', 'targetChatId', 'targetThreadId',
+        'action', 'enabled', 'watchWeiboPosts', 'watchGroupChat',
+        'relayGroupChat', 'relaySettleSec', 'relayMaxContextMessages', 'relayContextWindowMin',
+        'relayAiContextFilter', 'relayContextModel',
+        'targetChatId', 'targetThreadId',
         'targetSenderUids', 'minInterestScore', 'cooldownMinutes', 'maxPerHour', 'maxPerDay',
-        'quietStartHHMM', 'quietEndHHMM', 'model', 'force', 'dryRun', 'itemId', 'summary',
+        'quietStartHHMM', 'quietEndHHMM', 'model', 'mode', 'force', 'dryRun', 'itemId', 'summary',
       ]);
       const action = args.action === undefined ? 'status' : text(args.action, 'action', 32);
       if (action === 'status') {
@@ -1647,6 +1650,12 @@ export function createRouterTools(
         if (args.enabled !== undefined) patch.enabled = Boolean(args.enabled);
         if (args.watchWeiboPosts !== undefined) patch.watchWeiboPosts = Boolean(args.watchWeiboPosts);
         if (args.watchGroupChat !== undefined) patch.watchGroupChat = Boolean(args.watchGroupChat);
+        if (args.relayGroupChat !== undefined) patch.relayGroupChat = Boolean(args.relayGroupChat);
+        if (args.relaySettleSec !== undefined) patch.relaySettleSec = integer(args.relaySettleSec, 15, 0, 180);
+        if (args.relayMaxContextMessages !== undefined) patch.relayMaxContextMessages = integer(args.relayMaxContextMessages, 6, 0, 15);
+        if (args.relayContextWindowMin !== undefined) patch.relayContextWindowMin = integer(args.relayContextWindowMin, 30, 5, 180);
+        if (args.relayAiContextFilter !== undefined) patch.relayAiContextFilter = Boolean(args.relayAiContextFilter);
+        if (args.relayContextModel !== undefined) patch.relayContextModel = text(args.relayContextModel, 'relayContextModel', 120);
         if (args.targetChatId !== undefined) patch.targetChatId = text(args.targetChatId, 'targetChatId', 64);
         if (args.targetThreadId !== undefined) patch.targetThreadId = args.targetThreadId === null ? null : integer(args.targetThreadId, 16, 0, 1_000_000_000);
         if (args.targetSenderUids !== undefined) patch.targetSenderUids = parseStringArray(args.targetSenderUids, 'targetSenderUids', 20, 32);
@@ -1661,10 +1670,13 @@ export function createRouterTools(
         return JSON.stringify({ action: 'config', config });
       }
       if (action === 'scan_now') {
+        const rawMode = args.mode === undefined ? undefined : text(args.mode, 'mode', 16);
+        const mode = rawMode === 'commentary' || rawMode === 'relay' || rawMode === 'both' ? rawMode : undefined;
         const result = await host.weibo.scanNow({
           force: args.force === undefined ? true : Boolean(args.force),
           dryRun: args.dryRun === undefined ? false : Boolean(args.dryRun),
           ...(args.itemId !== undefined ? { itemId: text(args.itemId, 'itemId', 64) } : {}),
+          ...(mode ? { mode } : {}),
         });
         return JSON.stringify({ action: 'scan_now', result });
       }

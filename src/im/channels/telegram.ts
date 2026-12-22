@@ -31,7 +31,20 @@ import {
 
 const TELEGRAM_MAX_TEXT_LEN = 4_000;
 const TELEGRAM_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 const TELEGRAM_ALLOWED_UPDATES = ['message', 'edited_message', 'callback_query', 'my_chat_member'];
+
+function stripBasicTelegramHtml(html: string): string {
+  return html
+    .replace(/<\/?blockquote(?:\s+expandable)?>/gi, '\n')
+    .replace(/<\/?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|tg-spoiler|a(?:\s+[^>]*)?)>/gi, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 const MIME_EXT: Record<string, string> = {
   'image/png': '.png',
   'image/jpeg': '.jpg',
@@ -530,6 +543,7 @@ export class TelegramChannelAdapter implements ImChannelAdapter {
       replyToMessageId?: string;
       caption?: string;
       animation?: boolean;
+      photo?: boolean;
       replyMarkup?: Record<string, unknown>;
       messageThreadId?: number;
     },
@@ -548,55 +562,83 @@ export class TelegramChannelAdapter implements ImChannelAdapter {
         throw new Error('Telegram 附件大小必须在 1 字节至 50 MiB 之间');
       }
       const isAnimation = Boolean(options.animation && fileName.toLowerCase().endsWith('.gif'));
-      const method = isAnimation ? 'sendAnimation' : 'sendDocument';
-      const fieldName = isAnimation ? 'animation' : 'document';
-      const mimeType = isAnimation ? 'image/gif' : 'application/octet-stream';
+      const detectedImageMime = options.photo && !isAnimation && bytes.length <= TELEGRAM_MAX_PHOTO_BYTES
+        ? imageMime(bytes)
+        : undefined;
+      const tryPhoto = Boolean(
+        detectedImageMime
+        && (detectedImageMime === 'image/jpeg' || detectedImageMime === 'image/png' || detectedImageMime === 'image/webp'),
+      );
 
-      const form = new FormData();
-      form.append('chat_id', options.target);
-      if (options.messageThreadId !== undefined) {
-        form.append('message_thread_id', String(options.messageThreadId));
-      }
-      if (options.replyToMessageId && /^\d+$/.test(options.replyToMessageId)) {
-        form.append('reply_to_message_id', options.replyToMessageId);
-      }
-      if (options.caption) {
-        form.append('caption', options.caption.slice(0, 1024));
-      }
-      if (options.replyMarkup) {
-        form.append('reply_markup', JSON.stringify(options.replyMarkup));
-      }
-      const bodyView = new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
-      form.append(fieldName, new Blob([bodyView], { type: mimeType }), fileName);
+      const uploadAs = async (mode: 'animation' | 'photo' | 'document') => {
+        const method = mode === 'animation' ? 'sendAnimation' : mode === 'photo' ? 'sendPhoto' : 'sendDocument';
+        const fieldName = mode === 'animation' ? 'animation' : mode === 'photo' ? 'photo' : 'document';
+        const mimeType = mode === 'animation'
+          ? 'image/gif'
+          : mode === 'photo' && detectedImageMime
+            ? detectedImageMime
+            : 'application/octet-stream';
 
-      const base = normalizeTelegramApiBase(channel.apiBase);
-      let res: Response;
-      try {
-        res = await fetch(`${base}/bot${channel.botToken}/${method}`, {
-          method: 'POST',
-          body: form,
-          redirect: 'error',
-          signal: buildRequestSignal(30_000, this.ctx.shutdownSignal),
-        });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : 'Network error';
-        throw new Error(`Telegram ${method} 失败: ${sanitizeImError(redactBotToken(msg, channel.botToken), [channel.botToken])}`);
-      }
-      if (!res.ok) {
-        throw new Error(`Telegram ${method} 失败: HTTP ${res.status}`);
-      }
-      const rawText = await res.text().catch(() => '');
-      if (rawText) {
+        const form = new FormData();
+        form.append('chat_id', options.target);
+        if (options.messageThreadId !== undefined) {
+          form.append('message_thread_id', String(options.messageThreadId));
+        }
+        if (options.replyToMessageId && /^\d+$/.test(options.replyToMessageId)) {
+          form.append('reply_to_message_id', options.replyToMessageId);
+        }
+        if (options.caption) {
+          form.append('caption', options.caption.slice(0, 1024));
+        }
+        if (options.replyMarkup) {
+          form.append('reply_markup', JSON.stringify(options.replyMarkup));
+        }
+        const bodyView = new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
+        form.append(fieldName, new Blob([bodyView], { type: mimeType }), fileName);
+
+        const base = normalizeTelegramApiBase(channel.apiBase);
+        let res: Response;
         try {
-          const parsed = JSON.parse(rawText) as { ok?: boolean; description?: string };
-          if (parsed.ok === false) {
-            throw new Error(sanitizeImError(redactBotToken(parsed.description ?? `Telegram ${method} 返回失败`, channel.botToken), [channel.botToken]));
+          res = await fetch(`${base}/bot${channel.botToken}/${method}`, {
+            method: 'POST',
+            body: form,
+            redirect: 'error',
+            signal: buildRequestSignal(30_000, this.ctx.shutdownSignal),
+          });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : 'Network error';
+          throw new Error(`Telegram ${method} 失败: ${sanitizeImError(redactBotToken(msg, channel.botToken), [channel.botToken])}`);
+        }
+        if (!res.ok) {
+          throw new Error(`Telegram ${method} 失败: HTTP ${res.status}`);
+        }
+        const rawText = await res.text().catch(() => '');
+        if (rawText) {
+          try {
+            const parsed = JSON.parse(rawText) as { ok?: boolean; description?: string };
+            if (parsed.ok === false) {
+              throw new Error(sanitizeImError(redactBotToken(parsed.description ?? `Telegram ${method} 返回失败`, channel.botToken), [channel.botToken]));
+            }
+          } catch (err) {
+            if (err instanceof SyntaxError) return;
+            throw err;
           }
-        } catch (err) {
-          if (err instanceof SyntaxError) return;
-          throw err;
+        }
+      };
+
+      if (isAnimation) {
+        await uploadAs('animation');
+        return;
+      }
+      if (tryPhoto) {
+        try {
+          await uploadAs('photo');
+          return;
+        } catch {
+          // Photo dimension/format constraints can reject valid images; fall back to document cleanly.
         }
       }
+      await uploadAs('document');
     });
   }
 
@@ -632,20 +674,61 @@ export class TelegramChannelAdapter implements ImChannelAdapter {
       };
 
       if (cleanText.trim().length > 0) {
-        const chunks = splitTelegramText(cleanText, TELEGRAM_MAX_TEXT_LEN);
-        for (let i = 0; i < chunks.length; i++) {
-          const payload: Record<string, unknown> = {
+        const useHtml = options?.parseMode === 'HTML' && cleanText.length <= TELEGRAM_MAX_TEXT_LEN;
+        if (useHtml) {
+          const htmlPayload: Record<string, unknown> = {
             chat_id: options?.target,
-            text: chunks[i],
+            text: cleanText,
+            parse_mode: 'HTML',
             ...(options?.messageThreadId !== undefined ? { message_thread_id: options.messageThreadId } : {}),
           };
-          if (i === 0 && options?.replyToMessageId && /^\d+$/.test(options.replyToMessageId)) {
-            payload.reply_to_message_id = Number(options.replyToMessageId);
+          if (options?.replyToMessageId && /^\d+$/.test(options.replyToMessageId)) {
+            htmlPayload.reply_to_message_id = Number(options.replyToMessageId);
           }
-          if (i === chunks.length - 1 && options?.replyMarkup) {
-            payload.reply_markup = options.replyMarkup;
+          if (options?.replyMarkup) {
+            htmlPayload.reply_markup = options.replyMarkup;
           }
-          await sendMessage(payload);
+          try {
+            await sendMessage(htmlPayload);
+          } catch (htmlErr) {
+            // If Telegram rejects HTML markup (e.g. HTTP 400 parse error), gracefully retry as plain text
+            const fallbackText = (options?.plainTextFallback?.trim() || stripBasicTelegramHtml(cleanText)).trim();
+            if (!fallbackText) throw htmlErr;
+            const fallbackChunks = splitTelegramText(fallbackText, TELEGRAM_MAX_TEXT_LEN);
+            for (let i = 0; i < fallbackChunks.length; i++) {
+              const fbPayload: Record<string, unknown> = {
+                chat_id: options?.target,
+                text: fallbackChunks[i],
+                ...(options?.messageThreadId !== undefined ? { message_thread_id: options.messageThreadId } : {}),
+              };
+              if (i === 0 && options?.replyToMessageId && /^\d+$/.test(options.replyToMessageId)) {
+                fbPayload.reply_to_message_id = Number(options.replyToMessageId);
+              }
+              if (i === fallbackChunks.length - 1 && options?.replyMarkup) {
+                fbPayload.reply_markup = options.replyMarkup;
+              }
+              await sendMessage(fbPayload);
+            }
+          }
+        } else {
+          const plainSource = options?.parseMode === 'HTML'
+            ? (options.plainTextFallback?.trim() || stripBasicTelegramHtml(cleanText))
+            : cleanText;
+          const chunks = splitTelegramText(plainSource, TELEGRAM_MAX_TEXT_LEN);
+          for (let i = 0; i < chunks.length; i++) {
+            const payload: Record<string, unknown> = {
+              chat_id: options?.target,
+              text: chunks[i],
+              ...(options?.messageThreadId !== undefined ? { message_thread_id: options.messageThreadId } : {}),
+            };
+            if (i === 0 && options?.replyToMessageId && /^\d+$/.test(options.replyToMessageId)) {
+              payload.reply_to_message_id = Number(options.replyToMessageId);
+            }
+            if (i === chunks.length - 1 && options?.replyMarkup) {
+              payload.reply_markup = options.replyMarkup;
+            }
+            await sendMessage(payload);
+          }
         }
       }
 

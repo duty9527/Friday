@@ -110,6 +110,9 @@ export interface ImSendOptions {
   waitForCompletion?: boolean;
   replyMarkup?: Record<string, unknown>;
   messageThreadId?: number;
+  parseMode?: 'HTML';
+  /** Plain-text fallback if Telegram rejects HTML parsing so delivery never drops silently. */
+  plainTextFallback?: string;
 }
 
 export interface FastpathTurnInput {

@@ -380,7 +380,7 @@ export class Coordinator {
     return this.weiboCommentary.updateConfig(patch);
   }
 
-  scanWeiboCommentaryNow(options?: { force?: boolean; dryRun?: boolean; itemId?: string }): Promise<WeiboScanNowResult> {
+  scanWeiboCommentaryNow(options?: { force?: boolean; dryRun?: boolean; itemId?: string; mode?: 'commentary' | 'relay' | 'both' }): Promise<WeiboScanNowResult> {
     return this.weiboCommentary.scanNow(options);
   }
 

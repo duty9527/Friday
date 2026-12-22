@@ -6,19 +6,28 @@ import test from 'node:test';
 import { offlineFactory } from '../src/agent/offline-simulator.js';
 import { Coordinator } from '../src/coordinator.js';
 import { evaluateWeiboInterest } from '../src/decision.js';
+import { ImGateway } from '../src/im.js';
 import { isOriginAccessible } from '../src/orchestrator/router-tools.js';
 import {
+  parseContextFilterJsonReply,
   parseObserverJsonReply,
   WeiboCommentaryController,
 } from '../src/orchestrator/weibo-commentary.js';
 import {
+  cleanWeiboMediaFileName,
   DEFAULT_WEIBO_COMMENTARY_CONFIG,
+  escapeTelegramHtml,
+  formatGroupRelayTelegramPayload,
   isInShanghaiQuietWindow,
   isTrivialWeiboCandidate,
   loadWeiboCommentaryConfig,
+  parseWeiboQuoteMessage,
   resolveSafeLocalImages,
+  resolveSafeWeiboMediaFiles,
   saveWeiboCommentaryConfig,
   scanWeiboArchives,
+  scanWeiboGroupRelayBatches,
+  selectFallbackGroupContext,
 } from '../src/weibo-observer.js';
 
 const TINY_PNG = Buffer.from(
@@ -388,6 +397,333 @@ test('WeiboCommentaryController initializes baseline without replaying old posts
     const updatedCfg = coord.configureWeiboCommentary({ maxPerDay: 6 });
     assert.equal(updatedCfg.maxPerDay, 6);
   } finally {
+    await coord.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Weibo groupchat relay parses native quotes, formats expandable blockquotes safely, resolves photos/PDFs, and filters context', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'weibo-relay-unit-'));
+  try {
+    const cleanDir = join(dir, 'clean_history');
+    const chatMediaDir = join(dir, 'chat_media_downloads');
+    mkdirSync(cleanDir, { recursive: true });
+    mkdirSync(chatMediaDir, { recursive: true });
+
+    const pdfPath = join(chatMediaDir, 'img_5379052739498940_AI 重要信号讨论纪要（拾象 Best Ideas）.pdf');
+    const pngPath = join(chatMediaDir, 'img_5379049795095501_IMG_20261222.png');
+    writeFileSync(pdfPath, '%PDF-1.4 sample pdf body');
+    writeFileSync(pngPath, TINY_PNG);
+
+    assert.equal(cleanWeiboMediaFileName(pdfPath), 'AI 重要信号讨论纪要（拾象 Best Ideas）.pdf');
+    assert.equal(escapeTelegramHtml('a < b & c > d'), 'a &lt; b &amp; c &gt; d');
+
+    const parsedQuote = parseWeiboQuoteMessage(
+      '「@金陵琥珀雪:好奇怪，我左手臂打的疫苗，右手臂发胀」\n- - - - - - - - - - - - - - -\n你可能练成了乾坤大挪移',
+    );
+    assert.equal(parsedQuote.quote, '@金陵琥珀雪:好奇怪，我左手臂打的疫苗，右手臂发胀');
+    assert.equal(parsedQuote.body, '你可能练成了乾坤大挪移');
+
+    writeFileSync(
+      join(cleanDir, '2026-12-22.jsonl'),
+      [
+        JSON.stringify({
+          id: 'm1',
+          time: '2026-12-22 22:17:39',
+          date: '2026-12-22',
+          sender: 'tombkeeper',
+          sender_uid: '1401527553',
+          message: '拾象科技的《深度讨论 AI 重要信号》值得看看',
+          text_clean: '拾象科技的《深度讨论 AI 重要信号》值得看看',
+          msg_type: 'text',
+        }),
+        JSON.stringify({
+          id: 'm2',
+          time: '2026-12-22 22:25:00',
+          date: '2026-12-22',
+          sender: '系统',
+          sender_uid: '0',
+          message: '某人加入了群聊',
+          msg_type: 'system',
+        }),
+        JSON.stringify({
+          id: 'm3',
+          time: '2026-12-22 22:26:16',
+          date: '2026-12-22',
+          sender: '梦星河200602',
+          sender_uid: '7953761169',
+          message: '分享文件',
+          text_clean: '分享文件',
+          msg_type: 'image',
+          downloaded_media: pdfPath,
+        }),
+        JSON.stringify({
+          id: 'm4',
+          time: '2026-12-22 22:26:21',
+          date: '2026-12-22',
+          sender: '梦星河200602',
+          sender_uid: '7953761169',
+          message: '这个吗',
+          text_clean: '这个吗',
+          msg_type: 'text',
+        }),
+        JSON.stringify({
+          id: 'm5',
+          time: '2026-12-22 22:27:58',
+          date: '2026-12-22',
+          sender: 'tombkeeper',
+          sender_uid: '1401527553',
+          message: '对',
+          text_clean: '对',
+          msg_type: 'text',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const cfg = {
+      ...DEFAULT_WEIBO_COMMENTARY_CONFIG,
+      sourceDir: dir,
+      relaySettleSec: 15,
+      relayMaxContextMessages: 6,
+      relayContextWindowMin: 30,
+    };
+
+    const scan = scanWeiboGroupRelayBatches({
+      config: cfg,
+      relayedGroupIds: new Set(['m1']),
+      nowMs: Date.parse('2026-12-22T22:28:30+08:00'),
+    });
+    assert.equal(scan.sourceAvailable, true);
+    assert.equal(scan.pendingBatches.length, 1);
+    const batch = scan.pendingBatches[0]!;
+    assert.equal(batch.itemId, 'm5');
+    // System notice m2 skipped; earlier tombkeeper opener m1 + m3 + m4 are in beforeContext!
+    assert.deepEqual(batch.beforeContext.map(m => m.id), ['m1', 'm3', 'm4']);
+
+    // Heuristic fallback selects recent context & PDF record for short reply "对"
+    const fallbackSel = selectFallbackGroupContext(batch, 6);
+    assert.ok(fallbackSel.selectedContext.some(m => m.id === 'm3'));
+    assert.ok(fallbackSel.selectedContext.some(m => m.id === 'm4'));
+    assert.equal(fallbackSel.mediaContextRecords[0]?.id, 'm3');
+
+    // Media resolver classifies PNG as photo, PDF as document, and blocks traversal
+    const resolvedMedia = await resolveSafeWeiboMediaFiles(
+      [{ path: pngPath }, { path: pdfPath }, { path: '/etc/passwd' }],
+      dir,
+      4,
+    );
+    assert.equal(resolvedMedia.length, 2);
+    assert.equal(resolvedMedia[0]!.kind, 'photo');
+    assert.equal(resolvedMedia[1]!.kind, 'document');
+    assert.equal(resolvedMedia[1]!.displayName, 'AI 重要信号讨论纪要（拾象 Best Ideas）.pdf');
+
+    // Expandable blockquote HTML rendering
+    const formatted = formatGroupRelayTelegramPayload({
+      batch,
+      selectedContext: batch.beforeContext,
+      contextSummary: '群友分享拾象科技纪要 PDF 询问是否是前面推荐的文章',
+    });
+    assert.match(formatted.telegramHtml, /<b>#群聊 · tombkeeper<\/b>/);
+    assert.match(formatted.telegramHtml, /<blockquote expandable>💬 <b>相关上下文<\/b>（3 条）/);
+    assert.match(formatted.telegramHtml, /AI 重要信号讨论纪要（拾象 Best Ideas）\.pdf/);
+    assert.ok(formatted.telegramHtml.endsWith('</blockquote>'));
+    assert.ok(formatted.telegramHtml.length <= 3800);
+    assert.match(formatted.plainText, /#群聊 · tombkeeper/);
+    assert.match(formatted.plainText, /相关上下文/);
+
+    // AI context filter JSON parser sanitizes out-of-range & non-relevant media indices
+    const parsedAi = parseContextFilterJsonReply(
+      '```json\n{"relevantIndices":[3,1,99,1],"includeMediaIndices":[2,3],"summary":"  确认推荐文档  "}\n```',
+      3,
+      6,
+    );
+    assert.equal(parsedAi.ok, true);
+    if (parsedAi.ok) {
+      assert.deepEqual(parsedAi.relevantIndices, [1, 3]);
+      assert.deepEqual(parsedAi.includeMediaIndices, [3]);
+      assert.equal(parsedAi.summary, '确认推荐文档');
+    }
+    assert.equal(parseContextFilterJsonReply('not json', 3, 6).ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WeiboCommentaryController relays groupchat with AI-selected context & PDF even during quiet hours and delivers HTML + media via ImGateway', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'friday-weibo-relay-e2e-'));
+  const weiboDir = join(home, 'weibo_cron');
+  const cleanDir = join(weiboDir, 'clean_history');
+  const chatMediaDir = join(weiboDir, 'chat_media_downloads');
+  mkdirSync(cleanDir, { recursive: true });
+  mkdirSync(chatMediaDir, { recursive: true });
+
+  const pdfPath = join(chatMediaDir, 'img_5379052739498940_AI纪要.pdf');
+  const pngPath = join(chatMediaDir, 'img_5379052739498941_chart.png');
+  writeFileSync(pdfPath, '%PDF-1.4 test document');
+  writeFileSync(pngPath, TINY_PNG);
+
+  // Seed historical message for baseline watermark
+  writeFileSync(
+    join(cleanDir, '2026-12-22.jsonl'),
+    `${JSON.stringify({
+      id: 'old-g1',
+      time: '2026-12-22 20:00:00',
+      date: '2026-12-22',
+      sender: 'tombkeeper',
+      sender_uid: '1401527553',
+      message: '历史消息不应补推',
+      msg_type: 'text',
+    })}\n`,
+  );
+
+  // Use 02:00 Shanghai time (inside quiet hours 23:30-07:30!) to verify relay still works while commentary stays silent!
+  let fakeNow = Date.parse('2026-12-23T02:00:00+08:00');
+  const coord = new Coordinator(home, offlineFactory(1), {
+    skipExecutor: true,
+    now: () => fakeNow,
+    weiboCommentaryEnabled: true,
+    weiboCheckIntervalMs: 1_000,
+    cameraStorageWatchdogEnabled: false,
+    pluginAutoRefresh: false,
+  });
+
+  const sentCalls: Array<{ url: string; json?: Record<string, unknown>; formMethod?: string }> = [];
+  const originalFetch = globalThis.fetch;
+  let failHtmlOnce = true;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/sendMessage')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      sentCalls.push({ url, json: body });
+      // Verify graceful plain-text fallback if HTML parsing fails on first attempt
+      if (body.parse_mode === 'HTML' && failHtmlOnce) {
+        failHtmlOnce = false;
+        return new Response(JSON.stringify({ ok: false, description: 'Bad Request: can\'t parse entities' }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 777 } }), { status: 200 });
+    }
+    if (url.includes('/sendPhoto') || url.includes('/sendDocument')) {
+      const method = url.includes('/sendPhoto') ? 'sendPhoto' : 'sendDocument';
+      sentCalls.push({ url, formMethod: method });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 778 } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+  }) as typeof fetch;
+
+  const gateway = new ImGateway(coord);
+
+  try {
+    coord.store.saveImChannel({
+      id: 'tg-livis',
+      platform: 'telegram',
+      name: 'Livis',
+      enabled: true,
+      notifyAll: false,
+      botToken: '123456:FAKE',
+      accountId: '@livis_duty_bot',
+      defaultTarget: '5094804721',
+      allowedSenders: [],
+      inboundCount: 0,
+      outboundCount: 0,
+      createdAt: fakeNow,
+      updatedAt: fakeNow,
+    });
+
+    saveWeiboCommentaryConfig(home, {
+      enabled: true,
+      sourceDir: weiboDir,
+      relayGroupChat: true,
+      relaySettleSec: 10,
+      relayAiContextFilter: true,
+      targetChatId: '-1003746814794',
+      targetThreadId: 16,
+      quietStartHHMM: '23:30',
+      quietEndHHMM: '07:30',
+    });
+
+    const ctrl = new WeiboCommentaryController({
+      home,
+      store: coord.store,
+      factory: offlineFactory(1),
+      modelHub: coord.modelHub,
+      mode: 'offline',
+      runtime: { now: () => fakeNow, weiboCommentaryEnabled: true, weiboCheckIntervalMs: 1_000 },
+      isClosing: () => false,
+      notifyOutbound: () => {},
+    });
+
+    // 1. First boot establishes both commentary & relay watermarks without replaying old-g1
+    const initRes = await ctrl.scanNow({ force: false });
+    assert.equal(initRes.relayed, 0);
+    assert.equal(initRes.posted, 0);
+
+    // 2. New groupchat messages arrive at 02:05 (during quiet hours!): PDF + question + tk's "对" + tk's image
+    writeFileSync(
+      join(cleanDir, '2026-12-23.jsonl'),
+      [
+        JSON.stringify({
+          id: 'ctx-1',
+          time: '2026-12-23 02:04:00',
+          date: '2026-12-23',
+          sender: '梦星河200602',
+          sender_uid: '7953761169',
+          message: '分享文件',
+          msg_type: 'image',
+          downloaded_media: pdfPath,
+        }),
+        JSON.stringify({
+          id: 'ctx-2',
+          time: '2026-12-23 02:04:08',
+          date: '2026-12-23',
+          sender: '梦星河200602',
+          sender_uid: '7953761169',
+          message: '这个吗',
+          msg_type: 'text',
+        }),
+        JSON.stringify({
+          id: 'tk-1',
+          time: '2026-12-23 02:04:30',
+          date: '2026-12-23',
+          sender: 'tombkeeper',
+          sender_uid: '1401527553',
+          message: '对',
+          msg_type: 'text',
+          downloaded_media: pngPath,
+        }),
+      ].join('\n') + '\n',
+    );
+    fakeNow = Date.parse('2026-12-23T02:05:00+08:00');
+
+    // Dry-run preview works cleanly without posting
+    const dryPreview = await ctrl.scanNow({ force: true, dryRun: true, mode: 'relay' });
+    assert.equal(dryPreview.relayed, 0);
+    assert.equal(dryPreview.relays.length, 1);
+    assert.equal(dryPreview.relays[0]!.outcome, 'dry_run');
+    assert.match(dryPreview.relays[0]!.telegramHtml ?? '', /<blockquote expandable>/);
+    assert.equal(dryPreview.relays[0]!.mediaCount, 2);
+
+    // Live automatic scan during quiet hours STILL relays tk-1 immediately, while commentary stays silent!
+    const liveRes = await ctrl.scanNow({ force: false });
+    assert.equal(liveRes.relayed, 1);
+    assert.equal(liveRes.posted, 0);
+    assert.equal(liveRes.relays[0]!.outcome, 'relayed');
+    assert.equal(liveRes.relays[0]!.filterSource, 'ai');
+    assert.equal(liveRes.relays[0]!.mediaCount, 2);
+
+    // Flush ImGateway outbound delivery -> sends HTML (retries plain on 400), then photo + PDF document!
+    await gateway.flushOutboundUpdates();
+    const htmlCall = sentCalls.find(c => c.json?.parse_mode === 'HTML');
+    assert.ok(htmlCall, 'expected HTML sendMessage attempt');
+    assert.equal(htmlCall.json?.message_thread_id, 16);
+    assert.match(String(htmlCall.json?.text ?? ''), /<blockquote expandable>/);
+    const plainRetry = sentCalls.find(c => c.json && !c.json.parse_mode);
+    assert.ok(plainRetry, 'expected automatic plain-text fallback after HTTP 400 HTML error');
+    assert.ok(sentCalls.some(c => c.formMethod === 'sendPhoto'), 'expected sendPhoto for PNG');
+    assert.ok(sentCalls.some(c => c.formMethod === 'sendDocument'), 'expected sendDocument for PDF');
+  } finally {
+    globalThis.fetch = originalFetch;
+    await gateway.close();
     await coord.close();
     rmSync(home, { recursive: true, force: true });
   }

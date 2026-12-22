@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { formatInboundMarqueePreview, notifyCs80Inbound, notifyCs80Scene } from '../cs80-scene.js';
 import { resolveEnv } from '../paths.js';
 import { tryPluginVoiceFastpath } from '../plugin.js';
@@ -1287,14 +1287,48 @@ export class ImGateway {
     }
 
     try {
-      await this.sendToChannel(ch.id, outboundText, {
+      const useTelegramHtml = Boolean(
+        route.channel === 'telegram'
+        && ch.botToken
+        && !ch.webhookUrl
+        && typeof msg.telegramHtml === 'string'
+        && msg.telegramHtml.trim().length > 0,
+      );
+      await this.sendToChannel(ch.id, useTelegramHtml ? msg.telegramHtml!.trim() : outboundText, {
         target: route.conversationId,
         replyToMessageId: route.replyToMessageId,
         telegramFlatSourceId: route.telegramFlatSourceId,
         replyWebhook: route.replyWebhook,
         contextToken: route.contextToken,
         ...(route.messageThreadId !== undefined ? { messageThreadId: route.messageThreadId } : {}),
+        ...(useTelegramHtml ? { parseMode: 'HTML' as const, plainTextFallback: outboundText } : {}),
       });
+      if (
+        route.channel === 'telegram'
+        && ch.botToken
+        && !ch.webhookUrl
+        && Array.isArray(msg.outboundMedia)
+        && msg.outboundMedia.length > 0
+      ) {
+        for (const media of msg.outboundMedia.slice(0, 5)) {
+          if (!media?.path) continue;
+          const displayName = (media.name?.trim() || basename(media.path) || 'attachment').slice(0, 200);
+          try {
+            await this.telegramAdapter.sendAttachment(ch, media.path, displayName, {
+              target: route.conversationId,
+              ...(route.messageThreadId !== undefined ? { messageThreadId: route.messageThreadId } : {}),
+              photo: media.kind === 'photo',
+              ...(media.caption ? { caption: media.caption.slice(0, 1024) } : {}),
+            });
+          } catch (mediaErr) {
+            console.warn(
+              '[im-gateway] telegram outbound media failed:',
+              displayName,
+              sanitizeImError(mediaErr, [ch.botToken]),
+            );
+          }
+        }
+      }
       this.seenMessageVersions.set(msg.id, msg.version);
       this.outboundRetryQueue.delete(msg.id);
       return 'delivered';

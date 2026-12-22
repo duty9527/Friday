@@ -478,6 +478,30 @@ export function offlineFactory(delayMs = 100): AgentFactory {
             }));
           }
           if (role === 'observer') {
+            if (event.kind === 'WEIBO_GROUPCHAT_CONTEXT_FILTER') {
+              const targetMessages = Array.isArray(event.targetMessages) ? event.targetMessages as Array<{ text?: string }> : [];
+              const candidates = Array.isArray(event.candidateContext)
+                ? event.candidateContext as Array<{ index?: number; text?: string; mediaNames?: string[] }>
+                : [];
+              const combined = targetMessages.map(m => String(m.text ?? '')).join(' ').trim();
+              if (!candidates.length || /独立新话题|全新话题/.test(combined)) {
+                return respond(JSON.stringify({ relevantIndices: [], includeMediaIndices: [], summary: '' }));
+              }
+              const picked = candidates.slice(-2);
+              const relevantIndices = picked
+                .map(c => Number(c.index))
+                .filter(n => Number.isSafeInteger(n) && n >= 1);
+              const includeMediaIndices = picked
+                .filter(c => Array.isArray(c.mediaNames) && c.mediaNames.length > 0)
+                .map(c => Number(c.index))
+                .filter(n => Number.isSafeInteger(n) && n >= 1)
+                .slice(-2);
+              return respond(JSON.stringify({
+                relevantIndices,
+                includeMediaIndices,
+                summary: includeMediaIndices.length ? '群友刚分享文件/图片并向其确认' : '',
+              }));
+            }
             const content = String(event.content ?? '').trim();
             if (!content || /跳过|忽略|skip/i.test(content)) {
               return respond(JSON.stringify({ speak: false, reason: '离线模拟判断内容平淡，保持静默' }));

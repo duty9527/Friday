@@ -245,10 +245,20 @@ export interface AttachmentView {
   transcript?: string;
   durationSeconds?: number;
 }
+export interface OutboundMediaItem {
+  path: string;
+  name?: string;
+  caption?: string;
+  kind?: 'photo' | 'document';
+}
 export interface ChatMessage {
   attachments?: AttachmentView[];
   /** Keep this reply in history without interrupting playback on the XiaoAI speaker. */
   suppressXiaoaiSpeech?: boolean;
+  /** Optional Telegram HTML formatted body (e.g. `<blockquote expandable>`) used only for Telegram Bot API delivery; `text` stays plain for UI & LLM history. */
+  telegramHtml?: string;
+  /** Optional local media files delivered alongside this outbound message on supported IM channels. */
+  outboundMedia?: OutboundMediaItem[];
   origin?: MessageOrigin;
   sessionId?: string;
   sessionLink?: SessionTurnLink;
