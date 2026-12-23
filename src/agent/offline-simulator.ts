@@ -481,18 +481,21 @@ export function offlineFactory(delayMs = 100): AgentFactory {
             if (event.kind === 'WEIBO_GROUPCHAT_CONTEXT_FILTER') {
               const targetMessages = Array.isArray(event.targetMessages) ? event.targetMessages as Array<{ text?: string }> : [];
               const candidates = Array.isArray(event.candidateContext)
-                ? event.candidateContext as Array<{ index?: number; text?: string; mediaNames?: string[] }>
+                ? event.candidateContext as Array<{ index?: number; text?: string; recalled?: boolean; mediaNames?: string[]; alreadySentMedia?: boolean }>
                 : [];
               const combined = targetMessages.map(m => String(m.text ?? '')).join(' ').trim();
               if (!candidates.length || /独立新话题|全新话题/.test(combined)) {
                 return respond(JSON.stringify({ relevantIndices: [], includeMediaIndices: [], summary: '' }));
               }
-              const picked = candidates.slice(-2);
+              const recalledEntry = candidates.find(c => c.recalled);
+              const picked = recalledEntry
+                ? candidates.filter(c => Number(c.index) >= Number(recalledEntry.index)).slice(0, 4)
+                : candidates.slice(-2);
               const relevantIndices = picked
                 .map(c => Number(c.index))
                 .filter(n => Number.isSafeInteger(n) && n >= 1);
               const includeMediaIndices = picked
-                .filter(c => Array.isArray(c.mediaNames) && c.mediaNames.length > 0)
+                .filter(c => !c.alreadySentMedia && Array.isArray(c.mediaNames) && c.mediaNames.length > 0)
                 .map(c => Number(c.index))
                 .filter(n => Number.isSafeInteger(n) && n >= 1)
                 .slice(-2);

@@ -728,3 +728,159 @@ test('WeiboCommentaryController relays groupchat with AI-selected context & PDF 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('Weibo groupchat relay preserves recalled context slips with [已撤回], filters 粉丝群 notices, and deduplicates recently sent context media', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'friday-weibo-recalled-'));
+  const weiboDir = join(home, 'weibo_cron');
+  const cleanDir = join(weiboDir, 'clean_history');
+  const chatMediaDir = join(weiboDir, 'chat_media_downloads');
+  mkdirSync(cleanDir, { recursive: true });
+  mkdirSync(chatMediaDir, { recursive: true });
+
+  const shotPath = join(chatMediaDir, 'img_5379222566863573_Screenshot_20261223_093805.png');
+  writeFileSync(shotPath, TINY_PNG);
+
+  writeFileSync(
+    join(cleanDir, '2026-12-23.jsonl'),
+    [
+      JSON.stringify({
+        id: 'bot-notice',
+        time: '2026-12-23 09:36:01',
+        date: '2026-12-23',
+        sender: '粉丝群',
+        sender_uid: '0',
+        message: '涉及资金问题请务必提高警惕，谨防诈骗。查看案例',
+        msg_type: 'text',
+      }),
+      JSON.stringify({
+        id: 'm-img',
+        time: '2026-12-23 09:41:04',
+        date: '2026-12-23',
+        sender: '小大饼',
+        sender_uid: '1176117365',
+        message: '分享图片',
+        msg_type: 'image',
+        downloaded_media: shotPath,
+      }),
+      JSON.stringify({
+        id: 'm-ask',
+        time: '2026-12-23 09:41:40',
+        date: '2026-12-23',
+        sender: '小大饼',
+        sender_uid: '1176117365',
+        message: '姐妹们，拾象科技的是这个公众号的这篇文章吗？',
+        msg_type: 'text',
+      }),
+      JSON.stringify({
+        id: 'tk-yes',
+        time: '2026-12-23 09:41:54',
+        date: '2026-12-23',
+        sender: 'tombkeeper',
+        sender_uid: '1401527553',
+        message: '「姐妹们，拾象科技的是这个公众号的这篇文章吗？」\n- - - - - - - - - - - - - - -\n@小大饼 是',
+        msg_type: 'text',
+      }),
+    ].join('\n') + '\n',
+  );
+
+  let fakeNow = Date.parse('2026-12-23T09:42:15+08:00');
+  const coord = new Coordinator(home, offlineFactory(1), {
+    skipExecutor: true,
+    now: () => fakeNow,
+    weiboCommentaryEnabled: true,
+    weiboCheckIntervalMs: 1_000,
+    cameraStorageWatchdogEnabled: false,
+    pluginAutoRefresh: false,
+  });
+
+  try {
+    coord.store.saveImChannel({
+      id: 'tg-livis',
+      platform: 'telegram',
+      name: 'Livis',
+      enabled: true,
+      notifyAll: false,
+      botToken: '123456:FAKE',
+      accountId: '@livis_duty_bot',
+      defaultTarget: '5094804721',
+      allowedSenders: [],
+      inboundCount: 0,
+      outboundCount: 0,
+      createdAt: fakeNow,
+      updatedAt: fakeNow,
+    });
+    saveWeiboCommentaryConfig(home, {
+      enabled: true,
+      sourceDir: weiboDir,
+      relayGroupChat: true,
+      relaySettleSec: 15,
+      relayAiContextFilter: true,
+      targetChatId: '-1003746814794',
+      targetThreadId: 16,
+    });
+
+    // Mark state pre-initialized so our simulated morning messages trigger relay directly
+    coord.store.conversation.setMeta('weibo_commentary_state', {
+      initialized: true,
+      relayInitialized: true,
+      seenWeiboIds: [],
+      seenGroupIds: [],
+      relayedGroupIds: [],
+      recentRelayedMedia: {},
+      firstSeenAt: {},
+      postedTimestamps: [],
+      dailyCount: 0,
+      recentDecisions: [],
+      recentRelays: [],
+    });
+
+    const ctrl = new WeiboCommentaryController({
+      home,
+      store: coord.store,
+      factory: offlineFactory(1),
+      modelHub: coord.modelHub,
+      mode: 'offline',
+      runtime: { now: () => fakeNow, weiboCommentaryEnabled: true, weiboCheckIntervalMs: 1_000 },
+      isClosing: () => false,
+      notifyOutbound: () => {},
+    });
+
+    // Relay #1: tk-yes attaches Screenshot_20261223_093805.png once and omits 粉丝群 notice
+    const r1 = await ctrl.scanNow({ force: false, mode: 'relay' });
+    assert.equal(r1.relayed, 1);
+    assert.equal(r1.relays[0]!.mediaCount, 1);
+    assert.deepEqual(r1.relays[0]!.mediaNames, ['Screenshot_20261223_093805.png']);
+
+    // Now 小大饼 slips "谢谢姐妹", recalls it 5s later, corrects to "谢谢 TK 老师", and everyone teases!
+    writeFileSync(
+      join(cleanDir, '2026-12-23.jsonl'),
+      [
+        JSON.stringify({ id: 'bot-notice', time: '2026-12-23 09:36:01', date: '2026-12-23', sender: '粉丝群', sender_uid: '0', message: '涉及资金问题请务必提高警惕，谨防诈骗。查看案例', msg_type: 'text' }),
+        JSON.stringify({ id: 'm-img', time: '2026-12-23 09:41:04', date: '2026-12-23', sender: '小大饼', sender_uid: '1176117365', message: '分享图片', msg_type: 'image', downloaded_media: shotPath }),
+        JSON.stringify({ id: 'm-ask', time: '2026-12-23 09:41:40', date: '2026-12-23', sender: '小大饼', sender_uid: '1176117365', message: '姐妹们，拾象科技的是这个公众号的这篇文章吗？', msg_type: 'text' }),
+        JSON.stringify({ id: 'tk-yes', time: '2026-12-23 09:41:54', date: '2026-12-23', sender: 'tombkeeper', sender_uid: '1401527553', message: '「姐妹们，拾象科技的是这个公众号的这篇文章吗？」\n- - - - - - - - - - - - - - -\n@小大饼 是', msg_type: 'text' }),
+        JSON.stringify({ id: 'm-slip', time: '2026-12-23 09:42:00', date: '2026-12-23', sender: '小大饼', sender_uid: '1176117365', message: '谢谢姐妹', msg_type: 'text', recalled: true, recalled_at: '2026-12-23 09:42:05', recall_text: '小大饼 撤回了一条消息' }),
+        JSON.stringify({ id: 'm-fix', time: '2026-12-23 09:42:09', date: '2026-12-23', sender: '小大饼', sender_uid: '1176117365', message: '谢谢 TK 老师', msg_type: 'text' }),
+        JSON.stringify({ id: 'm-tease1', time: '2026-12-23 09:42:24', date: '2026-12-23', sender: '自由的西瓜L', sender_uid: '7900922268', message: '我看到了，大饼', msg_type: 'text' }),
+        JSON.stringify({ id: 'm-tease2', time: '2026-12-23 09:42:36', date: '2026-12-23', sender: '在公车上吃花生酱的浣熊', sender_uid: '123456', message: '我也看到了，大饼', msg_type: 'text' }),
+        JSON.stringify({ id: 'tk-saw', time: '2026-12-23 09:42:46', date: '2026-12-23', sender: 'tombkeeper', sender_uid: '1401527553', message: '我也看到了，大饼', msg_type: 'text' }),
+      ].join('\n') + '\n',
+    );
+    fakeNow = Date.parse('2026-12-23T09:43:10+08:00');
+
+    const r2 = await ctrl.scanNow({ force: false, mode: 'relay' });
+    assert.equal(r2.relayed, 1);
+    assert.equal(r2.relays[0]!.mediaCount, 0, 'screenshot already sent 1 minute ago must not be re-sent');
+
+    const msgs = coord.store.conversation.history(undefined, 10).items;
+    const latestAssistant = [...msgs].reverse().find(m => m.role === 'assistant');
+    assert.ok(latestAssistant, 'expected latest relay assistant message');
+    assert.match(latestAssistant.telegramHtml ?? '', /\[已撤回\].*谢谢姐妹/);
+    assert.match(latestAssistant.telegramHtml ?? '', /谢谢 TK 老师/);
+    assert.doesNotMatch(latestAssistant.telegramHtml ?? '', /粉丝群|谨防诈骗/);
+    assert.equal(latestAssistant.outboundMedia, undefined);
+  } finally {
+    await coord.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

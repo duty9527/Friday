@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import type { AgentFactory } from '../agent.js';
 import type { ModelHub } from '../model-hub.js';
 import { formatFlowSessionId } from '../session.js';
@@ -28,6 +29,8 @@ export const WEIBO_COMMENTARY_STATE_META_KEY = 'weibo_commentary_state';
 const MAX_SEEN_IDS = 600;
 const MAX_RECENT_DECISIONS = 20;
 const MAX_COMMENTARY_CHARS = 800;
+const CONTEXT_MEDIA_DEDUP_MS = 30 * 60_000;
+const MAX_RECENT_RELAYED_MEDIA = 60;
 
 export interface WeiboDecisionRecord {
   at: number;
@@ -76,6 +79,7 @@ export interface WeiboCommentaryState {
   seenWeiboIds: string[];
   seenGroupIds: string[];
   relayedGroupIds: string[];
+  recentRelayedMedia: Record<string, number>;
   firstSeenAt: Record<string, number>;
   postedTimestamps: number[];
   dailyCountDate?: string;
@@ -150,6 +154,7 @@ function emptyState(): WeiboCommentaryState {
     seenWeiboIds: [],
     seenGroupIds: [],
     relayedGroupIds: [],
+    recentRelayedMedia: {},
     firstSeenAt: {},
     postedTimestamps: [],
     dailyCount: 0,
@@ -169,6 +174,15 @@ function normalizeState(raw: unknown): WeiboCommentaryState {
       if (Number.isFinite(n) && n > 0) firstSeenAt[k] = n;
     }
   }
+  const recentRelayedMedia: Record<string, number> = {};
+  if (obj.recentRelayedMedia && typeof obj.recentRelayedMedia === 'object' && !Array.isArray(obj.recentRelayedMedia)) {
+    const entries = Object.entries(obj.recentRelayedMedia as Record<string, unknown>)
+      .map(([k, v]) => [k, Number(v)] as const)
+      .filter(([k, n]) => Boolean(k) && Number.isFinite(n) && n > 0)
+      .sort((a, b) => a[1] - b[1])
+      .slice(-MAX_RECENT_RELAYED_MEDIA);
+    for (const [k, n] of entries) recentRelayedMedia[k] = n;
+  }
   return {
     initialized: obj.initialized === true,
     ...(typeof obj.initializedAt === 'number' && Number.isFinite(obj.initializedAt) ? { initializedAt: obj.initializedAt } : {}),
@@ -177,6 +191,7 @@ function normalizeState(raw: unknown): WeiboCommentaryState {
     seenWeiboIds: Array.isArray(obj.seenWeiboIds) ? obj.seenWeiboIds.map(String).filter(Boolean).slice(-MAX_SEEN_IDS) : [],
     seenGroupIds: Array.isArray(obj.seenGroupIds) ? obj.seenGroupIds.map(String).filter(Boolean).slice(-MAX_SEEN_IDS) : [],
     relayedGroupIds: Array.isArray(obj.relayedGroupIds) ? obj.relayedGroupIds.map(String).filter(Boolean).slice(-MAX_SEEN_IDS) : [],
+    recentRelayedMedia,
     firstSeenAt,
     postedTimestamps: Array.isArray(obj.postedTimestamps)
       ? obj.postedTimestamps.map(Number).filter(n => Number.isFinite(n) && n > 0).slice(-50)
@@ -550,10 +565,34 @@ export class WeiboCommentaryController {
     this.host.notifyOutbound();
   }
 
+  private normalizeMediaKey(sourceDir: string, mediaPath: string): string {
+    return resolve(sourceDir, mediaPath.trim());
+  }
+
+  private isContextMediaRecentlySent(state: WeiboCommentaryState, sourceDir: string, mediaPath: string, nowMs: number): boolean {
+    const key = this.normalizeMediaKey(sourceDir, mediaPath);
+    const sentAt = state.recentRelayedMedia[key] ?? state.recentRelayedMedia[mediaPath];
+    return typeof sentAt === 'number' && nowMs - sentAt < CONTEXT_MEDIA_DEDUP_MS;
+  }
+
+  private rememberRelayedMedia(state: WeiboCommentaryState, paths: readonly string[], nowMs: number): void {
+    for (const p of paths) {
+      if (p) state.recentRelayedMedia[p] = nowMs;
+    }
+    const cutoff = nowMs - 2 * 3_600_000;
+    const kept = Object.entries(state.recentRelayedMedia)
+      .filter(([, ts]) => ts >= cutoff)
+      .sort((a, b) => a[1] - b[1])
+      .slice(-MAX_RECENT_RELAYED_MEDIA);
+    state.recentRelayedMedia = Object.fromEntries(kept);
+  }
+
   private async filterGroupChatContext(
     config: WeiboCommentaryConfig,
+    state: WeiboCommentaryState,
     batch: WeiboGroupRelayBatch,
     signal: AbortSignal,
+    nowMs: number,
   ): Promise<{ selection: GroupContextSelection; model?: string }> {
     const maxCtx = Math.max(0, config.relayMaxContextMessages);
     if (maxCtx === 0 || batch.beforeContext.length === 0) {
@@ -576,13 +615,19 @@ export class WeiboCommentaryController {
         text: m.text.slice(0, 600),
         ...(m.downloadedMedia.length ? { mediaNames: m.downloadedMedia.map(cleanWeiboMediaFileName) } : {}),
       })),
-      candidateContext: batch.beforeContext.map((m, i) => ({
-        index: i + 1,
-        time: m.timeRaw.slice(11, 16),
-        sender: m.sender,
-        text: m.text.slice(0, 360),
-        ...(m.downloadedMedia.length ? { mediaNames: m.downloadedMedia.map(cleanWeiboMediaFileName) } : {}),
-      })),
+      candidateContext: batch.beforeContext.map((m, i) => {
+        const alreadySentMedia = m.downloadedMedia.length > 0
+          && m.downloadedMedia.every(p => this.isContextMediaRecentlySent(state, config.sourceDir, p, nowMs));
+        return {
+          index: i + 1,
+          time: m.timeRaw.slice(11, 16),
+          sender: m.sender,
+          text: `${m.recalled ? '[已撤回] ' : ''}${m.text.slice(0, 360)}`,
+          ...(m.recalled ? { recalled: true, ...(m.recalledAt ? { recalledAt: m.recalledAt.slice(11, 19) } : {}) } : {}),
+          ...(m.downloadedMedia.length ? { mediaNames: m.downloadedMedia.map(cleanWeiboMediaFileName) } : {}),
+          ...(alreadySentMedia ? { alreadySentMedia: true } : {}),
+        };
+      }),
     };
 
     const filterSignal = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
@@ -630,46 +675,62 @@ export class WeiboCommentaryController {
 
   private async relayGroupChatBatch(params: {
     config: WeiboCommentaryConfig;
+    state: WeiboCommentaryState;
     batch: WeiboGroupRelayBatch;
     channel?: ImChannelConfig;
     signal: AbortSignal;
     nowMs: number;
     dryRun: boolean;
-  }): Promise<WeiboRelayRecord> {
-    const { config, batch, channel, signal, nowMs, dryRun } = params;
+  }): Promise<{ record: WeiboRelayRecord; sentMediaPaths: string[] }> {
+    const { config, state, batch, channel, signal, nowMs, dryRun } = params;
     const excerpt = batch.messages.map(m => m.text).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 140)
       || '[多媒体消息]';
 
-    const { selection, model } = await this.filterGroupChatContext(config, batch, signal);
+    const { selection, model } = await this.filterGroupChatContext(config, state, batch, signal, nowMs);
 
-    const mediaInputs: Array<{ path: string; caption?: string }> = [];
+    const mediaInputs: Array<{ path: string; caption?: string; rawPath: string }> = [];
     for (const m of batch.messages) {
       for (const p of m.downloadedMedia) {
         const name = cleanWeiboMediaFileName(p);
         const isImg = /\.(?:jpe?g|png|webp|gif)$/i.test(name);
         mediaInputs.push({
           path: p,
+          rawPath: p,
           caption: isImg ? `🖼 ${batch.author} 配图` : `📎 ${batch.author} 分享的文件：${name}`,
         });
       }
     }
     for (const cm of selection.mediaContextRecords) {
       for (const p of cm.downloadedMedia) {
+        // Avoid re-sending the exact same context image/PDF if we already relayed it within the last 30 minutes
+        if (this.isContextMediaRecentlySent(state, config.sourceDir, p, nowMs)) continue;
         const name = cleanWeiboMediaFileName(p);
         const isImg = /\.(?:jpe?g|png|webp|gif)$/i.test(name);
         mediaInputs.push({
           path: p,
+          rawPath: p,
           caption: isImg ? `🖼 上下文图片 · ${cm.sender}` : `📎 上下文文件 · ${cm.sender}：${name}`,
         });
       }
     }
     const safeMedia = await resolveSafeWeiboMediaFiles(mediaInputs, config.sourceDir, 4);
-    const outboundMedia: OutboundMediaItem[] = safeMedia.map(item => ({
+    const targetMediaKeys = new Set(
+      batch.messages.flatMap(m => m.downloadedMedia.map(p => this.normalizeMediaKey(config.sourceDir, p))),
+    );
+    const dedupedMedia = safeMedia.filter(item =>
+      targetMediaKeys.has(this.normalizeMediaKey(config.sourceDir, item.realPath))
+      || !this.isContextMediaRecentlySent(state, config.sourceDir, item.realPath, nowMs),
+    );
+    const outboundMedia: OutboundMediaItem[] = dedupedMedia.map(item => ({
       path: item.realPath,
       name: item.displayName,
       kind: item.kind,
       ...(item.caption ? { caption: item.caption } : {}),
     }));
+    const sentMediaPaths = [...new Set([
+      ...dedupedMedia.map(m => m.realPath),
+      ...dedupedMedia.map(m => this.normalizeMediaKey(config.sourceDir, m.realPath)),
+    ])];
 
     const formatted = formatGroupRelayTelegramPayload({
       batch,
@@ -680,34 +741,40 @@ export class WeiboCommentaryController {
 
     if (dryRun) {
       return {
-        at: nowMs,
-        itemId: batch.itemId,
-        author: batch.author,
-        excerpt,
-        outcome: 'dry_run',
-        contextCount: selection.selectedContext.length,
-        mediaCount: outboundMedia.length,
-        mediaNames: safeMedia.map(m => m.displayName),
-        filterSource: selection.source,
-        ...(selection.summary ? { contextSummary: selection.summary } : {}),
-        telegramHtml: formatted.telegramHtml,
-        plainText: formatted.plainText,
-        ...(model ? { model } : {}),
+        record: {
+          at: nowMs,
+          itemId: batch.itemId,
+          author: batch.author,
+          excerpt,
+          outcome: 'dry_run',
+          contextCount: selection.selectedContext.length,
+          mediaCount: outboundMedia.length,
+          mediaNames: dedupedMedia.map(m => m.displayName),
+          filterSource: selection.source,
+          ...(selection.summary ? { contextSummary: selection.summary } : {}),
+          telegramHtml: formatted.telegramHtml,
+          plainText: formatted.plainText,
+          ...(model ? { model } : {}),
+        },
+        sentMediaPaths: [],
       };
     }
 
     if (!channel) {
       return {
-        at: nowMs,
-        itemId: batch.itemId,
-        author: batch.author,
-        excerpt,
-        outcome: 'error',
-        contextCount: selection.selectedContext.length,
-        mediaCount: outboundMedia.length,
-        filterSource: selection.source,
-        ...(model ? { model } : {}),
-        reason: '未找到可用的 Telegram Bot 通道，无法同步群聊消息',
+        record: {
+          at: nowMs,
+          itemId: batch.itemId,
+          author: batch.author,
+          excerpt,
+          outcome: 'error',
+          contextCount: selection.selectedContext.length,
+          mediaCount: outboundMedia.length,
+          filterSource: selection.source,
+          ...(model ? { model } : {}),
+          reason: '未找到可用的 Telegram Bot 通道，无法同步群聊消息',
+        },
+        sentMediaPaths: [],
       };
     }
 
@@ -722,17 +789,20 @@ export class WeiboCommentaryController {
     });
 
     return {
-      at: nowMs,
-      itemId: batch.itemId,
-      author: batch.author,
-      excerpt,
-      outcome: 'relayed',
-      contextCount: selection.selectedContext.length,
-      mediaCount: outboundMedia.length,
-      mediaNames: safeMedia.map(m => m.displayName),
-      filterSource: selection.source,
-      ...(selection.summary ? { contextSummary: selection.summary } : {}),
-      ...(model ? { model } : {}),
+      record: {
+        at: nowMs,
+        itemId: batch.itemId,
+        author: batch.author,
+        excerpt,
+        outcome: 'relayed',
+        contextCount: selection.selectedContext.length,
+        mediaCount: outboundMedia.length,
+        mediaNames: dedupedMedia.map(m => m.displayName),
+        filterSource: selection.source,
+        ...(selection.summary ? { contextSummary: selection.summary } : {}),
+        ...(model ? { model } : {}),
+      },
+      sentMediaPaths,
     };
   }
 
@@ -1058,8 +1128,9 @@ export class WeiboCommentaryController {
 
             for (const batch of relayTargets.slice(0, 5)) {
               if (this.host.isClosing() || controller.signal.aborted) break;
-              const rec = await this.relayGroupChatBatch({
+              const { record: rec, sentMediaPaths } = await this.relayGroupChatBatch({
                 config,
+                state,
                 batch,
                 channel,
                 signal: controller.signal,
@@ -1070,6 +1141,9 @@ export class WeiboCommentaryController {
               if (!dryRun) {
                 if (rec.outcome === 'relayed') {
                   state.relayedGroupIds = appendBoundedUnique(state.relayedGroupIds, batch.itemIds);
+                  if (sentMediaPaths.length > 0) {
+                    this.rememberRelayedMedia(state, sentMediaPaths, nowMs);
+                  }
                   state.lastRelayedAt = nowMs;
                   state.lastError = undefined;
                   relayed += 1;

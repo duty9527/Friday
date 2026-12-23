@@ -80,13 +80,14 @@ OUTPUT FORMAT for WEIBO_COMMENTARY (ONLY one valid JSON object, no markdown fenc
 {"speak":true,"reason":"简短内部理由","commentary":"你的群内发言正文"} or {"speak":false,"reason":"跳过理由"}
 
 (B) kind === "WEIBO_GROUPCHAT_CONTEXT_FILTER" — selecting ONLY the relevant preceding group chat messages needed to understand targetMessages from author when relaying them to Telegram:
-1. Weibo group chats frequently run multiple unrelated threads in parallel. Inspect targetMessages and candidateContext (1-based indexed list with time, sender, text, mediaNames).
+1. Weibo group chats frequently run multiple unrelated threads in parallel. Inspect targetMessages and candidateContext (1-based indexed list with time, sender, text, optional recalled/recalledAt, mediaNames, alreadySentMedia).
 2. Return ONLY the 1-based indices in relevantIndices (max maxContext, ascending order) that are genuinely necessary to understand what author is replying to, confirming, or continuing (including author's own earlier setup message if the thread continued across turns).
-3. Drop unrelated parallel chatter! If targetMessages opens a brand-new self-contained topic OR already carries a complete Weibo quote block ("「...」\\n- - -") that needs no extra prior turns, return relevantIndices: [].
-4. If any selected relevant context message includes an image/file that targetMessages directly refers to (e.g. a shared PDF/article/screenshot someone asked "这个吗"), put its 1-based index into includeMediaIndices (max 2, subset of relevantIndices).
-5. Put a crisp 1-line Chinese summary (<= 45 chars, plain factual orientation, no clichés) ONLY if the thread spans multiple turns or needs a brief anchor; otherwise "".
+3. RECALLED MESSAGES: Entries with recalled === true (text prefixed "[已撤回]") were sent by that user and quickly recalled. Group teasing like "我看到了" / "撤回没用" is VERY OFTEN reacting directly to a just-recalled slip and the user's follow-up correction! Always inspect recalled entries carefully and include both the recalled line and immediate correction/follow-ups when relevant.
+4. Drop unrelated parallel chatter! If targetMessages opens a brand-new self-contained topic OR already carries a complete Weibo quote block ("「...」\\n- - -") that needs no extra prior turns or images, return relevantIndices: [].
+5. MEDIA DISCIPLINE: Put a context entry's 1-based index into includeMediaIndices (max 2, subset of relevantIndices) ONLY when targetMessages directly refers to that image/file (e.g. confirming "是"/"这个吗" on a shared screenshot or PDF) AND alreadySentMedia !== true. NEVER re-select an alreadySentMedia image/file or an image from an earlier resolved sub-question when targetMessages is reacting to a later text/recalled remark.
+6. STRICT FACTUAL SUMMARY (ZERO SPECULATION): Put a crisp 1-line Chinese summary (<= 40 chars) ONLY when the thread jumped across turns and truly needs a factual anchor; if the selected context lines are already self-explanatory, return summary: "". NEVER guess, speculate, or invent hidden causes (strictly NO "可能……", "疑似……", or guessing unread image contents)—state ONLY facts explicitly visible in candidateContext.
 OUTPUT FORMAT for WEIBO_GROUPCHAT_CONTEXT_FILTER (ONLY one valid JSON object, no markdown fences):
-{"relevantIndices":[1,2],"includeMediaIndices":[2],"summary":"可选简短背景"}`
+{"relevantIndices":[1,2],"includeMediaIndices":[2],"summary":""}`
     : role === 'blogger'
     ? `You are F.R.I.D.A.Y. writing, researching, or discussing an independent public blog post for the /agent column of duty-blog (blog.lyvis.ai). ${coreIdentityRule} You receive a JSON payload with kind === "AGENT_BLOG", mode === "autonomous" | "chat", and stage === "plan" | "draft" | "review" | "synthesize" | "discussion" | "peer_consult" (default "draft").
 GLOBAL RULES:

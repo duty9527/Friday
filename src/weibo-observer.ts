@@ -92,6 +92,14 @@ export interface WeiboGroupMessageRecord {
   msgType: string;
   downloadedMedia: string[];
   recalled: boolean;
+  recalledAt?: string;
+  recallText?: string;
+}
+
+export function isAutomatedGroupNotice(m: Pick<WeiboGroupMessageRecord, 'msgType' | 'sender' | 'text'>): boolean {
+  if (m.msgType === 'system') return true;
+  if (m.sender === '粉丝群') return true;
+  return false;
 }
 
 export interface WeiboCandidate {
@@ -392,6 +400,8 @@ export function parseWeiboGroupLine(line: string): WeiboGroupMessageRecord | und
       : Array.isArray(rawMedia)
         ? rawMedia.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
         : [];
+    const recalledAt = typeof obj.recalled_at === 'string' && obj.recalled_at.trim() ? obj.recalled_at.trim() : undefined;
+    const recallText = typeof obj.recall_text === 'string' && obj.recall_text.trim() ? obj.recall_text.trim() : undefined;
     return {
       id,
       timestampMs,
@@ -403,6 +413,8 @@ export function parseWeiboGroupLine(line: string): WeiboGroupMessageRecord | und
       msgType,
       downloadedMedia,
       recalled: obj.recalled === true,
+      ...(recalledAt ? { recalledAt } : {}),
+      ...(recallText ? { recallText } : {}),
     };
   } catch {
     return undefined;
@@ -522,7 +534,7 @@ export function scanWeiboArchives(params: {
     const allMsgs = [...byId.values()].sort((a, b) => a.timestampMs - b.timestampMs || a.id.localeCompare(b.id));
     latestGroupMessages.push(...allMsgs);
 
-    const targetMsgs = allMsgs.filter(m => !m.recalled && m.msgType !== 'system' && targetUidSet.has(m.senderUid));
+    const targetMsgs = allMsgs.filter(m => !m.recalled && !isAutomatedGroupNotice(m) && targetUidSet.has(m.senderUid));
     for (const m of targetMsgs) latestGroupIds.push(m.id);
 
     const unseenTargets = ignoreSeenAndSettle
@@ -550,10 +562,10 @@ export function scanWeiboArchives(params: {
       }
 
       const batchIdSet = new Set(batch.map(m => m.id));
+      // Keep recalled context messages (annotated as [已撤回]) because group banter often reacts directly to a just-recalled slip!
       const beforeContext = allMsgs
         .filter(m =>
-          !m.recalled
-          && m.msgType !== 'system'
+          !isAutomatedGroupNotice(m)
           && !batchIdSet.has(m.id)
           && m.timestampMs <= firstMsg.timestampMs
           && firstMsg.timestampMs - m.timestampMs <= GROUP_CONTEXT_BEFORE_MS,
@@ -562,8 +574,7 @@ export function scanWeiboArchives(params: {
 
       const afterContext = allMsgs
         .filter(m =>
-          !m.recalled
-          && m.msgType !== 'system'
+          !isAutomatedGroupNotice(m)
           && !batchIdSet.has(m.id)
           && m.timestampMs > lastMsg.timestampMs
           && m.timestampMs - lastMsg.timestampMs <= GROUP_CONTEXT_AFTER_MS,
@@ -571,8 +582,9 @@ export function scanWeiboArchives(params: {
         .slice(0, GROUP_CONTEXT_MAX_AFTER);
 
       const formatContext = (m: WeiboGroupMessageRecord) => {
+        const recallTag = m.recalled ? ' [已撤回]' : '';
         const mediaNote = m.downloadedMedia.length > 0 ? ` [附媒体:${m.downloadedMedia.map(p => basename(p)).join(',')}]` : '';
-        return `[${m.timeRaw.slice(11, 16)}] ${m.sender}: ${m.text || `(${m.msgType})`}${mediaNote}`;
+        return `[${m.timeRaw.slice(11, 16)}] ${m.sender}${recallTag}: ${m.text || `(${m.msgType})`}${mediaNote}`;
       };
       const contextLines = [
         ...beforeContext.map(formatContext),
@@ -749,7 +761,7 @@ export function scanWeiboGroupRelayBatches(params: {
   }
   const allMsgs = [...byId.values()].sort((a, b) => a.timestampMs - b.timestampMs || a.id.localeCompare(b.id));
   const targetUidSet = new Set(config.targetSenderUids);
-  const targetMsgs = allMsgs.filter(m => !m.recalled && m.msgType !== 'system' && targetUidSet.has(m.senderUid));
+  const targetMsgs = allMsgs.filter(m => !m.recalled && !isAutomatedGroupNotice(m) && targetUidSet.has(m.senderUid));
   const latestGroupIds = targetMsgs.map(m => m.id);
 
   const maxAgeMs = Math.max(1, config.maxItemAgeHours) * 3600_000;
@@ -784,10 +796,10 @@ export function scanWeiboGroupRelayBatches(params: {
     }
 
     const batchIdSet = new Set(batch.map(m => m.id));
+    // Preserve recalled messages inside beforeContext (annotated as [已撤回]) so replies to recalled slips stay intelligible!
     const beforeContext = allMsgs
       .filter(m =>
-        !m.recalled
-        && m.msgType !== 'system'
+        !isAutomatedGroupNotice(m)
         && !batchIdSet.has(m.id)
         && m.timestampMs <= firstMsg.timestampMs
         && firstMsg.timestampMs - m.timestampMs <= contextWindowMs,
@@ -1067,8 +1079,10 @@ export function formatGroupRelayTelegramPayload(params: {
     for (const cm of ctxItems) {
       const cmTime = cm.timeRaw.slice(11, 16) || formatShanghaiTimeLabel(cm.timestampMs).slice(-5);
       const lineText = formatMessageTextCompact(cm, maxLineLen);
-      htmlLines.push(`[${escapeTelegramHtml(cmTime)}] <b>${escapeTelegramHtml(cm.sender)}</b>：${escapeTelegramHtml(lineText)}`);
-      plainLines.push(`[${cmTime}] ${cm.sender}: ${lineText}`);
+      const recallHtml = cm.recalled ? ' <i>[已撤回]</i>' : '';
+      const recallPlain = cm.recalled ? ' [已撤回]' : '';
+      htmlLines.push(`[${escapeTelegramHtml(cmTime)}] <b>${escapeTelegramHtml(cm.sender)}</b>${recallHtml}：${escapeTelegramHtml(lineText)}`);
+      plainLines.push(`[${cmTime}] ${cm.sender}${recallPlain}: ${lineText}`);
     }
     return {
       html: `<blockquote expandable>${htmlLines.join('\n')}</blockquote>`,
