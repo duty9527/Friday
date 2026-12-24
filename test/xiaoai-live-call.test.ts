@@ -219,7 +219,7 @@ test('createGeminiLiveCallSession sends verified Gemini 4 Live setup (voice zh-c
   wsInstance.triggerOpen();
   assert.equal(sentFrames.length, 1);
   const setup = sentFrames[0]!.setup as Record<string, unknown>;
-  assert.equal(setup.model, 'models/gemini-4-live');
+  assert.equal(setup.model, 'models/gemini-live-1');
   assert.equal(
     ((setup.generationConfig as Record<string, unknown>).speechConfig as {
       voiceConfig: { prebuiltVoiceConfig: { voiceName: string } };

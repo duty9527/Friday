@@ -190,19 +190,29 @@ interface PeerReviewEntry {
 
 const KNOWN_MODEL_DISPLAY_NAMES: Record<string, string> = {
   'google/gemini-4-neon': 'Gemini 4 Neon',
-  'google/gemini-4-argon': 'Gemini 4 Argon',
+  'google/gemini-4-carbon': 'Gemini 4 Carbon',
+  'google/gemini-helium': 'Gemini Helium',
+  'google/gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'openai/gpt-6.3-astra': 'GPT-6.3-Astra',
   'openai/gpt-6.2-sol': 'GPT-6.2-Sol',
   'openai/gpt-6.2-astra': 'GPT-6.2-Astra',
   'opencode-go/deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
   'opencode-go/deepseek-v4-pro': 'DeepSeek V4 Pro',
+  'opencode-go/qwen4-max': 'Qwen4 Max',
+  'opencode-go/glm-5.4': 'GLM-5.4',
+  'opencode-go/kimi-k3.1-pro': 'Kimi K3.1 Pro',
+  'opencode-go/kimi-k3.2-flash': 'Kimi K3.2 Flash',
+  'opencode-go/minimax-m4': 'MiniMax M4',
+  'deepseek/deepseek-v4-pro': 'DeepSeek V4 Pro',
+  'deepseek/deepseek-flash': 'DeepSeek Flash',
   'deepseek/deepseek-reasoner': 'DeepSeek Reasoner',
 };
 
 const PROVIDER_STRONGEST_PREFERENCE: Record<string, readonly string[]> = {
-  google: ['gemini-4-neon', 'gemini-4-argon', 'gemini-3.1-pro-preview', 'gemini-2.5-pro'],
-  openai: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-sol'],
-  deepseek: ['deepseek-reasoner', 'deepseek-chat'],
-  'opencode-go': ['deepseek-v4-pro', 'qwen4-max', 'kimi-k3.1-pro', 'kimi-k3', 'deepseek-v4.1-flash'],
+  google: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium', 'gemini-4-hydrogen'],
+  openai: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-sol'],
+  deepseek: ['deepseek-v4-pro', 'deepseek-flash', 'deepseek-reasoner', 'deepseek-chat'],
+  'opencode-go': ['deepseek-v4-pro', 'qwen4-max', 'glm-5.4', 'kimi-k3.1-pro', 'minimax-m4', 'deepseek-v4.1-flash'],
 };
 
 const EXIT_DISCUSSION_RE = /^\/?(?:exit-blog|结束博客讨论|退出博客讨论|结束话题讨论)$/i;
@@ -348,7 +358,7 @@ function resolvePreferredModelAlias(rawModel: string, configuredModels: readonly
     return configuredModels.find(m => /gemini/i.test(m)) ?? 'google/gemini-4-neon';
   }
   if (/^(?:chatgpt|gpt|openai)$/i.test(lower)) {
-    return configuredModels.find(m => /gpt|openai/i.test(m)) ?? 'openai/gpt-6.2-sol';
+    return configuredModels.find(m => /gpt|openai/i.test(m)) ?? 'openai/gpt-6.3-astra';
   }
   if (/^(?:deepseek|deepseek-flash)$/i.test(lower)) {
     return configuredModels.find(m => /deepseek/i.test(m)) ?? 'opencode-go/deepseek-v4.1-flash';

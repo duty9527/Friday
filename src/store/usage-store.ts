@@ -720,7 +720,7 @@ export class UsageStore {
         WHERE seq > ? AND seq <= ?
           AND (
             (CASE WHEN json_valid(body) THEN json_extract(body, '$.label') END) IN ('模型推理调用', '上下文压缩（SDK）')
-            OR (CASE WHEN json_valid(body) THEN json_extract(body, '$.label') END) LIKE 'Gemini Decision 1%'
+            OR (CASE WHEN json_valid(body) THEN json_extract(body, '$.label') END) LIKE 'Gemini Decision %'
           )
         ORDER BY seq ASC
         LIMIT ?
@@ -828,13 +828,13 @@ export class UsageStore {
               resolvedSpec = (isDreamSpan ? undefined : parseModelSpec(getTaskWorkerModel(taskId), cleanDefaultProvider)) ?? cleanRouterSpec;
             }
             status = event.status === 'failed' ? 'failed' : event.status === 'interrupted' ? 'interrupted' : 'completed';
-          } else if (label.startsWith('Gemini Decision 1')) {
+          } else if (label.startsWith('Gemini Decision ')) {
             rawUsage = data?.usage ?? detail?.usage;
             actor = 'decision';
             const req = asRecord(data?.request);
             const decisionModel = typeof req?.decisionModel === 'string' && req.decisionModel.trim()
               ? req.decisionModel.trim()
-              : 'gemini-decision-1';
+              : (label.startsWith('Gemini Decision 1') ? 'gemini-decision-1' : 'gemini-decision-2');
             resolvedSpec = { provider: 'google', model: decisionModel };
             status = event.status === 'failed' ? 'failed' : 'completed';
           } else {

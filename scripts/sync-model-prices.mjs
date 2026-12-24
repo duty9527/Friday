@@ -20,6 +20,7 @@ const outPath = join(repoRoot, 'src/models/fallback-prices.ts');
  */
 const CANONICAL_BASE_PRICES = {
   // OpenAI baseline
+  'gpt-6.3-astra': [8, 40, 0.4, 10],
   'gpt-5': [1.25, 10, 0.125, -1],
   'gpt-4.1-mini': [0.4, 1.6, 0.1, -1],
   'gpt-4.1-nano': [0.1, 0.4, 0.025, -1],
@@ -40,11 +41,19 @@ const CANONICAL_BASE_PRICES = {
   'claude-3-5-haiku-latest': [0.8, 4, 0.08, 1],
 
   // Google baseline
+  'gemini-helium': [1.5, 7.5, 0.075, 0],
+  'gemini-4-neon': [3, 15, 0.15, 0],
+  'gemini-4-carbon': [4, 20, 0.2, 0],
+  'gemini-4-hydrogen': [1.5, 7.5, 0.075, 0],
   'gemini-2.5-pro': [1.25, 10, 0.125, 0],
   'gemini-2.5-flash-lite': [0.1, 0.4, 0.01, 0],
   'gemini-2.5-flash': [0.3, 2.5, 0.03, 0],
   'gemini-2.0-flash': [0.1, 0.4, 0.025, 0],
+  'gemini-decision-2': [0.1, 0, 0.01, 0],
   'gemini-decision-1': [0.1, 0.4, 0.025, 0],
+  'gemini-transcribe-1': [1.25, 7.5, -1, 0],
+  'gemini-transcribe-live-1': [2.5, 15, -1, 0],
+  'gemini-live-1': [0.75, 4.5, 0.0375, 0],
   'gemini-omni-1.2-flash': [1.5, 9, 0.15, 0],
 
   // DeepSeek official baseline
@@ -92,6 +101,7 @@ const AUTHORITATIVE_PROVIDERS = [
   'openai-codex',
   'google',
   'google-vertex',
+  'google-ai-ultra',
   'anthropic',
   'deepseek',
   'xai',
@@ -120,6 +130,7 @@ const FRIDAY_PROVIDER_SET = new Set([
   'openai-codex',
   'google',
   'google-vertex',
+  'google-ai-ultra',
   'anthropic',
   'deepseek',
   'opencode-go',

@@ -223,7 +223,7 @@ test('evaluateWeiboInterest calls Gemini Decision API with multimodal blocks and
     assert.equal(res.worthCommenting, true);
     assert.equal(res.probability, 0.84);
     assert.equal(res.category, 'tech_ai');
-    assert.equal(res.source, 'gemini-decision-1');
+    assert.equal(res.source, 'gemini-decision-2');
     assert.equal(Array.isArray(capturedBody?.input), true);
     assert.equal((capturedBody?.input as unknown[]).length, 2);
   } finally {

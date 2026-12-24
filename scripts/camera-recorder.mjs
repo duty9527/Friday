@@ -590,7 +590,7 @@ async function main() {
       const vision = await identifyAndComposeGreeting({
         apiKey: creds.apiKey,
         baseUrl: creds.baseUrl,
-        model: cfg.visionModel || 'gemini-3.8-flash',
+        model: cfg.visionModel || 'gemini-helium',
         currentJpeg,
         peopleWithRefs: candidates,
         nowDate,

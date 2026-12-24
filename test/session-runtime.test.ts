@@ -185,7 +185,7 @@ test('Runtime session attribution: JEV evaluates same_session on intake executio
     const r2Saved = coordinator.store.conversation.repliesForMessages([u2.id])[0]!;
     const task2 = coordinator.store.list()[0]!;
     assert.equal(u2Saved.sessionId, 'session:flow:rt-u1');
-    assert.equal(u2Saved.sessionLink?.source, 'gemini-decision-1');
+    assert.equal(u2Saved.sessionLink?.source, 'gemini-decision-2');
     assert.equal(u2Saved.sessionLink?.kind, 'topic_continuity');
     assert.equal(u2Saved.sessionLink?.usage?.totalTokens, 130);
     assert.equal(r2Saved.sessionId, 'session:flow:rt-u1');

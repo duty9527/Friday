@@ -8,6 +8,7 @@ import type {
   MindmapWorkerStep,
 } from '../mindmap-types.js';
 import type { Store, Task } from '../store.js';
+import { GEMINI_DECISION_MODEL, isGeminiDecisionSource } from '../decision.js';
 import type { DecisionSource, MemoryCard, MessageOrigin, MissingAspect, ThinkingLevel, TraceEvent } from '../view.js';
 
 const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|bmp|heic|heif)$/i;
@@ -294,7 +295,9 @@ export function buildTaskDetail(
   const failedOps = ops.filter(op => op.status === 'failed' || op.status === 'unknown').length;
 
   // 1) JEV 选模信息
-  const routeSpan = taskEvents.find(ev => ev.spanId === `${task.id}:decision:route` || ev.label === 'Gemini Decision 1 选模定级');
+  const routeSpan = taskEvents.find(
+    ev => ev.spanId === `${task.id}:decision:route` || /^Gemini Decision [12] 选模定级$/.test(ev.label),
+  );
   const routeData = asRecord(routeSpan?.data);
   const routeReq = asRecord(routeData?.request);
   const hasImages = (task.paths ?? []).some(p => IMAGE_FILE_RE.test(p))
@@ -307,7 +310,7 @@ export function buildTaskDetail(
         source: (routeData?.source as DecisionSource | undefined) ?? task.decisionSource ?? 'tier-config',
         status: routeSpan?.status === 'fallback'
           ? 'fallback'
-          : (routeData?.source === 'gemini-decision-1' || task.decisionSource === 'gemini-decision-1')
+          : (isGeminiDecisionSource(routeData?.source) || isGeminiDecisionSource(task.decisionSource))
             ? 'completed'
             : (routeData?.source === 'heuristic' || task.decisionSource === 'heuristic')
               ? 'fallback'
@@ -315,7 +318,13 @@ export function buildTaskDetail(
         at: routeSpan?.at ?? task.createdAt,
         request: {
           endpoint: typeof routeReq?.endpoint === 'string' ? routeReq.endpoint : '/v1beta/decisions',
-          decisionModel: typeof routeReq?.decisionModel === 'string' ? routeReq.decisionModel : 'gemini-decision-1',
+          decisionModel: typeof routeReq?.decisionModel === 'string'
+            ? routeReq.decisionModel
+            : (isGeminiDecisionSource(routeData?.source)
+                ? routeData.source
+                : isGeminiDecisionSource(task.decisionSource)
+                  ? task.decisionSource
+                  : GEMINI_DECISION_MODEL),
           profile: typeof routeReq?.profile === 'string' ? routeReq.profile : (task.profile ?? 'general'),
           ...(typeof routeReq?.preferredTier === 'string' ? { preferredTier: routeReq.preferredTier } : task.modelTier ? { preferredTier: task.modelTier } : {}),
           ...(typeof routeReq?.preferredLevel === 'string' ? { preferredLevel: routeReq.preferredLevel } : {}),
@@ -350,7 +359,9 @@ export function buildTaskDetail(
     : undefined;
 
   // 2) JEV 完成度质检 Spans（支持同一任务多轮质检）
-  const qualitySpans = taskEvents.filter(ev => ev.spanId === `${task.id}:decision:quality` || ev.label === 'Gemini Decision 1 完成度评估');
+  const qualitySpans = taskEvents.filter(
+    ev => ev.spanId === `${task.id}:decision:quality` || /^Gemini Decision [12] 完成度评估$/.test(ev.label),
+  );
   const jevQualityGates: MindmapJevQualityGateItem[] = [];
   if (qualitySpans.length) {
     qualitySpans.forEach((qs, idx) => {
@@ -364,7 +375,9 @@ export function buildTaskDetail(
         status: qs.status === 'fallback' ? 'fallback' : d?.skippedByRoute ? 'skipped' : 'completed',
         request: {
           endpoint: typeof qReq?.endpoint === 'string' ? qReq.endpoint : '/v1beta/decisions',
-          decisionModel: typeof qReq?.decisionModel === 'string' ? qReq.decisionModel : 'gemini-decision-1',
+          decisionModel: typeof qReq?.decisionModel === 'string'
+            ? qReq.decisionModel
+            : (isGeminiDecisionSource(src) ? src : GEMINI_DECISION_MODEL),
           profile: typeof qReq?.profile === 'string' ? qReq.profile : (task.profile ?? 'general'),
           succeededOps: typeof qReq?.succeededOps === 'number' ? qReq.succeededOps : succeededOps,
           failedOps: typeof qReq?.failedOps === 'number' ? qReq.failedOps : failedOps,
@@ -396,10 +409,10 @@ export function buildTaskDetail(
       index: 1,
       at: qg.evaluatedAt,
       source: qg.source,
-      status: qg.skippedByRoute ? 'skipped' : qg.source === 'gemini-decision-1' ? 'completed' : 'fallback',
+      status: qg.skippedByRoute ? 'skipped' : isGeminiDecisionSource(qg.source) ? 'completed' : 'fallback',
       request: {
         endpoint: '/v1beta/decisions',
-        decisionModel: 'gemini-decision-1',
+        decisionModel: isGeminiDecisionSource(qg.source) ? qg.source : GEMINI_DECISION_MODEL,
         profile: task.profile ?? 'general',
         succeededOps,
         failedOps,

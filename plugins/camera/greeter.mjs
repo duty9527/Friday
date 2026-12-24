@@ -30,9 +30,9 @@ export const PERSON_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const REF_FILE_RE = /^[A-Za-z0-9._-]{1,120}\.(?:jpg|jpeg|png|webp)$/i;
 export const MAX_REFS_PER_PERSON = 3;
 export const MAX_REF_BYTES = 8 * 1024 * 1024;
-export const GREETER_DECISION_MODEL = 'gemini-decision-1';
+export const GREETER_DECISION_MODEL = 'gemini-decision-2';
 const DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-const FALLBACK_VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-4-hydrogen'];
+const FALLBACK_VISION_MODELS = ['gemini-helium', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
 
 /**
  * @typedef {{ id: string; name: string; role: 'owner' | 'member'; enabled: boolean; presenceHosts?: string[] }} GreeterPerson
@@ -1057,7 +1057,7 @@ export function resolveDecisionEndpoint(baseUrl) {
  * @param {string} [model]
  * @returns {string}
  */
-export function buildGenerateContentUrl(baseUrl, model = 'gemini-3.8-flash') {
+export function buildGenerateContentUrl(baseUrl, model = 'gemini-helium') {
   const clean = String(baseUrl || DEFAULT_GOOGLE_BASE_URL)
     .trim()
     .replace(/\/+$/, '')
@@ -1108,7 +1108,7 @@ export function buildFallbackGreeting(matchedPeople, nowDate = new Date(), scene
 }
 
 /**
- * Identify enrolled people cleanly & fast via Gemini Decisions API (`gemini-decision-1`).
+ * Identify enrolled people cleanly & fast via Gemini Decisions API (`gemini-decision-2`).
  * @param {{
  *   apiKey: string;
  *   baseUrl?: string;
@@ -1379,7 +1379,7 @@ ${roster}
 2. ${returnRule}
 3. 输出完整的一句话（约 6 到 24 个汉字），直接输出纯中文文本，不要英文、引号、括号、表情符号、Markdown 或解释。`;
 
-  const candidates = [params.model || 'gemini-3.8-flash', ...FALLBACK_VISION_MODELS].filter(
+  const candidates = [params.model || 'gemini-helium', ...FALLBACK_VISION_MODELS].filter(
     (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx,
   );
 
@@ -1498,7 +1498,7 @@ ${personRoster}
 {"matched":[{"id":"boss","confidence":0.92,"sceneNote":"坐在沙发前"}],"greeting":"老板，回来啦"}`,
   });
 
-  const candidates = [params.model || 'gemini-3.8-flash', ...FALLBACK_VISION_MODELS].filter(
+  const candidates = [params.model || 'gemini-helium', ...FALLBACK_VISION_MODELS].filter(
     (m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx,
   );
 
@@ -1543,8 +1543,8 @@ ${personRoster}
 }
 
 /**
- * Identify enrolled people via JEV (`gemini-decision-1`) and, only when matched,
- * compose a personalized spoken greeting via Flash (`gemini-3.8-flash`).
+ * Identify enrolled people via JEV (`gemini-decision-2`) and, only when matched,
+ * compose a personalized spoken greeting via Gemini (`gemini-helium`).
  * @param {{
  *   apiKey: string;
  *   baseUrl: string;

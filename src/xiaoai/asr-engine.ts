@@ -8,8 +8,8 @@ import { resolveEnv } from '../paths.js';
 import { normalizeUtteranceSamples } from './audio-frontend.js';
 import { stripLeadingAsrControlTags } from './utterance-utils.js';
 
-export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
-export const DEFAULT_GEMINI_LIVE_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe-live';
+export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = 'gemini-transcribe-1';
+export const DEFAULT_GEMINI_LIVE_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1';
 export const DEFAULT_GEMINI_TRANSCRIBE_TIMEOUT_MS = 9_000;
 export const DEFAULT_GEMINI_LIVE_FINISH_TIMEOUT_MS = 1_800;
 const HOTWORD_CACHE_TTL_MS = 60_000;
@@ -126,7 +126,7 @@ export function encodeFloat32ToWavBuffer(samples: Float32Array, sampleRate = 16_
   return buf;
 }
 
-/** Resolve the Gemini Interactions endpoint for `gemini-3.5-transcribe`. */
+/** Resolve the Gemini Interactions endpoint for `gemini-transcribe-1`. */
 export function resolveGeminiTranscribeEndpoint(baseUrl?: string): string {
   const clean = (baseUrl?.trim() || DEFAULT_GEMINI_DECISION_BASE_URL).replace(/\/+$/, '');
   if (clean.endsWith('/interactions')) return clean;
@@ -134,7 +134,7 @@ export function resolveGeminiTranscribeEndpoint(baseUrl?: string): string {
   return `${clean}/v1beta/interactions`;
 }
 
-/** Resolve the Gemini Live BidiGenerateContent WebSocket URL for `gemini-3.5-transcribe-live`. */
+/** Resolve the Gemini Live BidiGenerateContent WebSocket URL for `gemini-transcribe-live-1`. */
 export function resolveGeminiLiveTranscribeWsUrl(baseUrl?: string, apiKey?: string): string {
   const raw = (baseUrl?.trim() || DEFAULT_GEMINI_DECISION_BASE_URL).replace(/\/+$/, '');
   const withScheme = raw.includes('://') ? raw : `https://${raw}`;
@@ -369,7 +369,7 @@ function extractGeminiTranscribeText(payload: unknown): {
 }
 
 /**
- * Transcribe mono PCM audio inline via Google `gemini-3.5-transcribe` (`verbatim` mode + hotwords).
+ * Transcribe mono PCM audio inline via Google `gemini-transcribe-1` (`verbatim` mode + hotwords).
  */
 export async function transcribeWithGemini(params: {
   samples: Float32Array;
@@ -462,7 +462,7 @@ function resolveAsrTimeoutMs(): number {
 }
 
 /**
- * Create a hybrid ASR recognizer using `gemini-3.5-transcribe` with dynamic hotwords and
+ * Create a hybrid ASR recognizer using `gemini-transcribe-1` with dynamic hotwords and
  * seamless local SenseVoice fallback (or local-first routing for wake rescue / TV remote fastpaths).
  */
 export function createHybridAsrRecognizer(options: {
@@ -673,7 +673,7 @@ export function describeLiveWsErrorEvent(ev: unknown, sanitize: (err: unknown) =
 }
 
 /**
- * Open a streaming `gemini-3.5-transcribe-live` WebSocket session with causal AGC, pre-handshake
+ * Open a streaming `gemini-transcribe-live-1` WebSocket session with causal AGC, pre-handshake
  * audio queueing, live interim/final transcript tracking, and bounded post-speech timeout.
  */
 export function createGeminiLiveTranscribeSession(params: {
@@ -701,7 +701,7 @@ export function createGeminiLiveTranscribeSession(params: {
   const rawModel = params.model?.trim() || DEFAULT_GEMINI_LIVE_TRANSCRIBE_MODEL;
   const modelPath = rawModel.startsWith('models/') ? rawModel : `models/${rawModel}`;
   const languageCodes = params.languageCodes?.length ? [...params.languageCodes] : ['cmn-Hans-CN'];
-  const hotwords = (params.hotwords ?? []).map(h => h.trim()).filter(Boolean).slice(0, 100);
+  const hotwords = (params.hotwords ?? []).map(h => h.trim()).filter(Boolean).slice(0, 1000);
   const connectTimeoutMs = Math.max(250, params.connectTimeoutMs ?? 3_000);
 
   let ws: LiveAsrWebSocketLike;

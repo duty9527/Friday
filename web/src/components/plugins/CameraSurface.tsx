@@ -563,7 +563,7 @@ export default function CameraSurface() {
   const [cfgMaxGb, setCfgMaxGb] = useState('75');
   const [cfgMinFreeGb, setCfgMinFreeGb] = useState('10');
   const [cfgSegMin, setCfgSegMin] = useState('1');
-  const [cfgVisionModel, setCfgVisionModel] = useState('gemini-3.8-flash');
+  const [cfgVisionModel, setCfgVisionModel] = useState('gemini-helium');
   const [cfgPreserveRecordings, setCfgPreserveRecordings] = useState(false);
   const [camFormId, setCamFormId] = useState('living-room');
   const [camFormName, setCamFormName] = useState('客厅摄像头');
@@ -652,7 +652,7 @@ export default function CameraSurface() {
         setCfgMaxGb(String(d.config.maxStorageGb ?? 75));
         setCfgMinFreeGb(String(d.config.minFreeGb ?? 10));
         setCfgSegMin(String(Math.max(1, Math.round((d.config.segmentSeconds ?? 60) / 60))));
-        setCfgVisionModel(d.config.visionModel || 'gemini-3.8-flash');
+        setCfgVisionModel(d.config.visionModel || 'gemini-helium');
         setCfgPreserveRecordings(Boolean(d.config.preserveRecordings));
         if (d.selectedCamera) {
           setCamFormId(d.selectedCamera.id);
@@ -999,7 +999,7 @@ export default function CameraSurface() {
         maxStorageGb: Number(cfgMaxGb) || 75,
         minFreeGb: Number(cfgMinFreeGb) || 10,
         segmentSeconds: (Number(cfgSegMin) || 1) * 60,
-        visionModel: cfgVisionModel.trim() || 'gemini-3.8-flash',
+        visionModel: cfgVisionModel.trim() || 'gemini-helium',
         preserveRecordings: cfgPreserveRecordings,
       });
       if (!mountedRef.current) return;
@@ -2694,7 +2694,7 @@ export default function CameraSurface() {
                     <span>AI 看图分析</span>
                   </span>
                   <Badge variant="outline" className="text-[10px]">
-                    {data?.config.visionModel || 'gemini-3.8-flash'}
+                    {data?.config.visionModel || 'gemini-helium'}
                   </Badge>
                 </div>
 
@@ -3578,9 +3578,9 @@ export default function CameraSurface() {
                     <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                       <span>
                         {data.greeter.lastEvent.mode === 'test' ? '手动测试' : '自动触发'}
-                        {data.greeter.lastEvent.recognitionModel === 'gemini-decision-1'
+                        {data.greeter.lastEvent.recognitionModel === 'gemini-decision-2' || data.greeter.lastEvent.recognitionModel === 'gemini-decision-1'
                           ? data.greeter.lastEvent.greetingModel
-                            ? ' · JEV 认人 + Flash 造句'
+                            ? ' · JEV 认人 + Gemini 造句'
                             : ' · JEV 认人'
                           : data.greeter.lastEvent.recognitionModel
                             ? ` · ${data.greeter.lastEvent.recognitionModel}`

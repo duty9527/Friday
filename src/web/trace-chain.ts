@@ -1115,17 +1115,32 @@ function addToSpanPair(map: Map<string, SpanPair>, event: TraceEvent, id: string
   existing.latest = event;
 }
 
+function isGeminiDecisionSource(source: unknown): source is 'gemini-decision-2' | 'gemini-decision-1' {
+  return source === 'gemini-decision-2' || source === 'gemini-decision-1';
+}
+
+function decisionActorLabel(sourceOrModel: unknown): string {
+  return sourceOrModel === 'gemini-decision-1' ? 'Gemini Decision 1' : 'Gemini Decision 2';
+}
+
+function formatDecisionSource(source: unknown, withJev = false): string {
+  if (source === 'gemini-decision-2') return withJev ? 'Gemini Decision 2 (Jev)' : 'Gemini Decision 2';
+  if (source === 'gemini-decision-1') return withJev ? 'Gemini Decision 1 (Jev)' : 'Gemini Decision 1';
+  if (source === 'heuristic') return '启发式规则回退';
+  return typeof source === 'string' && source.trim() ? source : '未知来源';
+}
+
 function isDecisionRouteSpan(ev: TraceEvent): boolean {
   return Boolean(
     (ev.spanId && ev.spanId.includes(':decision:route'))
-    || ev.label === 'Gemini Decision 1 选模定级',
+    || /^Gemini Decision [12] 选模定级$/.test(ev.label),
   );
 }
 
 function isDecisionQualitySpan(ev: TraceEvent): boolean {
   return Boolean(
     (ev.spanId && ev.spanId.includes(':decision:quality'))
-    || ev.label === 'Gemini Decision 1 完成度评估',
+    || /^Gemini Decision [12] 完成度评估$/.test(ev.label),
   );
 }
 
@@ -1486,7 +1501,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     const hasRichDetails = Boolean(
       link?.detail
       || reason
-      || link?.source === 'gemini-decision-1'
+      || isGeminiDecisionSource(link?.source)
       || link?.confidence !== undefined
       || !ev.messageId
       || !messageById.has(ev.messageId),
@@ -1497,7 +1512,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     if (link?.source) {
       summaryItems.push({
         label: '判定来源',
-        value: link.source === 'gemini-decision-1' ? 'Gemini Decision 1' : link.source === 'causal' ? '因果关联' : '启发式规则',
+        value: isGeminiDecisionSource(link.source) ? formatDecisionSource(link.source) : link.source === 'causal' ? '因果关联' : '启发式规则',
       });
     }
     if (link?.gapSec !== undefined) summaryItems.push({ label: '距上轮间隔', value: `${link.gapSec}s` });
@@ -1512,7 +1527,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
       actor: 'system',
       actorLabel: '会话路由',
       title: '会话归并判定',
-      subtitle: link?.source === 'gemini-decision-1' ? 'Gemini Decision 1' : undefined,
+      subtitle: isGeminiDecisionSource(link?.source) ? formatDecisionSource(link?.source) : undefined,
       preview: clipText(link?.detail ?? reason ?? link?.label ?? ev.label, 120),
       status: ev.status,
       statusLabel: resolveStatusLabel(ev.status),
@@ -1706,7 +1721,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     if (action.decisionSource) {
       summaryItems.push({
         label: '选模来源',
-        value: action.decisionSource === 'gemini-decision-1' ? 'Gemini Decision 1' : action.decisionSource,
+        value: isGeminiDecisionSource(action.decisionSource) ? formatDecisionSource(action.decisionSource) : action.decisionSource,
       });
     }
     if (asString(toolArgs.cwd)) summaryItems.push({ label: '工作目录', value: asString(toolArgs.cwd)! });
@@ -1784,13 +1799,15 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     });
   }
 
-  // (B4) Gemini Decision 1 选模定级
+  // (B4) Gemini Decision 选模定级
   for (const pair of decisionRouteSpans.values()) {
     const d = record(pair.latest.data);
     const req = record(d.request);
     const model = asString(d.model) ?? bundle.task?.workerModel;
     const level = asString(d.thinkingLevel) ?? bundle.task?.thinkingLevel;
-    const source = asString(d.source) ?? 'gemini-decision-1';
+    const decisionModelId = asString(req.decisionModel) ?? (isGeminiDecisionSource(d.source) ? asString(d.source) : undefined);
+    const source = asString(d.source) ?? decisionModelId ?? 'gemini-decision-2';
+    const decisionLabel = decisionActorLabel(decisionModelId ?? source);
     const confidence = asNumber(d.confidence);
     const needsQualityGate = asBoolean(d.needsQualityGate);
     const needsQualityGateProb = asNumber(d.needsQualityGateProb);
@@ -1802,7 +1819,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     else if (level) summaryItems.push({ label: '思考等级', value: level });
     summaryItems.push({
       label: '决策来源',
-      value: source === 'gemini-decision-1' ? 'Gemini Decision 1 (Jev)' : source === 'heuristic' ? '启发式规则回退' : source,
+      value: formatDecisionSource(source, true),
     });
     if (confidence !== undefined) summaryItems.push({ label: '决策置信度', value: `${Math.round(confidence * 100)}%` });
     if (needsQualityGate !== undefined) {
@@ -1836,8 +1853,8 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
       category: 'routing',
       icon: '🎯',
       actor: 'system',
-      actorLabel: 'Gemini Decision 1',
-      title: 'Gemini Decision 1 选模定级',
+      actorLabel: decisionLabel,
+      title: `${decisionLabel} 选模定级`,
       subtitle: model ? `${model}${level ? `@${level}` : ''}` : undefined,
       preview: previewParts.join(' · ') || '完成选模与思考等级评估',
       status: pair.latest.status,
@@ -1858,13 +1875,14 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
   // Synthesize選模 node from bundle.task when span is absent but decision metadata exists
   if (decisionRouteSpans.size === 0 && bundle.task && (bundle.task.decisionSource || bundle.task.workerModel)) {
     const t = bundle.task;
+    const decisionLabel = decisionActorLabel(t.decisionSource);
     const summaryItems: Array<{ label: string; value: string }> = [];
     if (t.workerModel) summaryItems.push({ label: '选定模型', value: `${t.workerModel}${t.thinkingLevel ? `@${t.thinkingLevel}` : ''}` });
     else if (t.modelTier) summaryItems.push({ label: '模型档位', value: tierBadges[t.modelTier] ?? t.modelTier });
     if (t.decisionSource) {
       summaryItems.push({
         label: '决策来源',
-        value: t.decisionSource === 'gemini-decision-1' ? 'Gemini Decision 1 (Jev)' : t.decisionSource === 'heuristic' ? '启发式规则回退' : t.decisionSource,
+        value: formatDecisionSource(t.decisionSource, true),
       });
     }
     if (t.decisionConfidence !== undefined) summaryItems.push({ label: '决策置信度', value: `${Math.round(t.decisionConfidence * 100)}%` });
@@ -1883,8 +1901,8 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
       category: 'routing',
       icon: '🎯',
       actor: 'system',
-      actorLabel: 'Gemini Decision 1',
-      title: 'Gemini Decision 1 选模定级',
+      actorLabel: decisionLabel,
+      title: `${decisionLabel} 选模定级`,
       subtitle: t.workerModel ? `${t.workerModel}${t.thinkingLevel ? `@${t.thinkingLevel}` : ''}` : undefined,
       preview: [
         t.workerModel ? `选定 ${t.workerModel}${t.thinkingLevel ? `@${t.thinkingLevel}` : ''}` : '',
@@ -1906,7 +1924,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     });
   }
 
-  // (B5) Gemini Decision 1 完成度评估
+  // (B5) Gemini Decision 完成度评估
   for (const pair of decisionQualitySpans.values()) {
     const d = record(pair.latest.data);
     const req = record(d.request);
@@ -1917,6 +1935,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     const skippedByRoute = Boolean(d.skippedByRoute);
     const missingAspect = asString(d.missingAspect) ?? 'none';
     const source = asString(d.source) ?? 'heuristic';
+    const decisionLabel = decisionActorLabel(asString(req.decisionModel) ?? source);
     const fallbackReason = asNonEmptyString(d.fallbackReason);
     const usage = record(d.usage);
 
@@ -1933,7 +1952,7 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     }
     summaryItems.push({
       label: '决策来源',
-      value: source === 'gemini-decision-1' ? 'Gemini Decision 1 (Jev)' : '启发式规则回退',
+      value: isGeminiDecisionSource(source) ? formatDecisionSource(source, true) : '启发式规则回退',
     });
     if (fallbackReason) summaryItems.push({ label: '降级原因', value: fallbackReason });
     if (asNumber(usage.totalTokens)) summaryItems.push({ label: 'Decision Token', value: `${formatNumber(Number(usage.totalTokens))} tok` });
@@ -1950,8 +1969,8 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
       category: 'routing',
       icon: '🧪',
       actor: 'system',
-      actorLabel: 'Gemini Decision 1',
-      title: 'Gemini Decision 1 完成度评估',
+      actorLabel: decisionLabel,
+      title: `${decisionLabel} 完成度评估`,
       subtitle: skippedByRoute ? '免评直通' : `${score.toFixed(2)} / ${maxScore}`,
       preview,
       status: effectiveStatus,
@@ -1978,7 +1997,9 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
     const skippedByRoute = Boolean(qg.skippedByRoute);
     const missingAspect = asString(qg.missingAspect) ?? 'none';
     const evaluatedAt = asNumber(qg.evaluatedAt) ?? bundle.task.createdAt;
-    const effectiveStatus = skippedByRoute ? 'skipped' : asString(qg.source) === 'gemini-decision-1' ? 'completed' : 'fallback';
+    const qgSource = asString(qg.source);
+    const decisionLabel = decisionActorLabel(qgSource);
+    const effectiveStatus = skippedByRoute ? 'skipped' : isGeminiDecisionSource(qgSource) ? 'completed' : 'fallback';
     rawNodes.push({
       id: `${bundle.task.id}:decision:quality`,
       seq: (sortedEvents.at(-1)?.seq ?? 0) + 0.2,
@@ -1986,8 +2007,8 @@ export function buildExecutionChain(bundle: ExecutionTraceBundle): ExecutionChai
       category: 'routing',
       icon: '🧪',
       actor: 'system',
-      actorLabel: 'Gemini Decision 1',
-      title: 'Gemini Decision 1 完成度评估',
+      actorLabel: decisionLabel,
+      title: `${decisionLabel} 完成度评估`,
       subtitle: skippedByRoute ? '免评直通' : `${score.toFixed(2)} / ${maxScore}`,
       preview: skippedByRoute
         ? '免评直通（选模预判轻量任务）'

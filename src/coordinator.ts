@@ -6,6 +6,7 @@ import { isAbsolute, join, dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { inferModelTier, isRetryableModelError, type AgentFactory, type AgentPort } from './agent.js';
 import { publicData } from './conversation.js';
+import { GEMINI_DECISION_MODEL, isGeminiDecisionSource } from './decision.js';
 import { Executor } from './executor.js';
 import { readSnapshot, snapshot, type InputFile } from './files.js';
 import { classifyBashCommandCs80Scene, notifyCs80Scene, type Cs80SceneId } from './cs80-scene.js';
@@ -1835,12 +1836,12 @@ export class Coordinator {
           parentSpanId: task.id,
         },
         'system',
-        'Gemini Decision 1 选模定级',
-        resolvedModel.source === 'gemini-decision-1' ? 'completed' : 'fallback',
+        'Gemini Decision 2 选模定级',
+        isGeminiDecisionSource(resolvedModel.source) ? 'completed' : 'fallback',
         {
           request: {
             endpoint: '/v1beta/decisions',
-            decisionModel: 'gemini-decision-1',
+            decisionModel: GEMINI_DECISION_MODEL,
             profile: resolutionInput.profile ?? 'general',
             ...(resolutionInput.tier ? { preferredTier: resolutionInput.tier } : {}),
             ...(resolutionInput.thinkingLevel ? { preferredLevel: resolutionInput.thinkingLevel } : {}),
@@ -2316,12 +2317,12 @@ export class Coordinator {
               parentSpanId: task.id,
             },
             'system',
-            'Gemini Decision 1 完成度评估',
-            qualityEval.assessment.source === 'gemini-decision-1' ? 'completed' : 'fallback',
+            'Gemini Decision 2 完成度评估',
+            isGeminiDecisionSource(qualityEval.assessment.source) ? 'completed' : 'fallback',
             {
               request: {
                 endpoint: '/v1beta/decisions',
-                decisionModel: 'gemini-decision-1',
+                decisionModel: GEMINI_DECISION_MODEL,
                 profile: task.profile ?? 'general',
                 succeededOps,
                 failedOps,
@@ -2666,7 +2667,7 @@ export class Coordinator {
         this.store.conversation.setMeta(`worker_checkpoint:${run.id}`, null);
       }
       if (status === 'completed' || status === 'failed') {
-        const calibratedScore = current.qualityGate?.source === 'gemini-decision-1'
+        const calibratedScore = isGeminiDecisionSource(current.qualityGate?.source)
           ? current.qualityGate.score
           : undefined;
         const shouldCapScore = run.acceptedByRouter === false || current.qualityGate?.shouldSupplement === true;

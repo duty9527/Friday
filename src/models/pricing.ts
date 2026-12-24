@@ -87,6 +87,8 @@ interface PricingRule {
 // Ordered from most specific to least specific within each model family (wildcard net for dated variants).
 const FALLBACK_UNIT_PRICES: readonly PricingRule[] = [
   // OpenAI
+  { pattern: /^gpt-6\.3-astra(?=$|[-_.])/i, inputUsdPer1M: 8, outputUsdPer1M: 40, cacheReadUsdPer1M: 0.4, cacheWriteUsdPer1M: 10 },
+  { pattern: /^gpt-6\.3(?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 10, cacheReadUsdPer1M: 0.1, cacheWriteUsdPer1M: 2.5 },
   { pattern: /^gpt-6\.2-astra(?=$|[-_.])/i, inputUsdPer1M: 8, outputUsdPer1M: 40, cacheReadUsdPer1M: 0.4, cacheWriteUsdPer1M: 10 },
   { pattern: /^gpt-6\.2(?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 10, cacheReadUsdPer1M: 0.1, cacheWriteUsdPer1M: 2.5 },
   { pattern: /^gpt-6\.1-terra(?=$|[-_.])/i, inputUsdPer1M: 1, outputUsdPer1M: 5, cacheReadUsdPer1M: 0.05, cacheWriteUsdPer1M: 1.25 },
@@ -109,16 +111,29 @@ const FALLBACK_UNIT_PRICES: readonly PricingRule[] = [
   { pattern: /^o1(?=$|[-_.])/i, inputUsdPer1M: 15, outputUsdPer1M: 60, cacheReadUsdPer1M: 7.5, cacheWriteUsdPer1M: 15 },
 
   // Anthropic
+  { pattern: /^claude-fable-5[-.]2(?=$|[-_.])/i, inputUsdPer1M: 8, outputUsdPer1M: 40, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 10 },
+  { pattern: /^claude-fable-5(?=$|[-_.])/i, inputUsdPer1M: 10, outputUsdPer1M: 50, cacheReadUsdPer1M: 0.25, cacheWriteUsdPer1M: 12.5 },
+  { pattern: /^claude-opus-5[-.][56](?=$|[-_.])/i, inputUsdPer1M: 4, outputUsdPer1M: 20, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 5 },
+  { pattern: /^claude-opus-5(?=$|[-_.])/i, inputUsdPer1M: 5, outputUsdPer1M: 25, cacheReadUsdPer1M: 0.5, cacheWriteUsdPer1M: 6.25 },
+  { pattern: /^claude-sonnet-5(?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 10, cacheReadUsdPer1M: 0.1, cacheWriteUsdPer1M: 2.5 },
+  { pattern: /^claude-haiku-5(?=$|[-_.])/i, inputUsdPer1M: 0.1, outputUsdPer1M: 0.5, cacheReadUsdPer1M: 0.01, cacheWriteUsdPer1M: 0.125 },
+  { pattern: /^claude-opus-4[-.][5-9](?=$|[-_.])/i, inputUsdPer1M: 5, outputUsdPer1M: 25, cacheReadUsdPer1M: 0.5, cacheWriteUsdPer1M: 6.25 },
   { pattern: /^claude-(?:opus-4|4-opus)(?=$|[-_.])/i, inputUsdPer1M: 15, outputUsdPer1M: 75, cacheReadUsdPer1M: 1.5, cacheWriteUsdPer1M: 18.75 },
   { pattern: /^claude-(?:sonnet-4|4-sonnet|3[-.]7-sonnet|3[-.]5-sonnet)(?=$|[-_.])/i, inputUsdPer1M: 3, outputUsdPer1M: 15, cacheReadUsdPer1M: 0.3, cacheWriteUsdPer1M: 3.75 },
   { pattern: /^claude-(?:haiku-4[-.]5|4[-.]5-haiku)(?=$|[-_.])/i, inputUsdPer1M: 1, outputUsdPer1M: 5, cacheReadUsdPer1M: 0.1, cacheWriteUsdPer1M: 1.25 },
   { pattern: /^claude-(?:3[-.]5-haiku|haiku-3[-.]5)(?=$|[-_.])/i, inputUsdPer1M: 0.8, outputUsdPer1M: 4, cacheReadUsdPer1M: 0.08, cacheWriteUsdPer1M: 1 },
 
   // Google
+  { pattern: /^gemini-helium(?=$|[-_.])/i, inputUsdPer1M: 1.5, outputUsdPer1M: 7.5, cacheReadUsdPer1M: 0.075, cacheWriteUsdPer1M: 1.5 },
+  { pattern: /^gemini-4-neon(?=$|[-_.])/i, inputUsdPer1M: 3, outputUsdPer1M: 15, cacheReadUsdPer1M: 0.15, cacheWriteUsdPer1M: 3 },
+  { pattern: /^gemini-4-carbon(?=$|[-_.])/i, inputUsdPer1M: 4, outputUsdPer1M: 20, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 4 },
   { pattern: /^gemini-4-hydrogen(?=$|[-_.])/i, inputUsdPer1M: 1.5, outputUsdPer1M: 7.5, cacheReadUsdPer1M: 0.075, cacheWriteUsdPer1M: 1.5 },
   { pattern: /^gemini-4(?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 10, cacheReadUsdPer1M: 0.1, cacheWriteUsdPer1M: 2 },
+  { pattern: /^gemini-live-1(?=$|[-_.])/i, inputUsdPer1M: 0.75, outputUsdPer1M: 4.5, cacheReadUsdPer1M: 0.0375, cacheWriteUsdPer1M: 0.75 },
+  { pattern: /^gemini-transcribe-live-1(?=$|[-_.])/i, inputUsdPer1M: 2.5, outputUsdPer1M: 15, cacheReadUsdPer1M: 0.25, cacheWriteUsdPer1M: 2.5 },
+  { pattern: /^gemini-transcribe-1(?=$|[-_.])/i, inputUsdPer1M: 1.25, outputUsdPer1M: 7.5, cacheReadUsdPer1M: 0.125, cacheWriteUsdPer1M: 1.25 },
   { pattern: /^gemini-omni(?=$|[-_.])/i, inputUsdPer1M: 1.5, outputUsdPer1M: 9, cacheReadUsdPer1M: 0.15, cacheWriteUsdPer1M: 1.5 },
-  { pattern: /^gemini-3\.[678]-flash(?=$|[-_.])/i, inputUsdPer1M: 0.75, outputUsdPer1M: 3.75, cacheReadUsdPer1M: 0.075, cacheWriteUsdPer1M: 0.75 },
+  { pattern: /^gemini-3\.[678]-flash(?=$|[-_.])/i, inputUsdPer1M: 1.5, outputUsdPer1M: 7.5, cacheReadUsdPer1M: 0.15, cacheWriteUsdPer1M: 1.5 },
   { pattern: /^gemini-3\.5-flash-lite(?=$|[-_.])/i, inputUsdPer1M: 0.3, outputUsdPer1M: 2.5, cacheReadUsdPer1M: 0.03, cacheWriteUsdPer1M: 0.3 },
   { pattern: /^gemini-3\.5-flash(?=$|[-_.])/i, inputUsdPer1M: 1.5, outputUsdPer1M: 9, cacheReadUsdPer1M: 0.15, cacheWriteUsdPer1M: 1.5 },
   { pattern: /^gemini-3\.1-pro(?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 12, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 2 },
@@ -128,16 +143,21 @@ const FALLBACK_UNIT_PRICES: readonly PricingRule[] = [
   { pattern: /^gemini-2\.5-flash-lite(?=$|[-_.])/i, inputUsdPer1M: 0.1, outputUsdPer1M: 0.4, cacheReadUsdPer1M: 0.01, cacheWriteUsdPer1M: 0.1 },
   { pattern: /^gemini-2\.5-flash(?=$|[-_.])/i, inputUsdPer1M: 0.3, outputUsdPer1M: 2.5, cacheReadUsdPer1M: 0.03, cacheWriteUsdPer1M: 0.3 },
   { pattern: /^gemini-2\.0-flash(?=$|[-_.])/i, inputUsdPer1M: 0.1, outputUsdPer1M: 0.4, cacheReadUsdPer1M: 0.025, cacheWriteUsdPer1M: 0.1 },
+  { pattern: /^gemini-decision-2(?=$|[-_.])/i, inputUsdPer1M: 0.1, outputUsdPer1M: 0, cacheReadUsdPer1M: 0.01, cacheWriteUsdPer1M: 0.1 },
   { pattern: /^gemini-decision-1(?=$|[-_.])/i, inputUsdPer1M: 0.1, outputUsdPer1M: 0.4, cacheReadUsdPer1M: 0.025, cacheWriteUsdPer1M: 0.1 },
 
   // DeepSeek
   { pattern: /^deepseek-v4\.1-flash(?=$|[-_.])/i, inputUsdPer1M: 0.15, outputUsdPer1M: 0.6, cacheReadUsdPer1M: 0.003, cacheWriteUsdPer1M: 0.15 },
   { pattern: /^deepseek-v4-pro(?=$|[-_.])/i, inputUsdPer1M: 0.66, outputUsdPer1M: 1.98, cacheReadUsdPer1M: 0.022, cacheWriteUsdPer1M: 0.66 },
-  { pattern: /^deepseek-v4(?=$|[-_.])/i, inputUsdPer1M: 0.15, outputUsdPer1M: 0.6, cacheReadUsdPer1M: 0.003, cacheWriteUsdPer1M: 0.15 },
+  { pattern: /^deepseek-(?:v4|flash)(?=$|[-_.])/i, inputUsdPer1M: 0.15, outputUsdPer1M: 0.6, cacheReadUsdPer1M: 0.003, cacheWriteUsdPer1M: 0.15 },
   { pattern: /^deepseek-(?:reasoner|r1)(?=$|[-_.])/i, inputUsdPer1M: 0.55, outputUsdPer1M: 2.19, cacheReadUsdPer1M: 0.14, cacheWriteUsdPer1M: 0.55 },
   { pattern: /^deepseek-(?:chat|v3)(?=$|[-_.])/i, inputUsdPer1M: 0.27, outputUsdPer1M: 1.1, cacheReadUsdPer1M: 0.07, cacheWriteUsdPer1M: 0.27 },
 
   // DashScope / Qwen (check qwen-vl before qwen-max so qwen-vl-max matches VL pricing)
+  { pattern: /^qwen4-max(?=$|[-_.])/i, inputUsdPer1M: 1.413, outputUsdPer1M: 4.24, cacheReadUsdPer1M: 0.075, cacheWriteUsdPer1M: 1.875 },
+  { pattern: /^qwen4(?=$|[-_.])/i, inputUsdPer1M: 0.06, outputUsdPer1M: 0.36, cacheReadUsdPer1M: 0.012, cacheWriteUsdPer1M: 0.06 },
+  { pattern: /^qwen3\.8-max(?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 6, cacheReadUsdPer1M: 0.25, cacheWriteUsdPer1M: 2.5 },
+  { pattern: /^qwen3\.8-(?:flash|omni-flash)(?=$|[-_.])/i, inputUsdPer1M: 0.15, outputUsdPer1M: 0.47, cacheReadUsdPer1M: 0.016, cacheWriteUsdPer1M: 0.2 },
   { pattern: /^qwen-vl(?=$|[-_.])/i, inputUsdPer1M: 0.8, outputUsdPer1M: 2.4, cacheReadUsdPer1M: 0.16, cacheWriteUsdPer1M: 1 },
   { pattern: /^qwen-max(?=$|[-_.])/i, inputUsdPer1M: 1.6, outputUsdPer1M: 6.4, cacheReadUsdPer1M: 0.32, cacheWriteUsdPer1M: 2 },
   { pattern: /^qwen-(?:coder|plus)(?=$|[-_.])/i, inputUsdPer1M: 0.5, outputUsdPer1M: 1.5, cacheReadUsdPer1M: 0.1, cacheWriteUsdPer1M: 0.625 },
@@ -145,20 +165,33 @@ const FALLBACK_UNIT_PRICES: readonly PricingRule[] = [
   { pattern: /^qwen3(?=$|[-_.])/i, inputUsdPer1M: 0.4, outputUsdPer1M: 1.2, cacheReadUsdPer1M: 0.08, cacheWriteUsdPer1M: 0.5 },
 
   // Moonshot
+  { pattern: /^kimi-k3\.2-flash(?=$|[-_.])/i, inputUsdPer1M: 0.3, outputUsdPer1M: 1.2, cacheReadUsdPer1M: 0.006, cacheWriteUsdPer1M: 0.3 },
+  { pattern: /^kimi-k3\.1(?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 10, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 2 },
+  { pattern: /^kimi-k3(?=$|[-_.])/i, inputUsdPer1M: 3, outputUsdPer1M: 15, cacheReadUsdPer1M: 0.3, cacheWriteUsdPer1M: 3 },
   { pattern: /^kimi-k2(?=$|[-_.])/i, inputUsdPer1M: 1, outputUsdPer1M: 3, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 1 },
   { pattern: /^moonshot-v1-128k(?=$|[-_.])/i, inputUsdPer1M: 1, outputUsdPer1M: 3, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 1 },
   { pattern: /^moonshot-v1-32k(?=$|[-_.])/i, inputUsdPer1M: 0.2, outputUsdPer1M: 0.6, cacheReadUsdPer1M: 0.04, cacheWriteUsdPer1M: 0.2 },
   { pattern: /^moonshot-v1-8k(?=$|[-_.])/i, inputUsdPer1M: 0.15, outputUsdPer1M: 0.5, cacheReadUsdPer1M: 0.03, cacheWriteUsdPer1M: 0.15 },
 
   // Zhipu
+  { pattern: /^glm-5\.3-flash(?=$|[-_.])/i, inputUsdPer1M: 0.15, outputUsdPer1M: 0.5, cacheReadUsdPer1M: 0.03, cacheWriteUsdPer1M: 0.15 },
+  { pattern: /^glm-5(?=$|[-_.])/i, inputUsdPer1M: 1.4, outputUsdPer1M: 4.4, cacheReadUsdPer1M: 0.26, cacheWriteUsdPer1M: 1.4 },
   { pattern: /^glm-4-flash(?=$|[-_.])/i, inputUsdPer1M: 0, outputUsdPer1M: 0, free: true },
   { pattern: /^glm-4\.5-air(?=$|[-_.])/i, inputUsdPer1M: 0.2, outputUsdPer1M: 1.1, cacheReadUsdPer1M: 0.05, cacheWriteUsdPer1M: 0.2 },
   { pattern: /^glm-(?:4\.5|4v?|4)(?=$|[-_.])/i, inputUsdPer1M: 0.8, outputUsdPer1M: 2, cacheReadUsdPer1M: 0.16, cacheWriteUsdPer1M: 0.8 },
 
   // xAI
+  { pattern: /^grok-4\.[5-9](?=$|[-_.])/i, inputUsdPer1M: 2, outputUsdPer1M: 6, cacheReadUsdPer1M: 0.5, cacheWriteUsdPer1M: 2 },
+  { pattern: /^grok-4\.[23](?=$|[-_.])/i, inputUsdPer1M: 1.25, outputUsdPer1M: 2.5, cacheReadUsdPer1M: 0.2, cacheWriteUsdPer1M: 1.25 },
   { pattern: /^grok-4(?=$|[-_.])/i, inputUsdPer1M: 3, outputUsdPer1M: 15, cacheReadUsdPer1M: 0.75, cacheWriteUsdPer1M: 3 },
   { pattern: /^grok-3-mini(?=$|[-_.])/i, inputUsdPer1M: 0.3, outputUsdPer1M: 0.5, cacheReadUsdPer1M: 0.075, cacheWriteUsdPer1M: 0.3 },
   { pattern: /^grok-3(?=$|[-_.])/i, inputUsdPer1M: 3, outputUsdPer1M: 15, cacheReadUsdPer1M: 0.75, cacheWriteUsdPer1M: 3 },
+
+  // MiniMax
+  { pattern: /^minimax-m4-highspeed(?=$|[-_.])/i, inputUsdPer1M: 1.6, outputUsdPer1M: 6.2, cacheReadUsdPer1M: 0.1, cacheWriteUsdPer1M: 1.6 },
+  { pattern: /^minimax-m4(?=$|[-_.])/i, inputUsdPer1M: 0.8, outputUsdPer1M: 3.1, cacheReadUsdPer1M: 0.05, cacheWriteUsdPer1M: 0.8 },
+  { pattern: /^minimax-m3\.1-flash(?=$|[-_.])/i, inputUsdPer1M: 0.15, outputUsdPer1M: 0.6, cacheReadUsdPer1M: 0.015, cacheWriteUsdPer1M: 0.15 },
+  { pattern: /^minimax-m3(?=$|[-_.])/i, inputUsdPer1M: 0.3, outputUsdPer1M: 1.2, cacheReadUsdPer1M: 0.06, cacheWriteUsdPer1M: 0.3 },
 ];
 
 const ZERO_FREE_PRICE: ModelUnitPrice = {

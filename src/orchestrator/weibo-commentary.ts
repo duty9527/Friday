@@ -307,27 +307,27 @@ export function parseContextFilterJsonReply(
 }
 
 const PREFERRED_COMMENTARY_MODELS: readonly string[] = [
+  'google/gemini-helium',
   'google/gemini-4-hydrogen',
   'google/gemini-4-carbon',
   'google/gemini-4-neon',
   'google/gemini-3.8-flash',
-  'google/gemini-3.5-flash',
-  'google/gemini-2.5-flash',
   'openai/gpt-6.2-sol',
+  'openai/gpt-6.3-astra',
   'openai/gpt-6.1-terra',
   'openai/gpt-4.1',
 ];
 
 const PREFERRED_CONTEXT_FILTER_MODELS: readonly string[] = [
+  'google/gemini-helium',
+  'google/gemini-3.5-flash-lite',
   'google/gemini-3.8-flash',
-  'google/gemini-3.5-flash',
-  'google/gemini-2.5-flash',
-  'google/gemini-4-carbon',
   'google/gemini-4-hydrogen',
+  'google/gemini-4-carbon',
   'google/gemini-4-neon',
+  'openai/gpt-6-luna',
   'openai/gpt-6.2-sol',
   'openai/gpt-4.1-mini',
-  'openai/gpt-4.1',
 ];
 
 /**
@@ -896,7 +896,7 @@ export class WeiboCommentaryController {
       .slice(-6)
       .map(d => `${d.excerpt} => ${(d.commentary ?? '').slice(0, 80)}`);
 
-    // Stage 1: fast calibrated multimodal interest filter (Gemini Decision 1)
+    // Stage 1: fast calibrated multimodal interest filter (Gemini Decision 2)
     let gateScore: number | undefined;
     let gateCategory: string | undefined;
     if (!bypassRateAndQuiet) {

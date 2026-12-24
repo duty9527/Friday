@@ -135,7 +135,7 @@ export const ACTIONS = [
 ];
 
 const DEFAULT_GOOGLE_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-const FALLBACK_VISION_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-4-hydrogen'];
+const FALLBACK_VISION_MODELS = ['gemini-helium', 'gemini-3.8-flash', 'gemini-4-hydrogen'];
 const SECRET_HEX_RE = /^[a-f0-9]{64}$/i;
 const URL_TTL_SEC = 6 * 3600;
 const HOST_RE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -148,7 +148,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   segmentSeconds: 60,
   go2rtcUrl: 'http://127.0.0.1:1984',
   go2rtcConfigPath: '',
-  visionModel: 'gemini-3.8-flash',
+  visionModel: 'gemini-helium',
   defaultCameraId: '',
   cameras: [],
   greeter: DEFAULT_GREETER_CONFIG,
@@ -318,7 +318,7 @@ export function loadCameraConfig(paths) {
     segmentSeconds: clampInt(raw.segmentSeconds, 60, 3600) ?? 60,
     go2rtcUrl,
     go2rtcConfigPath,
-    visionModel: String(raw.visionModel || 'gemini-3.8-flash').trim() || 'gemini-3.8-flash',
+    visionModel: String(raw.visionModel || 'gemini-helium').trim() || 'gemini-helium',
     defaultCameraId,
     cameras,
     greeter: normalizeGreeterConfig(raw.greeter),
@@ -1565,7 +1565,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         const fileName = `camera-${cam.id}-${compactTimestamp(new Date(nowMs))}.jpg`;
         staged = stageBinaryBuffer(paths.homeDir, env, fileName, bytes);
       }
-      const model = String(args?.model || cfg.visionModel || 'gemini-3.8-flash').trim();
+      const model = String(args?.model || cfg.visionModel || 'gemini-helium').trim();
       const result = await analyzeImageWithGemini({
         apiKey: creds.apiKey,
         baseUrl: creds.baseUrl,
@@ -2171,7 +2171,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
             privacyGuard: buildPrivacyGuardView(cfg, paths),
           });
         }
-        const model = String(args?.model || cfg.visionModel || 'gemini-3.8-flash').trim();
+        const model = String(args?.model || cfg.visionModel || 'gemini-helium').trim();
         const vision = await identifyAndComposeGreeting({
           apiKey: creds.apiKey,
           baseUrl: creds.baseUrl,

@@ -303,18 +303,18 @@ test('evaluateNightlyBlogWindow and selectBlogModelCandidates cover window, dedu
   });
   assert.deepEqual(rot0.map(c => c.spec), [
     'google/gemini-4-neon',
-    'openai/gpt-6.2-sol',
+    'openai/gpt-6.3-astra',
     'opencode-go/deepseek-v4.1-flash',
   ]);
   assert.deepEqual(rot1.map(c => c.spec), [
-    'openai/gpt-6.2-sol',
+    'openai/gpt-6.3-astra',
     'opencode-go/deepseek-v4.1-flash',
     'google/gemini-4-neon',
   ]);
   assert.deepEqual(rot2.map(c => c.spec), [
     'opencode-go/deepseek-v4.1-flash',
     'google/gemini-4-neon',
-    'openai/gpt-6.2-sol',
+    'openai/gpt-6.3-astra',
   ]);
 
   // Explicit alias overrides first slot while keeping fallbacks
@@ -487,8 +487,8 @@ test('Coordinator nightly autonomous run publishes post, notifies outbound, and 
           return st?.lastPublishedDate === '2026-12-10';
         });
 
-        // Tried gemini-4-neon first, failed, then fell back to gpt-6.2-sol
-        assert.deepEqual(attemptedModels, ['google/gemini-4-neon', 'openai/gpt-6.2-sol']);
+        // Tried gemini-4-neon first, failed, then fell back to gpt-6.3-astra
+        assert.deepEqual(attemptedModels, ['google/gemini-4-neon', 'openai/gpt-6.3-astra']);
         assert.equal(outboundEvents >= 1, true);
 
         const messages = coordinator.store.conversation.allMessages(20);
@@ -496,7 +496,7 @@ test('Coordinator nightly autonomous run publishes post, notifies outbound, and 
           m => m.role === 'assistant' && m.source === 'system' && m.text.includes('今晚写完了一篇新博客'),
         );
         assert.ok(notifyAssistant);
-        assert.equal(notifyAssistant.text.includes('openai/gpt-6.2-sol'), true);
+        assert.equal(notifyAssistant.text.includes('openai/gpt-6.3-astra'), true);
         assert.equal(notifyAssistant.text.includes('https://blog.lyvis.ai/posts/agent-2026-12-10-'), true);
 
         const verifyDir = join(bare.rootDir, 'verify-auto');
@@ -506,7 +506,7 @@ test('Coordinator nightly autonomous run publishes post, notifies outbound, and 
         assert.ok(autoPost);
         const mdText = await readFile(join(verifyDir, 'src', 'content', 'blog', autoPost.fileName), 'utf8');
         assert.equal(mdText.includes('模式：自主随笔'), true);
-        assert.equal(mdText.includes('执笔模型：GPT-6.2-Sol (`openai/gpt-6.2-sol`)'), true);
+        assert.equal(mdText.includes('执笔模型：GPT-6.3-Astra (`openai/gpt-6.3-astra`)'), true);
       } finally {
         await coordinator.close();
       }

@@ -1,4 +1,5 @@
 import type { Coordinator } from '../coordinator.js';
+import { GEMINI_DECISION_MODEL, isGeminiDecisionSource } from '../decision.js';
 import type {
   MindmapConsolidatedMemory,
   MindmapDeliveryItem,
@@ -84,7 +85,7 @@ export function groupFlowsIntoSessions(flowsNewestFirst: MindmapTaskFlow[]): Min
       t.turnCount = turns.length;
       recalledMemoryCount += t.memoryRecall.recalledItems.length;
       consolidatedMemoryCount += t.consolidatedMemories.length;
-      if (t.sessionLink?.source === 'gemini-decision-1') jevCallCount += 1;
+      if (isGeminiDecisionSource(t.sessionLink?.source)) jevCallCount += 1;
       for (const task of t.tasks) {
         if (!seenTaskIds.has(task.id)) {
           seenTaskIds.add(task.id);
@@ -569,7 +570,7 @@ export async function buildMindmapSnapshot(
     if (flow.ingress.sourceKind === 'timer') timerFlows += 1;
     else if (flow.ingress.sourceKind === 'wechat') wechatFlows += 1;
     else if (flow.ingress.sourceKind === 'local') localFlows += 1;
-    if (flow.sessionLink?.source === 'gemini-decision-1') jevCalls += 1;
+    if (isGeminiDecisionSource(flow.sessionLink?.source)) jevCalls += 1;
     for (const t of flow.tasks) {
       if (seenJevTaskIds.has(t.id)) continue;
       seenJevTaskIds.add(t.id);
@@ -604,7 +605,7 @@ export async function buildMindmapSnapshot(
       totalMemories: activeMemoriesCount,
       routerProvider: modelHubView.routerProvider,
       routerModel: modelHubView.routerModel,
-      decisionModel: modelHubView.decisionEngine?.model ?? 'gemini-decision-1',
+      decisionModel: modelHubView.decisionEngine?.model ?? GEMINI_DECISION_MODEL,
       decisionEnabled: Boolean(modelHubView.decisionEngine?.enabled),
       decisionConfigured: Boolean(modelHubView.decisionEngine?.configured),
     },

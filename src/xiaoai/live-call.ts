@@ -13,7 +13,7 @@ import type { XiaoaiLivePcmPlayerLike } from './live-player.js';
 import type { XiaoaiSshTarget } from './ssh.js';
 import { isXiaoaiSilenceCommand, stripTrailingPunctuation } from './utterance-utils.js';
 
-export const DEFAULT_GEMINI_LIVE_CALL_MODEL = 'gemini-4-live';
+export const DEFAULT_GEMINI_LIVE_CALL_MODEL = 'gemini-live-1';
 export const DEFAULT_GEMINI_LIVE_CALL_VOICE = 'zh-cn-techagent-1';
 const LIVE_CALL_INPUT_SAMPLE_RATE = 16_000;
 const MAX_PRE_SETUP_AUDIO_QUEUE = 150;
@@ -96,7 +96,7 @@ function createNoopLiveCallSession(): XiaoaiLiveCallSessionLike {
 }
 
 /**
- * Create a raw WebSocket session to `gemini-4-live` with manual VAD (`activityStart`/`activityEnd`),
+ * Create a raw WebSocket session to `gemini-live-1` with manual VAD (`activityStart`/`activityEnd`),
  * proactive audio filtering, audio transcription, and `NON_BLOCKING` Friday tools.
  */
 export function createGeminiLiveCallSession(

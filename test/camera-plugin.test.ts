@@ -732,7 +732,7 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
     assert.equal(flashCalls, 1);
     assert.equal(cs80Called, true);
     assert.equal((testRes.data as any).recognitionModel, GREETER_DECISION_MODEL);
-    assert.equal((testRes.data as any).greetingModel, 'gemini-3.8-flash');
+    assert.equal((testRes.data as any).greetingModel, 'gemini-helium');
     assert.equal((testRes.data as any).greeting, '郭蛋蛋早上好');
     const gState = (testRes.data as any).greeter.people.find((p: any) => p.id === 'guodandan');
     assert.equal(gState.greetedToday, true);

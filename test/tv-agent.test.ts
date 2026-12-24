@@ -647,7 +647,7 @@ test('tv-agent navigate multi-step: click → set_text search injection → goal
   assert.equal(decisions[0]!.url, 'https://decision.test/v1beta/decisions');
   assert.equal(decisions[0]!.headers?.['x-goog-api-key'], 'test-key');
   const first = decisions[0]!.body;
-  assert.equal(first.model, 'gemini-decision-1');
+  assert.equal(first.model, 'gemini-decision-2');
   assert.equal(typeof first.input, 'string');
   assert.match(first.input, /搜索 "周杰伦" 并播放/);
   assert.match(first.input, /搜索/);

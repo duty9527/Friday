@@ -26,7 +26,7 @@ export const DEFAULT_CONFIG = Object.freeze({
 });
 
 const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-const DECISION_MODEL = 'gemini-decision-1';
+const DECISION_MODEL = 'gemini-decision-2';
 const PROBE_TIMEOUT_MS = 1500;
 const AGENT_TIMEOUT_MS = 6000;
 const SOAP_TIMEOUT_MS = 5000;
@@ -1129,7 +1129,7 @@ async function handleConfig(ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// navigate (gemini-decision-1 observe/act loop)
+// navigate (gemini-decision-2 observe/act loop)
 // ---------------------------------------------------------------------------
 
 function nodeLabel(n) {

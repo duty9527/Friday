@@ -147,79 +147,87 @@ export const DEFAULT_PROVIDER_ENDPOINTS: Record<string, string> = {
   ollama: 'http://127.0.0.1:11434/v1',
 };
 
-const FICTIONAL_SDK_MODEL_IDS = new Set([
-  'gpt-5.6-luna',
-  'gpt-5.6-sol',
-  'gpt-5.6-terra',
-  'gpt-6-astra',
-  'gpt-6-luna',
-  'gpt-6-sol',
-  'gpt-6.1-sol',
-  'gpt-6.1-terra',
-  'gpt-daybreak-blue-latest',
-  'gpt-daybreak-red-latest',
-  'deepseek-flash',
-  'deepseek-v4-pro',
-  'claude-fable-5',
-  'claude-fable-5-1',
-  'claude-haiku-5-5',
-  'claude-sonnet-5',
-  'claude-sonnet-5-5',
-  'claude-opus-5',
-  'claude-opus-5-5',
-  'gemini-3.5-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-3.6-flash',
-  'gemini-3.7-flash',
-  'gemini-3.8-flash',
-  'gemini-4-argon',
-]);
-
 export const REAL_PROVIDER_DEFAULTS: Record<string, { fast: string[]; balanced: string[]; strong: string[] }> = {
   openai: {
-    fast: ['gpt-4.1-mini', 'gpt-4o-mini'],
-    balanced: ['gpt-4.1', 'gpt-4o'],
-    strong: ['o4-mini', 'o3', 'gpt-4.1'],
+    fast: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-4.1-mini', 'gpt-4o-mini'],
+    balanced: ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-4.1', 'gpt-4o'],
+    strong: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'o4-mini', 'o3', 'gpt-4.1'],
   },
   'openai-codex': {
-    fast: ['gpt-4.1-mini'],
-    balanced: ['gpt-4.1'],
-    strong: ['o4-mini', 'gpt-4.1'],
+    fast: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-4.1-mini'],
+    balanced: ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-4.1'],
+    strong: ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'o4-mini', 'gpt-4.1'],
   },
   deepseek: {
-    fast: ['deepseek-chat'],
-    balanced: ['deepseek-chat'],
-    strong: ['deepseek-reasoner', 'deepseek-chat'],
+    fast: ['deepseek-flash', 'deepseek-chat'],
+    balanced: ['deepseek-flash', 'deepseek-chat'],
+    strong: ['deepseek-v4-pro', 'deepseek-reasoner', 'deepseek-flash', 'deepseek-chat'],
   },
   anthropic: {
-    fast: ['claude-haiku-4-5'],
-    balanced: ['claude-sonnet-4-20250514', 'claude-sonnet-4-5', 'claude-sonnet-4-6'],
-    strong: ['claude-opus-4-20250514', 'claude-opus-4-5', 'claude-opus-4-6'],
+    fast: ['claude-haiku-5-5', 'claude-haiku-4-5'],
+    balanced: ['claude-sonnet-5-6', 'claude-sonnet-5-5', 'claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-sonnet-4-20250514'],
+    strong: ['claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-opus-4-6', 'claude-opus-4-5', 'claude-opus-4-20250514'],
   },
   google: {
-    fast: ['gemini-2.5-flash', 'gemini-2.5-flash-lite'],
-    balanced: ['gemini-2.5-flash'],
-    strong: ['gemini-2.5-pro'],
+    fast: ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
+    balanced: ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-neon'],
+    strong: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium'],
   },
   'google-vertex': {
-    fast: ['gemini-2.5-flash', 'gemini-2.5-flash-lite'],
-    balanced: ['gemini-2.5-flash'],
-    strong: ['gemini-2.5-pro'],
+    fast: ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
+    balanced: ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-neon'],
+    strong: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium'],
+  },
+  'google-ai-ultra': {
+    fast: ['gemini-3.5-flash-lite', 'gemini-helium'],
+    balanced: ['gemini-helium', 'gemini-4-hydrogen'],
+    strong: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium'],
   },
   gemini: {
-    fast: ['gemini-2.5-flash', 'gemini-2.5-flash-lite'],
-    balanced: ['gemini-2.5-flash'],
-    strong: ['gemini-2.5-pro'],
+    fast: ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
+    balanced: ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-4-neon'],
+    strong: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-helium'],
+  },
+  'opencode-go': {
+    fast: ['deepseek-v4.1-flash', 'glm-5.3-flash', 'gpt-6-luna', 'minimax-m3.1-flash'],
+    balanced: ['qwen4-max', 'glm-5.4', 'minimax-m4', 'deepseek-v4.1-flash'],
+    strong: ['deepseek-v4-pro', 'kimi-k3.1-pro', 'grok-4.7', 'qwen4-max'],
   },
   antigravity: {
-    fast: ['gemini-4-carbon-low', 'gemini-4-carbon-medium'],
-    balanced: ['gemini-4-carbon-high', 'claude-sonnet-5-5-high'],
-    strong: ['gemini-4-neon-high', 'claude-opus-5-5-high'],
+    fast: ['gemini-helium-low', 'gemini-4-hydrogen-low', 'gemini-4-carbon-low'],
+    balanced: ['gemini-helium-medium', 'gemini-helium-high', 'gemini-4-carbon-high'],
+    strong: ['gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-helium-xhigh'],
   },
 };
 
 export const FALLBACK_PROVIDER_MODELS: Record<string, ModelCatalogEntry[]> = {
   deepseek: [
+    {
+      id: 'deepseek-flash',
+      name: 'DeepSeek Flash',
+      supportsImages: true,
+      reasoning: true,
+      contextWindow: 1_000_000,
+      maxTokens: 384_000,
+      costInput: 0.3,
+      costOutput: 1.2,
+      costCacheRead: 0.006,
+      costCacheWrite: 0.3,
+      thinkingLevels: ['off', 'low', 'high', 'max'],
+    },
+    {
+      id: 'deepseek-v4-pro',
+      name: 'DeepSeek V4 Pro',
+      supportsImages: false,
+      reasoning: true,
+      contextWindow: 1_000_000,
+      maxTokens: 384_000,
+      costInput: 1.32,
+      costOutput: 3.96,
+      costCacheRead: 0.044,
+      costCacheWrite: 1.32,
+      thinkingLevels: ['off', 'high', 'max'],
+    },
     {
       id: 'deepseek-chat',
       name: 'DeepSeek Chat',
@@ -248,66 +256,80 @@ export const FALLBACK_PROVIDER_MODELS: Record<string, ModelCatalogEntry[]> = {
     },
   ],
   anthropic: [
-    { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 64_000, costInput: 1, costOutput: 5, costCacheRead: 0.1, costCacheWrite: 1.25 },
+    { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000, costInput: 0.1, costOutput: 0.5, costCacheRead: 0.01, costCacheWrite: 0.125 },
+    { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000, costInput: 2, costOutput: 10, costCacheRead: 0.1, costCacheWrite: 2.5 },
+    { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000, costInput: 4, costOutput: 20, costCacheRead: 0.2, costCacheWrite: 5 },
+    { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 128_000, costInput: 8, costOutput: 40, costCacheRead: 0.2, costCacheWrite: 10 },
     { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 64_000, costInput: 3, costOutput: 15, costCacheRead: 0.3, costCacheWrite: 3.75 },
     { id: 'claude-opus-4-20250514', name: 'Claude Opus 4', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 32_000, costInput: 15, costOutput: 75, costCacheRead: 1.5, costCacheWrite: 18.75 },
   ],
   openai: [
+    { id: 'gpt-6-luna', name: 'GPT-6 Luna', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 0.1, costOutput: 0.5, costCacheRead: 0.01, costCacheWrite: 0.125 },
+    { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 1, costOutput: 5, costCacheRead: 0.05, costCacheWrite: 1.25 },
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 2, costOutput: 10, costCacheRead: 0.1, costCacheWrite: 2.5 },
+    { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 8, costOutput: 40, costCacheRead: 0.4, costCacheWrite: 10 },
     { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini', supportsImages: true, reasoning: false, contextWindow: 1_047_576, maxTokens: 32_768, costInput: 0.4, costOutput: 1.6, costCacheRead: 0.1, costCacheWrite: 0.4 },
     { id: 'gpt-4.1', name: 'GPT-4.1', supportsImages: true, reasoning: false, contextWindow: 1_047_576, maxTokens: 32_768, costInput: 2, costOutput: 8, costCacheRead: 0.5, costCacheWrite: 2 },
     { id: 'o4-mini', name: 'o4-mini', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 100_000, costInput: 1.1, costOutput: 4.4, costCacheRead: 0.275, costCacheWrite: 1.1 },
   ],
   'openai-codex': [
-    { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini (Codex)', supportsImages: true, reasoning: false, contextWindow: 1_047_576, maxTokens: 32_768, costInput: 0.4, costOutput: 1.6, costCacheRead: 0.1, costCacheWrite: 0.4 },
-    { id: 'gpt-4.1', name: 'GPT-4.1 (Codex)', supportsImages: true, reasoning: false, contextWindow: 1_047_576, maxTokens: 32_768, costInput: 2, costOutput: 8, costCacheRead: 0.5, costCacheWrite: 2 },
-    { id: 'o4-mini', name: 'o4-mini (Codex)', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 100_000, costInput: 1.1, costOutput: 4.4, costCacheRead: 0.275, costCacheWrite: 1.1 },
+    { id: 'gpt-6-luna', name: 'GPT-6 Luna (Codex)', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 0.1, costOutput: 0.5, costCacheRead: 0.01, costCacheWrite: 0.125 },
+    { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra (Codex)', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 1, costOutput: 5, costCacheRead: 0.05, costCacheWrite: 1.25 },
+    { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol (Codex)', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 2, costOutput: 10, costCacheRead: 0.1, costCacheWrite: 2.5 },
+    { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra (Codex)', supportsImages: true, reasoning: true, contextWindow: 272_000, maxTokens: 128_000, costInput: 8, costOutput: 40, costCacheRead: 0.4, costCacheWrite: 10 },
   ],
   google: [
-    { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', supportsImages: true, reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536, costInput: 0.3, costOutput: 2.5, costCacheRead: 0.03, costCacheWrite: 0.3 },
-    { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', supportsImages: true, reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536, costInput: 1.25, costOutput: 10, costCacheRead: 0.125, costCacheWrite: 1.25 },
+    { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite', supportsImages: true, reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536, costInput: 0.3, costOutput: 2.5, costCacheRead: 0.03, costCacheWrite: 0.3 },
+    { id: 'gemini-helium', name: 'Gemini Helium', supportsImages: true, reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536, costInput: 1.5, costOutput: 7.5, costCacheRead: 0.075, costCacheWrite: 1.5 },
+    { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', supportsImages: true, reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536, costInput: 1.5, costOutput: 7.5, costCacheRead: 0.075, costCacheWrite: 1.5 },
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', supportsImages: true, reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536, costInput: 3, costOutput: 15, costCacheRead: 0.15, costCacheWrite: 3 },
+    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', supportsImages: true, reasoning: true, contextWindow: 1_048_576, maxTokens: 65_536, costInput: 4, costOutput: 20, costCacheRead: 0.2, costCacheWrite: 4 },
   ],
   openrouter: [
-    { id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4 (OR)', supportsImages: true, reasoning: true, contextWindow: 200_000, costInput: 3, costOutput: 15, costCacheRead: 0.3, costCacheWrite: 3.75 },
-    { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (OR)', supportsImages: true, reasoning: true, contextWindow: 1_048_576, costInput: 1.25, costOutput: 10, costCacheRead: 0.125, costCacheWrite: 0.375 },
-    { id: 'deepseek/deepseek-chat-v3-0324', name: 'DeepSeek V3 (OR)', supportsImages: false, reasoning: false, contextWindow: 128_000, costInput: 0.2, costOutput: 0.8, costCacheRead: 0.07, costCacheWrite: 0.2 },
+    { id: 'google/gemini-helium', name: 'Gemini Helium (OR)', supportsImages: true, reasoning: true, contextWindow: 1_048_576, costInput: 1.5, costOutput: 7.5, costCacheRead: 0.075, costCacheWrite: 1.5 },
+    { id: 'google/gemini-4-neon', name: 'Gemini 4 Neon (OR)', supportsImages: true, reasoning: true, contextWindow: 1_048_576, costInput: 3, costOutput: 15, costCacheRead: 0.15, costCacheWrite: 3 },
+    { id: 'openai/gpt-6.2-sol', name: 'GPT-6.2 Sol (OR)', supportsImages: true, reasoning: true, contextWindow: 1_050_000, costInput: 2, costOutput: 10, costCacheRead: 0.1, costCacheWrite: 2.5 },
+    { id: 'deepseek/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash (OR)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 0.15, costOutput: 0.6, costCacheRead: 0.003, costCacheWrite: 0.15 },
+    { id: 'anthropic/claude-sonnet-5-6', name: 'Claude Sonnet 5.6 (OR)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 2, costOutput: 10, costCacheRead: 0.1, costCacheWrite: 2.5 },
   ],
   dashscope: [
-    { id: 'qwen-max-latest', name: 'Qwen Max', supportsImages: false, reasoning: true, contextWindow: 131_072, costInput: 1.6, costOutput: 6.4, costCacheRead: 0.32, costCacheWrite: 2 },
-    { id: 'qwen-coder-plus-latest', name: 'Qwen Coder Plus', supportsImages: false, reasoning: false, contextWindow: 131_072, costInput: 0.5, costOutput: 1.5, costCacheRead: 0.1, costCacheWrite: 0.625 },
-    { id: 'qwen-vl-max-latest', name: 'Qwen VL Max', supportsImages: true, reasoning: false, contextWindow: 131_072, costInput: 0.8, costOutput: 2.4, costCacheRead: 0.16, costCacheWrite: 1 },
-    { id: 'qwen-turbo-latest', name: 'Qwen Turbo', supportsImages: false, reasoning: false, contextWindow: 1_000_000, costInput: 0.05, costOutput: 0.2, costCacheRead: 0.01, costCacheWrite: 0.0625 },
+    { id: 'qwen4-max', name: 'Qwen4 Max', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 1.413, costOutput: 4.24, costCacheRead: 0.075, costCacheWrite: 1.875 },
+    { id: 'qwen4-35b-a3b', name: 'Qwen4 35B A3B', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 0.06, costOutput: 0.36, costCacheRead: 0.012, costCacheWrite: 0.06 },
+    { id: 'qwen3.8-max', name: 'Qwen3.8 Max', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 2, costOutput: 6, costCacheRead: 0.25, costCacheWrite: 2.5 },
+    { id: 'qwen3.8-flash', name: 'Qwen3.8 Flash', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 0.113, costOutput: 0.382, costCacheRead: 0.016, costCacheWrite: 0.2 },
   ],
   moonshot: [
-    { id: 'kimi-k2-0711-preview', name: 'Kimi K2', supportsImages: false, reasoning: true, contextWindow: 131_072, costInput: 1, costOutput: 3, costCacheRead: 0.2, costCacheWrite: 1 },
-    { id: 'moonshot-v1-128k-vision-preview', name: 'Moonshot 128K Vision', supportsImages: true, reasoning: false, contextWindow: 128_000, costInput: 1, costOutput: 3, costCacheRead: 0.2, costCacheWrite: 1 },
-    { id: 'moonshot-v1-32k', name: 'Moonshot 32K', supportsImages: false, reasoning: false, contextWindow: 32_768, costInput: 0.2, costOutput: 0.6, costCacheRead: 0.04, costCacheWrite: 0.2 },
+    { id: 'kimi-k3.1-pro', name: 'Kimi K3.1 Pro', supportsImages: true, reasoning: true, contextWindow: 1_048_576, costInput: 2, costOutput: 10, costCacheRead: 0.2, costCacheWrite: 2 },
+    { id: 'kimi-k3', name: 'Kimi K3', supportsImages: true, reasoning: true, contextWindow: 1_048_576, costInput: 3, costOutput: 15, costCacheRead: 0.3, costCacheWrite: 3 },
+    { id: 'kimi-k2.7-code', name: 'Kimi K2.7 Code', supportsImages: true, reasoning: true, contextWindow: 262_144, costInput: 0.95, costOutput: 4, costCacheRead: 0.19, costCacheWrite: 0.95 },
   ],
   zhipu: [
-    { id: 'glm-4.5', name: 'GLM-4.5', supportsImages: false, reasoning: true, contextWindow: 128_000, costInput: 0.8, costOutput: 2, costCacheRead: 0.16, costCacheWrite: 0.8 },
-    { id: 'glm-4v-plus', name: 'GLM-4V Plus', supportsImages: true, reasoning: false, contextWindow: 128_000, costInput: 0.8, costOutput: 2, costCacheRead: 0.16, costCacheWrite: 0.8 },
-    { id: 'glm-4-flash', name: 'GLM-4 Flash', supportsImages: false, reasoning: false, contextWindow: 128_000, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0 },
+    { id: 'glm-5.4', name: 'GLM-5.4', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 1.4, costOutput: 4.4, costCacheRead: 0.26, costCacheWrite: 1.4 },
+    { id: 'glm-5.3', name: 'GLM-5.3', supportsImages: false, reasoning: true, contextWindow: 1_000_000, costInput: 1.4, costOutput: 4.4, costCacheRead: 0.26, costCacheWrite: 1.4 },
+    { id: 'glm-5.3-flash', name: 'GLM-5.3 Flash', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 0.15, costOutput: 0.5, costCacheRead: 0.03, costCacheWrite: 0.15 },
   ],
   siliconflow: [
+    { id: 'deepseek-ai/DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash (SF)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 0.15, costOutput: 0.6, costCacheRead: 0.003, costCacheWrite: 0.15 },
     { id: 'deepseek-ai/DeepSeek-R1', name: 'DeepSeek R1 (SF)', supportsImages: false, reasoning: true, contextWindow: 128_000, costInput: 0.5, costOutput: 2, costCacheRead: 0.14, costCacheWrite: 0.5 },
-    { id: 'deepseek-ai/DeepSeek-V3', name: 'DeepSeek V3 (SF)', supportsImages: false, reasoning: false, contextWindow: 128_000, costInput: 0.2, costOutput: 0.8, costCacheRead: 0.05, costCacheWrite: 0.2 },
-    { id: 'Qwen/Qwen2.5-Coder-32B-Instruct', name: 'Qwen2.5 Coder 32B', supportsImages: false, reasoning: false, contextWindow: 128_000, costInput: 0.15, costOutput: 0.15, costCacheRead: 0.03, costCacheWrite: 0.15 },
+    { id: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', name: 'Qwen3 Coder 30B (SF)', supportsImages: false, reasoning: false, contextWindow: 262_144, costInput: 0.45, costOutput: 2.25, costCacheRead: 0.09, costCacheWrite: 0.45 },
   ],
   xai: [
-    { id: 'grok-4', name: 'Grok 4', supportsImages: true, reasoning: true, contextWindow: 256_000, costInput: 3, costOutput: 15, costCacheRead: 0.75, costCacheWrite: 3 },
-    { id: 'grok-3-mini', name: 'Grok 3 Mini', supportsImages: false, reasoning: true, contextWindow: 131_072, costInput: 0.3, costOutput: 0.5, costCacheRead: 0.075, costCacheWrite: 0.3 },
+    { id: 'grok-4.7', name: 'Grok 4.7', supportsImages: true, reasoning: true, contextWindow: 500_000, costInput: 2, costOutput: 6, costCacheRead: 0.5, costCacheWrite: 2 },
+    { id: 'grok-4.6', name: 'Grok 4.6', supportsImages: true, reasoning: true, contextWindow: 500_000, costInput: 2, costOutput: 6, costCacheRead: 0.5, costCacheWrite: 2 },
+    { id: 'grok-4.3', name: 'Grok 4.3', supportsImages: true, reasoning: true, contextWindow: 1_000_000, costInput: 1.25, costOutput: 2.5, costCacheRead: 0.2, costCacheWrite: 1.25 },
   ],
   ollama: [
-    { id: 'qwen2.5-coder:latest', name: 'Qwen2.5 Coder (Local)', supportsImages: false, reasoning: false, contextWindow: 128_000, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0 },
-    { id: 'deepseek-r1:latest', name: 'DeepSeek R1 (Local)', supportsImages: false, reasoning: true, contextWindow: 128_000, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0 },
+    { id: 'qwen4:latest', name: 'Qwen4 (Local)', supportsImages: false, reasoning: true, contextWindow: 128_000, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0 },
+    { id: 'gemma4:26b', name: 'Gemma 4 26B (Local)', supportsImages: true, reasoning: true, contextWindow: 128_000, costInput: 0, costOutput: 0, costCacheRead: 0, costCacheWrite: 0 },
   ],
   antigravity: [
+    { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['medium'] },
+    { id: 'gemini-helium-high', name: 'Gemini Helium (High)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
+    { id: 'gemini-helium-low', name: 'Gemini Helium (Low)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['low'] },
     { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
     { id: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['xhigh'] },
     { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
     { id: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['medium'] },
-    { id: 'gemini-4-carbon-low', name: 'Gemini 4 Carbon (Low)', supportsImages: true, reasoning: true, contextWindow: 1_000_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['low'] },
-    { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
-    { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)', supportsImages: true, reasoning: true, contextWindow: 200_000, maxTokens: 65_536, costInput: 0, costOutput: 0, thinkingLevels: ['high'] },
   ],
 };
 
@@ -317,13 +339,13 @@ type RuntimeModelItem = RuntimeModelList[number];
 const PROVIDERS_TO_NORMALIZE = ['deepseek', 'anthropic', 'openai', 'openai-codex', 'google'] as const;
 const PRISTINE_SDK_MODELS = new Map<string, Map<string, RuntimeModelItem>>();
 
-/** Returns the untouched built-in SDK metadata for a model before fictional-ID catalog pruning. */
+/** Returns the untouched built-in SDK metadata for a model before catalog augmentation. */
 export function getPristineSdkModel(providerId: string, modelId: string): RuntimeModelItem | undefined {
   const norm = normalizeProviderId(providerId) ?? providerId;
   return PRISTINE_SDK_MODELS.get(norm)?.get(modelId);
 }
 
-/** Augments the SDK runtime catalog with real upstream model IDs and prunes fictional codenames. */
+/** Augments the SDK runtime catalog with fallback compatibility IDs while preserving all upstream SDK models. */
 export function ensureRealProviderCatalog(runtime: ModelRuntime, targetProviderId?: string): void {
   if (typeof runtime.getModels !== 'function' || typeof runtime.registerProvider !== 'function') return;
   const normalizedTarget = normalizeProviderId(targetProviderId);
@@ -343,32 +365,24 @@ export function ensureRealProviderCatalog(runtime: ModelRuntime, targetProviderI
     }
     const defaults = FALLBACK_PROVIDER_MODELS[providerId] ?? [];
     const existingById = new Map(existing.map(m => [m.id, m]));
-    const filtered = existing.filter(m => !FICTIONAL_SDK_MODEL_IDS.has(m.id));
-    const filteredSet = new Set(filtered.map(m => m.id));
-    let changed = filtered.length !== existing.length;
+    let changed = false;
 
-    const merged: RuntimeModelItem[] = [...filtered];
+    const merged: RuntimeModelItem[] = [...existing];
     for (const def of defaults) {
-      if (filteredSet.has(def.id)) continue;
+      if (existingById.has(def.id)) continue;
       changed = true;
-      const matchedExisting = existingById.get(def.id);
-      const base = (matchedExisting ?? template) as RuntimeModelItem & {
+      const base = template as RuntimeModelItem & {
         thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
       };
-      // Never inherit cache rates from an unrelated fictional SDK template model.
+      // Never inherit cache rates from an unrelated SDK template model.
       const resolvedFallback = resolveModelUnitPrice(providerId, def.id, {
         costInput: def.costInput,
         costOutput: def.costOutput,
         ...(def.costCacheRead !== undefined ? { costCacheRead: def.costCacheRead } : {}),
         ...(def.costCacheWrite !== undefined ? { costCacheWrite: def.costCacheWrite } : {}),
       });
-      const exactCost = matchedExisting?.cost;
-      const cacheRead = (exactCost?.cacheRead ?? 0) > 0
-        ? exactCost!.cacheRead
-        : (def.costCacheRead ?? resolvedFallback.cacheReadUsdPer1M);
-      const cacheWrite = (exactCost?.cacheWrite ?? 0) > 0
-        ? exactCost!.cacheWrite
-        : (def.costCacheWrite ?? resolvedFallback.cacheWriteUsdPer1M);
+      const cacheRead = def.costCacheRead ?? resolvedFallback.cacheReadUsdPer1M;
+      const cacheWrite = def.costCacheWrite ?? resolvedFallback.cacheWriteUsdPer1M;
       const entry = {
         ...base,
         id: def.id,
@@ -390,7 +404,7 @@ export function ensureRealProviderCatalog(runtime: ModelRuntime, targetProviderI
       if (providerId === 'deepseek') {
         if (def.id === 'deepseek-reasoner') {
           entry.thinkingLevelMap = { minimal: null, low: 'low', medium: null, high: 'high', max: 'max' };
-        } else {
+        } else if (def.id === 'deepseek-chat') {
           delete entry.thinkingLevelMap;
         }
       }

@@ -1,7 +1,7 @@
 {
   "name": "tv-agent",
   "title": "红米/小米电视智能 Agent (无障碍 + DLNA + Gemini 决策)",
-  "description": "通过电视端 local.friday.tvagent (:8989) 无障碍 HTTP Agent 与 DLNA (:49152) 精确控制红米/小米电视：幂等开关机（仅必要时才发红外电源键）、精确音量/静音、DLNA 投屏、应用别名启动、界面树/截图读取，以及基于 gemini-decision-1 的多步（文本树 + 截图多模态回退）自主界面导航。",
+  "description": "通过电视端 local.friday.tvagent (:8989) 无障碍 HTTP Agent 与 DLNA (:49152) 精确控制红米/小米电视：幂等开关机（仅必要时才发红外电源键）、精确音量/静音、DLNA 投屏、应用别名启动、界面树/截图读取，以及基于 gemini-decision-2 的多步（文本树 + 截图多模态回退）自主界面导航。",
   "entry": "index.mjs",
   "runtime": "in-process",
   "promptHint": "通过局域网 HTTP 辅助 Agent 与 DLNA 控制智能电视：支持状态检测、幂等开关机（优先唤醒/探测再兜底红外）、音量调节、投屏、打开应用、无障碍界面树、截图与多步 AI 导航；需在本地 config.json 或通过 config 配置 tvHost 与可选 tvToken/appAliases。",
@@ -58,7 +58,7 @@
     {
       "name": "navigate",
       "label": "智能界面导航",
-      "description": "用自然语言 goal 驱动多步导航（maxSteps 默认 8，范围 1-12；settleMs 默认 900）：唤醒电视、必要时先启动 app，循环读取界面树（信息不足/重复状态时自动附带截图走多模态），由 gemini-decision-1 判断目标是否达成并选择点击/输入搜索词/滚动/返回等动作，达成、阻塞或重复无效时自动停止并返回步骤轨迹。",
+      "description": "用自然语言 goal 驱动多步导航（maxSteps 默认 8，范围 1-12；settleMs 默认 900）：唤醒电视、必要时先启动 app，循环读取界面树（信息不足/重复状态时自动附带截图走多模态），由 gemini-decision-2 判断目标是否达成并选择点击/输入搜索词/滚动/返回等动作，达成、阻塞或重复无效时自动停止并返回步骤轨迹。",
       "defaultArgs": { "goal": "打开 B 站", "app": "bili", "maxSteps": 8, "settleMs": 900 }
     },
     {

@@ -26,8 +26,8 @@
     "sync:prices": "node scripts/sync-model-prices.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.0",
-    "@earendil-works/pi-schema": "1.5.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-schema": "1.11.0",
     "@huggingface/tokenizers": "^0.2.0",
     "proper-lockfile": "4.1.2"
   },

@@ -807,8 +807,16 @@ function appendSessionTurnLayout(state: SessionLayoutState, flow: MindmapTaskFlo
             title: `${selModel} @ ${selLevel}`,
             subtitle: jr.response.confidence !== undefined
               ? `置信度 ${(jr.response.confidence * 100).toFixed(0)}% · ${jr.response.needsQualityGate === false ? '可免质检' : '开启质检门禁'}`
-              : (jr.source === 'gemini-decision-1' ? 'Gemini Decision 1 选定' : statusLabel(jr.status)),
-            metric: jr.source === 'gemini-decision-1' ? 'JEV-1' : statusLabel(jr.source),
+              : (jr.source === 'gemini-decision-2'
+                  ? 'Gemini Decision 2 选定'
+                  : jr.source === 'gemini-decision-1'
+                    ? 'Gemini Decision 1 选定'
+                    : statusLabel(jr.status)),
+            metric: jr.source === 'gemini-decision-2'
+              ? 'JEV-2'
+              : jr.source === 'gemini-decision-1'
+                ? 'JEV-1'
+                : statusLabel(jr.source),
             status: jr.status,
             x: FC_SPINE_X,
             y: bandY,

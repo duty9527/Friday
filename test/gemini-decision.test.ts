@@ -6,7 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Coordinator } from '../src/coordinator.js';
-import { classifyModelSpecialties } from '../src/decision.js';
+import {
+  classifyModelSpecialties,
+  evaluateSessionContinuity,
+  evaluateWorkCompletion,
+  formatDecisionSourceLabel,
+  GEMINI_DECISION_MODEL,
+  isGeminiDecisionSource,
+} from '../src/decision.js';
 import { ModelHub } from '../src/model-hub.js';
 import { Store } from '../src/store.js';
 import type { AgentFactory } from '../src/agent.js';
@@ -179,7 +186,7 @@ test('Gemini Decision 1: cross-provider model@thinkingLevel routing, quality gat
     const routeReqs = mock.requests.filter(r => Boolean(r.questions.route));
     assert.equal(routeReqs.length, 2);
     assert.equal(routeReqs[0]!.apiKey, 'jev-test-key');
-    assert.equal(routeReqs[0]!.model, 'gemini-decision-1');
+    assert.equal(routeReqs[0]!.model, 'gemini-decision-2');
     const criteria = routeReqs[0]!.questions.route!.criteria as Record<string, string>;
     const optionKeys = Object.keys(criteria);
     assert.ok(optionKeys.some(k => k.startsWith('deepseek/deepseek-reasoner@off')));
@@ -198,19 +205,19 @@ test('Gemini Decision 1: cross-provider model@thinkingLevel routing, quality gat
     assert.equal(workerReportsObserved.length, 2);
     assert.equal(workerReportsObserved[0]?.shouldSupplement, true);
     assert.equal(workerReportsObserved[0]?.missingAspect, 'missing_verification');
-    assert.equal(workerReportsObserved[0]?.source, 'gemini-decision-1');
+    assert.equal(workerReportsObserved[0]?.source, 'gemini-decision-2');
     assert.equal(workerReportsObserved[1]?.shouldSupplement, false);
     assert.equal(workerReportsObserved[1]?.score, 2.8);
 
     // 5. Trace spans and View expose Jev route + qualityGate metadata
     const view = coordinator.view();
     assert.equal(view.works.length, 2);
-    assert.ok(view.works.every(w => w.decisionSource === 'gemini-decision-1'));
+    assert.ok(view.works.every(w => w.decisionSource === 'gemini-decision-2'));
     assert.equal(view.works.find(w => w.prompt.includes('补齐自动化测试'))?.qualityGate?.score, 2.8);
 
     const traceEvents = coordinator.store.conversation.trace({ messageId: chatRes.id });
-    assert.ok(traceEvents.some(e => e.actor === 'system' && e.label === 'Gemini Decision 1 选模定级'));
-    assert.ok(traceEvents.some(e => e.actor === 'system' && e.label === 'Gemini Decision 1 完成度评估'));
+    assert.ok(traceEvents.some(e => e.actor === 'system' && e.label === 'Gemini Decision 2 选模定级'));
+    assert.ok(traceEvents.some(e => e.actor === 'system' && e.label === 'Gemini Decision 2 完成度评估'));
 
     // 6. Model pool stats reflect avgQualityScore feedback
     const hubView = await coordinator.modelHub.getView();
@@ -511,7 +518,7 @@ test('Gemini Decision 1: piggybacks needs_quality_gate on route request to skip 
     assert.equal(reportGates[0]?.skippedByRoute, true);
 
     const trace1 = coordinator.store.conversation.trace({ messageId: msg1.id });
-    assert.equal(trace1.some(e => e.label === 'Gemini Decision 1 完成度评估'), false);
+    assert.equal(trace1.some(e => e.label === 'Gemini Decision 2 完成度评估'), false);
 
     const hubAfterSkip = await coordinator.modelHub.getView();
     const dsEntryAfterSkip = hubAfterSkip.modelPool?.find(m => m.spec === 'deepseek/deepseek-reasoner');
@@ -527,12 +534,12 @@ test('Gemini Decision 1: piggybacks needs_quality_gate on route request to skip 
     assert.ok(mock.requests[2]!.questions.completion);
     assert.ok(mock.requests[2]!.questions.should_supplement);
     assert.ok(mock.requests[2]!.questions.missing_aspect);
-    assert.equal(reportGates[1]?.source, 'gemini-decision-1');
+    assert.equal(reportGates[1]?.source, 'gemini-decision-2');
     assert.equal(reportGates[1]?.shouldSupplement, true);
     assert.equal(reportGates[1]?.missingAspect, 'incomplete_requirements');
 
     const trace2 = coordinator.store.conversation.trace({ messageId: msg2.id });
-    assert.ok(trace2.some(e => e.actor === 'system' && e.label === 'Gemini Decision 1 完成度评估'));
+    assert.ok(trace2.some(e => e.actor === 'system' && e.label === 'Gemini Decision 2 完成度评估'));
   } finally {
     await coordinator.close();
     await mock.close();
@@ -759,9 +766,34 @@ test('Worker classification avoids ge[mini] substring bug, tags gpt-6 coding, an
     supportsImages: true,
     contextWindow: 1_048_576,
   });
-  assert.equal(carbon.tier, 'balanced');
+  assert.equal(carbon.tier, 'strong');
   assert.equal(carbon.specialties.includes('极速响应'), false);
   assert.ok(carbon.specialties.includes('代码工程'));
+
+  const neon = classifyModelSpecialties('google', 'gemini-4-neon', {
+    reasoning: true,
+    supportsImages: true,
+    contextWindow: 1_048_576,
+  });
+  assert.equal(neon.tier, 'strong');
+  assert.ok(neon.specialties.includes('代码工程'));
+
+  const helium = classifyModelSpecialties('google', 'gemini-helium', {
+    reasoning: true,
+    supportsImages: true,
+    contextWindow: 1_048_576,
+  });
+  assert.equal(helium.tier, 'balanced');
+  assert.equal(helium.specialties.includes('极速响应'), false);
+  assert.ok(helium.specialties.includes('代码工程'));
+
+  const astra63 = classifyModelSpecialties('openai', 'gpt-6.3-astra', {
+    reasoning: true,
+    supportsImages: true,
+    contextWindow: 272_000,
+  });
+  assert.equal(astra63.tier, 'strong');
+  assert.ok(astra63.specialties.includes('代码工程'));
 
   const terra = classifyModelSpecialties('openai', 'gpt-6.1-terra', {
     reasoning: true,
@@ -980,5 +1012,100 @@ test('ModelHub preserves pristine SDK metadata for fetched gpt-6.1-sol and probe
   } finally {
     globalThis.fetch = origFetch;
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('Gemini Decision 2: handles [0, 1] extreme noul bounds, score clustering confidence, and historical decision-1 source labels', async () => {
+  assert.equal(GEMINI_DECISION_MODEL, 'gemini-decision-2');
+  assert.equal(isGeminiDecisionSource('gemini-decision-2'), true);
+  assert.equal(isGeminiDecisionSource('gemini-decision-1'), true);
+  assert.equal(isGeminiDecisionSource('heuristic'), false);
+  assert.equal(formatDecisionSourceLabel('gemini-decision-2'), 'Gemini Decision 2');
+  assert.equal(formatDecisionSourceLabel('gemini-decision-1'), 'Gemini Decision 1');
+  assert.equal(formatDecisionSourceLabel('gemini-decision-2', true), 'Gemini Decision 2 (Jev)');
+  assert.equal(formatDecisionSourceLabel('heuristic'), '启发式规则回退');
+
+  let callCount = 0;
+  const mock = await withMockDecisionServer(req => {
+    callCount++;
+    assert.equal(req.model, 'gemini-decision-2');
+    if (req.questions.completion) {
+      if (callCount === 1) {
+        // Decision 2 extreme noul=0.0 + probabilities-only clustering fallback on score
+        return {
+          body: {
+            answers: {
+              completion: { type: 'score', score: 2.95, probabilities: { '0': 0.0, '1': 0.0, '2': 0.05, '3': 0.95 } },
+              should_supplement: { type: 'noul', noul: 0.0, confidence: 1.0 },
+              missing_aspect: { type: 'choice', choice: 'none', confidence: 0.98 },
+            },
+            usage: { total_input_tokens: 150, total_output_tokens: 0, total_tokens: 150 },
+          },
+        };
+      }
+      // Decision 2 extreme noul=1.0 + low score confidence clustering
+      return {
+        body: {
+          answers: {
+            completion: { type: 'score', score: 1.1, confidence: 0.42 },
+            should_supplement: { type: 'noul', noul: 1.0, confidence: 0.99 },
+            missing_aspect: { type: 'choice', choice: 'missing_verification', confidence: 0.91 },
+          },
+          usage: { total_input_tokens: 160, total_output_tokens: 0, total_tokens: 160 },
+        },
+      };
+    }
+    // Session continuity extreme noul=0.0
+    return {
+      body: {
+        answers: {
+          same_session: { type: 'noul', noul: 0.0, confidence: 1.0 },
+          relation: { type: 'choice', choice: 'new_topic', confidence: 0.99 },
+        },
+        usage: { total_input_tokens: 90, total_output_tokens: 0, total_tokens: 90 },
+      },
+    };
+  });
+
+  try {
+    const creds = { apiKey: 'test-key-d2', baseUrl: mock.baseUrl };
+    const passRes = await evaluateWorkCompletion({
+      prompt: '检查编译并通过单测',
+      report: '已执行 npm run typecheck 和 npm test，全部通过。',
+      succeededOps: 2,
+      failedOps: 0,
+    }, creds);
+    assert.equal(passRes.assessment.source, 'gemini-decision-2');
+    assert.equal(passRes.assessment.supplementProbability, 0);
+    assert.equal(passRes.assessment.shouldSupplement, false);
+    assert.equal(passRes.assessment.missingAspect, 'none');
+    assert.equal(passRes.assessment.confidence, 0.98);
+
+    const failRes = await evaluateWorkCompletion({
+      prompt: '修复并发竞态并补回归测试',
+      report: '我改了代码，但还没跑测试。',
+      succeededOps: 1,
+      failedOps: 0,
+    }, creds);
+    assert.equal(failRes.assessment.source, 'gemini-decision-2');
+    assert.equal(failRes.assessment.supplementProbability, 1);
+    assert.equal(failRes.assessment.shouldSupplement, true);
+    assert.equal(failRes.assessment.missingAspect, 'missing_verification');
+    assert.equal(failRes.assessment.confidence, 0.77);
+
+    const sessRes = await evaluateSessionContinuity({
+      recentTurns: [{ channel: 'wechat', ageSec: 120, userText: '排查 nginx 502' }],
+      prevChannel: 'wechat',
+      currentChannel: 'wechat',
+      currentText: '明天下雨吗',
+      gapSec: 120,
+      heuristicSame: false,
+    }, creds);
+    assert.equal(sessRes.source, 'gemini-decision-2');
+    assert.equal(sessRes.sameSession, false);
+    assert.equal(sessRes.probability, 0);
+    assert.equal(sessRes.relation, 'new_topic');
+  } finally {
+    await mock.close();
   }
 });

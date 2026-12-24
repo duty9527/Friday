@@ -1,4 +1,4 @@
-import type { SessionContinuityTurnSummary } from './decision.js';
+import { GEMINI_DECISION_MODEL, isGeminiDecisionSource, type SessionContinuityTurnSummary } from './decision.js';
 import type { ModelHub } from './model-hub.js';
 import { cosineSimilarity, type SemanticEmbedder } from './semantic.js';
 import type { Store, Task } from './store.js';
@@ -535,7 +535,7 @@ export async function resolveRuntimeMessageSession(
         heuristicRelation: heuristicRel,
       });
 
-      if (ai.source === 'gemini-decision-1') {
+      if (isGeminiDecisionSource(ai.source)) {
         if (ai.sameSession) {
           const kind: SessionLinkKind = ai.relation === 'new_topic'
             ? (heuristic?.kind ?? 'dialogue_followup')
@@ -544,7 +544,7 @@ export async function resolveRuntimeMessageSession(
             sessionId: ctx.prevSessionId,
             sessionLink: {
               kind,
-              source: 'gemini-decision-1',
+              source: ai.source,
               gapSec: ctx.gapSec,
               confidence: ai.confidence ?? Number(ai.probability.toFixed(2)),
               label: `🎯 ${formatGapCompact(ctx.gapSec)} · JEV 实时归并会话 (${Math.round(ai.probability * 100)}%)`,
@@ -873,7 +873,7 @@ export function backfillPersistedSessions(store: Store): number {
             resolvedSessionId = activeSessionId;
             resolvedLink = {
               kind: heuristic?.kind ?? 'dialogue_followup',
-              source: 'gemini-decision-1',
+              source: GEMINI_DECISION_MODEL,
               gapSec,
               confidence: Number(cachedAi.prob.toFixed(2)),
               label: `🎯 ${formatGapCompact(gapSec)} · JEV 语义判定延续 (${Math.round(cachedAi.prob * 100)}%)`,

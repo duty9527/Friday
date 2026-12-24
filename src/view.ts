@@ -49,7 +49,7 @@ export type SessionLinkKind =
 
 export interface SessionTurnLink {
   kind: SessionLinkKind;
-  source: 'causal' | 'gemini-decision-1' | 'heuristic';
+  source: 'causal' | 'gemini-decision-2' | 'gemini-decision-1' | 'heuristic';
   gapSec: number;
   confidence?: number;
   label: string;

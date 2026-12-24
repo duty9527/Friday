@@ -728,6 +728,7 @@ export async function realFactory(home: string, config: {
   const hasDefaultModelProvider = effectiveConfigProvider === 'deepseek'
     || effectiveConfigProvider === 'google'
     || effectiveConfigProvider === 'google-vertex'
+    || effectiveConfigProvider === 'google-ai-ultra'
     || effectiveConfigProvider === 'gemini';
   if (
     (!effectiveConfigProvider || (!effectiveConfigModel && !hasDefaultModelProvider) || !effectiveConfigApiKey)
@@ -753,7 +754,7 @@ export async function realFactory(home: string, config: {
     if (catalogModel?.input.includes('image')) return ['text', 'image'];
     if (
       resolveEnv('FRIDAY_VISION', 'SUPER_AGENT_VISION') === '1'
-      || /(?:gpt-4o|gpt-4\.1|gpt-5|claude-|gemini|vl|vision|omni|pixtral|qvq|glm-4v|kimi|minimax)/i.test(id)
+      || /(?:gpt-4o|gpt-4\.1|gpt-[56]|claude-|gemini|vl|vision|omni|pixtral|qvq|glm-4v|glm-5(?:\.3-flash|\.4|v)|kimi|minimax|qwen(?:3\.[89]|4)|deepseek-(?:v4(?:\.1)?-)?flash|grok-4|step-5|mistral-5)/i.test(id)
     ) {
       return ['text', 'image'];
     }
@@ -857,9 +858,9 @@ export async function realFactory(home: string, config: {
   const provider = rawProvider === 'gemini' && !effectiveConfigBaseUrl && runtime.getModels('gemini').length === 0 ? 'google' : rawProvider;
   const hasOAuth = Boolean(provider && oauthProviders.includes(provider));
   const model = effectiveConfigModel
-    ?? ((provider === 'openai' || provider === 'openai-codex') && hasOAuth ? 'gpt-4.1'
-      : provider === 'deepseek' ? 'deepseek-chat'
-      : (provider === 'google' || provider === 'google-vertex' || provider === 'gemini') ? 'gemini-2.5-flash'
+    ?? ((provider === 'openai' || provider === 'openai-codex') && hasOAuth ? 'gpt-6.2-sol'
+      : provider === 'deepseek' ? 'deepseek-flash'
+      : (provider === 'google' || provider === 'google-vertex' || provider === 'google-ai-ultra' || provider === 'gemini') ? 'gemini-helium'
       : undefined);
   if (!provider || !model || (!effectiveConfigApiKey && !hasOAuth)) {
     throw new Error(REAL_CONFIG_ERROR);

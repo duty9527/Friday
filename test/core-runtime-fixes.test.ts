@@ -999,10 +999,10 @@ test('[sdk-runtime] model-hub.json startup fallback, atomic updateModelConfig, m
   }
 
   // Also verify historical string selectedModels & apiKey-only non-deepseek/google providers recover cleanly
-  for (const hubSeed of [
-    { providers: { openai: { enabled: true, apiKey: 'sk-openai-only' } } },
-    { routerProvider: 'openai', providers: { openai: { enabled: true, apiKey: 'sk-openai-str', selectedModels: ['gpt-4.1'] } } },
-  ]) {
+  for (const [hubSeed, expectedRouter] of [
+    [{ providers: { openai: { enabled: true, apiKey: 'sk-openai-only' } } }, 'gpt-6.2-sol'],
+    [{ routerProvider: 'openai', providers: { openai: { enabled: true, apiKey: 'sk-openai-str', selectedModels: ['gpt-4.1'] } } }, 'gpt-4.1'],
+  ] as const) {
     const fOai = await createHome('fr-sdk-oai-');
     try {
       const sdkOai = join(fOai.home, 'sdk');
@@ -1017,7 +1017,7 @@ test('[sdk-runtime] model-hub.json startup fallback, atomic updateModelConfig, m
       const oaiFactory = await realFactory(fOai.home, {}, rtOai);
       assert.equal(oaiFactory.initialApiKey, undefined);
       assert.equal(oaiFactory.routerProvider, 'openai');
-      assert.equal(oaiFactory.modelTiers?.router, 'gpt-4.1');
+      assert.equal(oaiFactory.modelTiers?.router, expectedRouter);
     } finally {
       await fOai.cleanup();
     }

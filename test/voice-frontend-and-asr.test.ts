@@ -540,7 +540,7 @@ test('asr-engine: transcribeWithGemini, collectVoiceHotwords, and createHybridAs
       input: Array<{ type: string; mime_type: string; data: string }>;
       generation_config: { transcription_config: { mode: string; language_codes: string[]; custom_vocabulary: string[] } };
     };
-    assert.equal(body0.model, 'gemini-3.5-transcribe');
+    assert.equal(body0.model, 'gemini-transcribe-1');
     assert.equal(body0.generation_config.transcription_config.mode, 'verbatim');
     assert.deepEqual(body0.generation_config.transcription_config.language_codes, ['cmn-Hans-CN']);
     assert.ok(body0.generation_config.transcription_config.custom_vocabulary.includes('郭蛋蛋'));
@@ -1001,7 +1001,7 @@ test('asr-engine: createGeminiLiveTranscribeSession streams AGC audio, buffers p
       inputAudioTranscription: { languageCodes: string[]; customVocabulary: string[] };
     };
   };
-  assert.equal(setupMsg.setup.model, 'models/gemini-3.5-transcribe-live');
+  assert.equal(setupMsg.setup.model, 'models/gemini-transcribe-live-1');
   assert.deepEqual(setupMsg.setup.generationConfig.responseModalities, ['TEXT']);
   assert.deepEqual(setupMsg.setup.inputAudioTranscription.languageCodes, ['cmn-Hans-CN']);
   assert.deepEqual(setupMsg.setup.inputAudioTranscription.customVocabulary, ['尼特利', '星期五']);

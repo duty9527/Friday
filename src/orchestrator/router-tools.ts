@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readdir } from 'node:fs/promises';
 import { basename, extname, join, resolve, sep } from 'node:path';
 import type { AgentTool } from '../agent.js';
 import { publicData } from '../conversation.js';
+import { isGeminiDecisionSource } from '../decision.js';
 import type { ImGateway } from '../im.js';
 import { resolveEnv } from '../paths.js';
 import { listPluginsSync, listPluginViews, runPlugin, type PluginRunResult } from '../plugin.js';
@@ -629,7 +630,7 @@ export function createRouterTools(
       if (typeof value.thinkingLevel === 'string') {
         action.thinkingLevel = value.thinkingLevel as ThinkingLevel;
       }
-      if (value.decisionSource === 'gemini-decision-1' || value.decisionSource === 'heuristic') {
+      if (isGeminiDecisionSource(value.decisionSource) || value.decisionSource === 'heuristic') {
         action.decisionSource = value.decisionSource;
       }
       if (typeof value.workerModel === 'string') action.workerModel = value.workerModel;

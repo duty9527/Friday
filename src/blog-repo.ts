@@ -149,7 +149,7 @@ export interface ShanghaiClockParts {
 
 export const DEFAULT_BLOG_MODELS = [
   'google/gemini-4-neon',
-  'openai/gpt-6.2-sol',
+  'openai/gpt-6.3-astra',
   'opencode-go/deepseek-v4.1-flash',
 ] as const;
 

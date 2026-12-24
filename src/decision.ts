@@ -1,13 +1,24 @@
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
-export type DecisionSource = 'gemini-decision-1' | 'heuristic';
+export type DecisionSource = 'gemini-decision-2' | 'gemini-decision-1' | 'heuristic';
 export type MissingAspect =
   | 'none'
   | 'incomplete_requirements'
   | 'missing_verification'
   | 'unresolved_error'
   | 'superficial_analysis';
+
+export function isGeminiDecisionSource(source: unknown): source is 'gemini-decision-2' | 'gemini-decision-1' {
+  return source === 'gemini-decision-2' || source === 'gemini-decision-1';
+}
+
+export function formatDecisionSourceLabel(source: unknown, withJev = false): string {
+  if (source === 'gemini-decision-2') return withJev ? 'Gemini Decision 2 (Jev)' : 'Gemini Decision 2';
+  if (source === 'gemini-decision-1') return withJev ? 'Gemini Decision 1 (Jev)' : 'Gemini Decision 1';
+  if (source === 'heuristic') return '启发式规则回退';
+  return typeof source === 'string' && source.trim() ? source : '未知来源';
+}
 
 export interface QualityGateAssessment {
   score: number;
@@ -21,7 +32,7 @@ export interface QualityGateAssessment {
   skippedByRoute?: boolean;
 }
 
-export const GEMINI_DECISION_MODEL = 'gemini-decision-1';
+export const GEMINI_DECISION_MODEL = 'gemini-decision-2';
 export const DEFAULT_GEMINI_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const MAX_DECISION_CHOICES = 255;
 
@@ -325,9 +336,9 @@ function hasReliableStats(candidate: DecisionRouteCandidate): boolean {
   return ((candidate.successCount ?? 0) + (candidate.failCount ?? 0)) >= MIN_STATS_SAMPLE_SIZE;
 }
 
-const STRONG_MODEL_ID_RE = /(?:^|[-_./:])(?:opus|o1|o3|o4|reasoner|r1|deepseek-r1|grok-4|qwen-max|glm-4\.5|pro|ultra|terra|astra|argon)(?:$|[-_./:\d])/i;
+const STRONG_MODEL_ID_RE = /(?:^|[-_./:])(?:opus|fable|o1|o3|o4|reasoner|r1|deepseek-r1|deepseek-v4-pro|grok-4(?:\.[5-9])?|qwen(?:4|3\.\d+)?-max|glm-(?:4\.5|5(?:\.[1-9])?(?!-flash))|kimi-k3(?:\.\d+)?(?!-flash)|minimax-m4|pro|ultra|terra|astra|argon|neon|carbon)(?:$|[-_./:\d])/i;
 const FAST_MODEL_ID_RE = /(?:^|[-_./:])(?:flash|mini|haiku|turbo|nano|lite|luna)(?:$|[-_./:\d])/i;
-const CODING_MODEL_ID_RE = /(?:claude|codex|gemini|gpt-(?:4\.1|4o|[5-9]|\d{2})|(?:^|[-_./:])(?:o3|o4)(?:$|[-_./:])|coder|deepseek|glm-4\.5|kimi-k[23]|qwen3)/i;
+const CODING_MODEL_ID_RE = /(?:claude|codex|gemini|gpt-(?:4\.1|4o|[5-9]|\d{2})|(?:^|[-_./:])(?:o3|o4)(?:$|[-_./:])|coder|deepseek|glm-(?:4\.5|5)|kimi-k[23]|qwen[34]|minimax-m[34]|grok-4)/i;
 
 function candidateQualityRank(candidate: DecisionRouteCandidate): number {
   let rank = 0;
@@ -477,7 +488,7 @@ export function classifyModelSpecialties(
   if (providerId === 'antigravity') {
     specialties.push('Agentic CLI');
   }
-  if (caps?.reasoning || /(?:opus|o1|o3|o4|reasoner|r1|thinking|grok-4|qwen-max)/i.test(id)) {
+  if (caps?.reasoning || /(?:opus|fable|o1|o3|o4|reasoner|r1|thinking|grok-4|qwen(?:4|3\.\d+)?-max|neon|carbon)/i.test(id)) {
     specialties.push('深度推理');
   }
   if ((caps?.contextWindow ?? 0) >= 256_000) {
@@ -581,7 +592,7 @@ export function selectHeuristicRoute(
         if (STRONG_MODEL_ID_RE.test(entry.modelId) || entry.reasoning) score -= 12;
       } else {
         score += 36 - Math.abs(depth - 3) * 10;
-        if (/(?:sonnet|flash|gpt-4\.1|gpt-4o|gpt-6-sol|gpt-6\.1-sol|deepseek-chat|gemini-2\.5|carbon|hydrogen)/i.test(entry.modelId)) score += 18;
+        if (/(?:sonnet|flash|gpt-4\.1|gpt-4o|gpt-6(?:\.\d+)?-sol|deepseek-(?:chat|flash)|gemini-(?:2\.5|helium)|hydrogen|qwen4|glm-5\.4|minimax-m4)/i.test(entry.modelId)) score += 18;
       }
 
       if (needsVision) {
@@ -693,7 +704,7 @@ export async function decideWorkerRoute(
         thinkingLevel: hit.level,
         confidence: resolved.confidence !== undefined ? Number(resolved.confidence.toFixed(3)) : undefined,
         ...gateFields,
-        source: 'gemini-decision-1',
+        source: GEMINI_DECISION_MODEL,
         attempted: true,
         usage: mergeDecisionUsage(res),
       };
@@ -854,13 +865,18 @@ export async function evaluateWorkCompletion(
 
     const score = Number(Math.max(0, Math.min(3, rawScore)).toFixed(2));
     const supplementProbability = Number(Math.max(0, Math.min(1, rawNoul)).toFixed(3));
+    const completionConf = typeof res.answers.completion?.confidence === 'number' && Number.isFinite(res.answers.completion.confidence)
+      ? res.answers.completion.confidence
+      : (res.answers.completion?.probabilities && typeof res.answers.completion.probabilities === 'object'
+          ? Math.max(...Object.values(res.answers.completion.probabilities).filter((v): v is number => typeof v === 'number' && Number.isFinite(v)), 0)
+          : undefined);
     const confParts = [
-      res.answers.completion?.confidence,
+      completionConf,
       res.answers.should_supplement?.confidence,
       res.answers.missing_aspect?.confidence,
     ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const confidence = Number(
-      (confParts.length ? confParts.reduce((a, b) => a + b, 0) / confParts.length : 0.75).toFixed(2),
+      Math.max(0, Math.min(1, confParts.length ? confParts.reduce((a, b) => a + b, 0) / confParts.length : 0.75)).toFixed(2),
     );
     const aspectPick = resolveChoiceAnswer(
       res.answers.missing_aspect,
@@ -880,7 +896,7 @@ export async function evaluateWorkCompletion(
         supplementProbability,
         shouldSupplement,
         missingAspect,
-        source: 'gemini-decision-1',
+        source: GEMINI_DECISION_MODEL,
         evaluatedAt: Date.now(),
       },
       attempted: true,
@@ -999,7 +1015,7 @@ export async function evaluateSessionContinuity(
       probability,
       ...(confidence !== undefined ? { confidence } : {}),
       relation,
-      source: 'gemini-decision-1',
+      source: GEMINI_DECISION_MODEL,
       attempted: true,
       usage: mergeDecisionUsage(res),
     };
@@ -1052,7 +1068,7 @@ const VALID_WEIBO_CATEGORIES = new Set<WeiboTopicCategory>([
 ]);
 
 /**
- * Calibrated Stage-1 filter for proactive Weibo post / groupchat commentary using Gemini Decision 1.
+ * Calibrated Stage-1 filter for proactive Weibo post / groupchat commentary using Gemini Decision 2.
  * Supports multimodal inputs (text + local images) so image-only or meme-heavy posts are judged accurately.
  */
 export async function evaluateWeiboInterest(
@@ -1146,7 +1162,7 @@ export async function evaluateWeiboInterest(
       probability,
       ...(confidence !== undefined ? { confidence } : {}),
       category,
-      source: 'gemini-decision-1',
+      source: GEMINI_DECISION_MODEL,
       attempted: true,
       usage: mergeDecisionUsage(res),
     };

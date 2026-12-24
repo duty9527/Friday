@@ -97,11 +97,17 @@ test('pricing: unit price lookup across providers, catalog override, free models
     ['anthropic', 'claude-3-7-sonnet-latest', 3, 15],
     ['anthropic', 'claude-haiku-4-5', 1, 5],
     ['anthropic', 'claude-3-5-haiku-latest', 0.8, 4],
-    ['google', 'gemini-2.5-pro', 1.25, 10],
+    ['google', 'gemini-2.5-pro', 1.5, 7.5],
     ['google', 'gemini-2.5-flash-lite', 0.1, 0.4],
     ['google', 'gemini-2.5-flash', 0.3, 2.5],
     ['google', 'gemini-2.0-flash', 0.1, 0.4],
     ['google', 'gemini-decision-1', 0.1, 0.4],
+    ['google', 'gemini-decision-2', 0.1, 0],
+    ['google', 'gemini-helium', 1.5, 7.5],
+    ['google', 'gemini-4-neon', 3, 15],
+    ['openai', 'gpt-6.3-astra', 8, 40],
+    ['zhipu', 'glm-5.4', 1.4, 4.4],
+    ['minimax', 'minimax-m4', 0.8, 3.1],
     ['deepseek', 'deepseek-reasoner@high', 0.55, 2.19],
     ['deepseek', 'deepseek-ai/DeepSeek-R1', 0.55, 2.19],
     ['deepseek', 'deepseek-chat', 0.27, 1.1],
@@ -110,7 +116,7 @@ test('pricing: unit price lookup across providers, catalog override, free models
     ['dashscope', 'qwen-coder-plus-latest', 0.5, 1.5],
     ['dashscope', 'qwen-vl-max-latest', 0.8, 2.4],
     ['dashscope', 'qwen-turbo-latest', 0.05, 0.2],
-    ['dashscope', 'qwen3-32b', 0.7, 2.8],
+    ['dashscope', 'qwen3-32b', 0.4, 1.2],
     ['custom', 'qwen3-custom-variant', 0.4, 1.2],
     ['moonshot', 'kimi-k2-0711-preview', 1, 3],
     ['moonshot', 'moonshot-v1-128k-vision-preview', 1, 3],
@@ -723,14 +729,17 @@ test('decision & realFactory SSE integration: automatic model_usage ledger captu
 test('pricing & usage-store: synced fallback snapshot covers latest models and reprices unknown ledger rows on recover()', async () => {
   const expected: Array<[string, string, number, number, number?]> = [
     ['opencode-go', 'deepseek-v4.1-flash', 0.15, 0.6, 0.003],
-    ['google', 'gemini-3.8-flash', 0.75, 3.75, 0.075],
+    ['google', 'gemini-3.8-flash', 1.5, 7.5, 0.15],
     ['openai', 'gpt-6-luna', 0.1, 0.5, 0.01],
     ['opencode-go', 'gpt-6.1-terra', 1, 5, 0.05],
     ['openai', 'gpt-6.2-sol', 2, 10, 0.1],
     ['openai', 'gpt-6.2-astra', 8, 40, 0.4],
-    ['google', 'gemini-4-argon', 2, 10, 0.1],
-    ['google', 'gemini-4-carbon', 2, 10, 0.1],
+    ['openai', 'gpt-6.3-astra', 8, 40, 0.4],
+    ['google', 'gemini-4-argon', 4, 20, 0.2],
+    ['google', 'gemini-4-carbon', 4, 20, 0.2],
+    ['google', 'gemini-4-neon', 3, 15, 0.15],
     ['google', 'gemini-4-hydrogen', 1.5, 7.5, 0.075],
+    ['google', 'gemini-helium', 1.5, 7.5, 0.075],
     ['google', 'gemini-omni-1.2-flash', 1.5, 9, 0.15],
   ];
   for (const [provider, model, expIn, expOut, expCacheRead] of expected) {
@@ -811,11 +820,11 @@ test('pricing & usage-store: synced fallback snapshot covers latest models and r
     store2.recover();
     try {
       const report = store2.queryUsage({ granularity: 'day' });
-      // gemini-3.8-flash: 1M*0.75 + 0.2M*3.75 + 10M*0.075 = 0.75 + 0.75 + 0.75 = 2.25
+      // gemini-3.8-flash: 1M*1.5 + 0.2M*7.5 + 10M*0.15 = 1.5 + 1.5 + 1.5 = 4.5
       const gRow = report.byModel.find(m => m.spec === 'google/gemini-3.8-flash');
       assert.ok(gRow);
       assert.equal(gRow.costSource, 'estimated');
-      approxEqual(gRow.costUsd, 2.25, 1e-6);
+      approxEqual(gRow.costUsd, 4.5, 1e-6);
       // deepseek-v4.1-flash: 1M*0.15 + 0.1M*0.6 + 1M*0.003 = 0.15 + 0.06 + 0.003 = 0.213
       const dRow = report.byModel.find(m => m.spec === 'opencode-go/deepseek-v4.1-flash');
       assert.ok(dRow);
@@ -909,48 +918,48 @@ test('prompt caching: template leak fix, zero-rate guard, 1h writes, tiered pric
     });
     approxEqual(writeOnlySavings, -0.075, 1e-9);
 
-    // 4) Long-context tiered pricing (e.g. Gemini 2.5 Pro > 200K total prompt tokens)
+    // 4) Long-context tiered pricing (e.g. Gemini 3.1 Pro Preview > 200K total prompt tokens)
     const hub = new ModelHub(
       home,
       'offline',
-      { provider: 'google', router: 'gemini-2.5-pro', fast: 'gemini-2.5-flash', balanced: 'gemini-2.5-pro', strong: 'gemini-2.5-pro', available: ['gemini-2.5-pro'] },
+      { provider: 'google', router: 'gemini-3.1-pro-preview', fast: 'gemini-helium', balanced: 'gemini-3.1-pro-preview', strong: 'gemini-3.1-pro-preview', available: ['gemini-3.1-pro-preview'] },
       'google',
       runtime,
     );
     await hub.init({ google: 'mock-google-key' });
     try {
-      const proRates = hub.getModelCostRates('google', 'gemini-2.5-pro');
+      const proRates = hub.getModelCostRates('google', 'gemini-3.1-pro-preview');
       assert.ok(proRates);
-      assert.equal(proRates.costCacheRead, 0.125);
+      assert.equal(proRates.costCacheRead, 0.2);
       assert.ok(proRates.tiers && proRates.tiers.length > 0, 'ModelHub must expose SDK pricing tiers');
 
       const belowTier = calculateModelCallCost({
         provider: 'google',
-        model: 'gemini-2.5-pro',
+        model: 'gemini-3.1-pro-preview',
         inputTokens: 100_000,
         outputTokens: 10_000,
         cacheReadTokens: 50_000, // total prompt = 150K <= 200K
         catalogRate: proRates,
       });
-      assert.equal(belowTier.unitInputUsdPer1M, 1.25);
-      assert.equal(belowTier.unitCacheReadUsdPer1M, 0.125);
-      // 0.1*1.25 + 0.01*10 + 0.05*0.125 = 0.125 + 0.1 + 0.00625 = 0.23125
-      approxEqual(belowTier.costUsd, 0.23125, 1e-9);
+      assert.equal(belowTier.unitInputUsdPer1M, 2);
+      assert.equal(belowTier.unitCacheReadUsdPer1M, 0.2);
+      // 0.1*2 + 0.01*12 + 0.05*0.2 = 0.2 + 0.12 + 0.01 = 0.33
+      approxEqual(belowTier.costUsd, 0.33, 1e-9);
 
       const aboveTier = calculateModelCallCost({
         provider: 'google',
-        model: 'gemini-2.5-pro',
+        model: 'gemini-3.1-pro-preview',
         inputTokens: 100_000,
         outputTokens: 10_000,
         cacheReadTokens: 150_000, // total prompt = 250K > 200K
         catalogRate: proRates,
       });
-      assert.equal(aboveTier.unitInputUsdPer1M, 2.5);
-      assert.equal(aboveTier.unitOutputUsdPer1M, 15);
-      assert.equal(aboveTier.unitCacheReadUsdPer1M, 0.25);
-      assert.equal(aboveTier.unitCacheWriteUsdPer1M, 2.5);
-      // 0.1*2.5 + 0.01*15 + 0.15*0.25 = 0.25 + 0.15 + 0.0375 = 0.4375
-      approxEqual(aboveTier.costUsd, 0.4375, 1e-9);
+      assert.equal(aboveTier.unitInputUsdPer1M, 4);
+      assert.equal(aboveTier.unitOutputUsdPer1M, 18);
+      assert.equal(aboveTier.unitCacheReadUsdPer1M, 0.4);
+      assert.equal(aboveTier.unitCacheWriteUsdPer1M, 4);
+      // 0.1*4 + 0.01*18 + 0.15*0.4 = 0.4 + 0.18 + 0.06 = 0.64
+      approxEqual(aboveTier.costUsd, 0.64, 1e-9);
     } finally {
       await hub.close();
     }

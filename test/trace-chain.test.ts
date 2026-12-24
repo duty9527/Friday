@@ -973,7 +973,7 @@ test('handles multi-phase Worker, ASK_BOSS question recovery, followup_state, fa
   };
 
   const view = buildExecutionChain(bundle);
-  assert.ok(view.nodes.some(n => n.title === 'Gemini Decision 1 选模定级'), 'synthesizes decision node when span absent');
+  assert.ok(view.nodes.some(n => n.title === 'Gemini Decision 2 选模定级'), 'synthesizes decision node when span absent');
   assert.ok(view.nodes.some(n => n.title === 'Worker 接收任务'));
   assert.ok(view.nodes.some(n => n.title === 'Worker 第 2 阶段推进'));
 

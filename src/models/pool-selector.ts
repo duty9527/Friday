@@ -1,4 +1,4 @@
-import type { DecisionRouteCandidate, DecisionSource } from '../decision.js';
+import { isGeminiDecisionSource, type DecisionRouteCandidate, type DecisionSource } from '../decision.js';
 import type { PooledModelEntry } from '../view.js';
 import { parseModelSpec, splitModelAndLevel, type ModelEffectStats } from './catalog.js';
 
@@ -39,7 +39,7 @@ export function accumulateDecisionEraStats(
     const prev = nextStats[spec] ?? { successCount: 0, failCount: 0, updatedAt: task.createdAt || Date.now() };
     let qualityScoreSum = prev.qualityScoreSum ?? 0;
     let qualityCount = prev.qualityCount ?? 0;
-    if (ok && task.qualityGate?.source === 'gemini-decision-1' && Number.isFinite(task.qualityGate.score)) {
+    if (ok && isGeminiDecisionSource(task.qualityGate?.source) && Number.isFinite(task.qualityGate.score)) {
       const clamped = Math.max(0, Math.min(3, task.qualityGate.score));
       const effective = supplementedIds.has(task.id) ? Math.min(clamped, 1.2) : clamped;
       qualityScoreSum += effective;

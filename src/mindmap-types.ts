@@ -80,7 +80,7 @@ export interface MindmapRouterTurn {
 
 export interface MindmapJevRouteInfo {
   called: boolean;
-  source: 'gemini-decision-1' | 'heuristic' | 'tier-config';
+  source: 'gemini-decision-2' | 'gemini-decision-1' | 'heuristic' | 'tier-config';
   status: 'completed' | 'fallback' | 'static';
   at?: number;
   request: {
@@ -112,7 +112,7 @@ export interface MindmapJevRouteInfo {
 export interface MindmapJevQualityGateItem {
   index: number;
   at: number;
-  source: 'gemini-decision-1' | 'heuristic';
+  source: 'gemini-decision-2' | 'gemini-decision-1' | 'heuristic';
   status: 'completed' | 'fallback' | 'skipped';
   request: {
     endpoint: string;
@@ -268,7 +268,7 @@ export type MindmapSessionLinkKind =
 
 export interface MindmapTurnLink {
   kind: MindmapSessionLinkKind;
-  source: 'causal' | 'gemini-decision-1' | 'heuristic';
+  source: 'causal' | 'gemini-decision-2' | 'gemini-decision-1' | 'heuristic';
   gapSec: number;
   confidence?: number;
   label: string;

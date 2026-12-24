@@ -213,36 +213,43 @@ test('Step 6: Dynamic Worker model tiering (fast/balanced/strong) from single OA
   const home = await mkdtemp(join(await realpath(tmpdir()), 'sa-model-tiers-'));
   try {
     // 1. Single OpenAI credential automatically populates fast/balanced/strong tiers from SDK catalog
-    const real = await realFactory(home, { provider: 'openai', model: 'o4-mini', routerModel: 'gpt-4.1', apiKey: 'test-key' });
-    assert.ok(real.modelTiers);
-    assert.equal(real.modelTiers.router, 'gpt-4.1', 'Router stays fixed on balanced/fast model');
-    assert.equal(real.modelTiers.fast, 'gpt-4.1-mini', 'Fast tier maps to cheap/fast model');
-    assert.equal(real.modelTiers.balanced, 'gpt-4.1', 'Balanced tier maps to balanced model');
-    assert.equal(real.modelTiers.strong, 'o4-mini', 'Strong tier maps to flagship reasoning model');
+    const openaiDefault = await realFactory(home, { provider: 'openai', model: 'gpt-6.2-sol', apiKey: 'test-key' });
+    assert.ok(openaiDefault.modelTiers);
+    assert.equal(openaiDefault.modelTiers.router, 'gpt-6.2-sol', 'Default Router uses configured balanced flagship');
+    assert.equal(openaiDefault.modelTiers.fast, 'gpt-6-luna', 'Fast tier maps to cheap/fast model');
+    assert.equal(openaiDefault.modelTiers.balanced, 'gpt-6.2-sol', 'Balanced tier maps to balanced model');
+    assert.equal(openaiDefault.modelTiers.strong, 'gpt-6.3-astra', 'Strong tier maps to flagship reasoning model');
 
-    // DeepSeek maps fast/balanced to deepseek-chat and strong to deepseek-reasoner by default
+    const real = await realFactory(home, { provider: 'openai', model: 'gpt-4.1', workerModel: 'o4-mini', routerModel: 'gpt-4.1', apiKey: 'test-key' });
+    assert.ok(real.modelTiers);
+    assert.equal(real.modelTiers.router, 'gpt-4.1', 'Router stays fixed on configured model');
+    assert.equal(real.modelTiers.fast, 'gpt-6-luna', 'Fast tier maps to cheap/fast model');
+    assert.equal(real.modelTiers.balanced, 'gpt-6.2-sol', 'Balanced tier maps to balanced model');
+    assert.equal(real.modelTiers.strong, 'o4-mini', 'Strong tier honors explicit worker model');
+
+    // DeepSeek maps fast/balanced to deepseek-flash and strong to deepseek-v4-pro by default
     const ds = await realFactory(home, { provider: 'deepseek', apiKey: 'test-key' });
     assert.ok(ds.modelTiers);
-    assert.equal(ds.modelTiers.router, 'deepseek-chat');
-    assert.equal(ds.modelTiers.fast, 'deepseek-chat');
-    assert.equal(ds.modelTiers.balanced, 'deepseek-chat');
-    assert.equal(ds.modelTiers.strong, 'deepseek-reasoner');
+    assert.equal(ds.modelTiers.router, 'deepseek-flash');
+    assert.equal(ds.modelTiers.fast, 'deepseek-flash');
+    assert.equal(ds.modelTiers.balanced, 'deepseek-flash');
+    assert.equal(ds.modelTiers.strong, 'deepseek-v4-pro');
 
-    // Gemini (google / gemini alias) maps fast & balanced to gemini-2.5-flash, strong to gemini-2.5-pro
+    // Gemini (google / gemini alias) maps fast to gemini-3.5-flash-lite, balanced/router to gemini-helium, strong to gemini-4-neon
     const gemini = await realFactory(home, { provider: 'gemini', apiKey: 'test-key' });
     assert.ok(gemini.modelTiers);
     assert.equal(gemini.modelTiers.provider, 'google');
-    assert.equal(gemini.modelTiers.router, 'gemini-2.5-flash');
-    assert.equal(gemini.modelTiers.fast, 'gemini-2.5-flash');
-    assert.equal(gemini.modelTiers.balanced, 'gemini-2.5-flash');
-    assert.equal(gemini.modelTiers.strong, 'gemini-2.5-pro');
+    assert.equal(gemini.modelTiers.router, 'gemini-helium');
+    assert.equal(gemini.modelTiers.fast, 'gemini-3.5-flash-lite');
+    assert.equal(gemini.modelTiers.balanced, 'gemini-helium');
+    assert.equal(gemini.modelTiers.strong, 'gemini-4-neon');
 
     // Cross-provider F.R.I.D.A.Y. on deepseek-chat while Workers use OpenAI tiers
-    const hybrid = await realFactory(home, { provider: 'openai', model: 'o4-mini', routerModel: 'deepseek-chat', apiKey: 'test-key' });
+    const hybrid = await realFactory(home, { provider: 'openai', model: 'gpt-4.1', workerModel: 'o4-mini', routerModel: 'deepseek-chat', apiKey: 'test-key' });
     assert.ok(hybrid.modelTiers);
     assert.equal(hybrid.modelTiers.router, 'deepseek-chat');
-    assert.equal(hybrid.modelTiers.fast, 'gpt-4.1-mini');
-    assert.equal(hybrid.modelTiers.balanced, 'gpt-4.1');
+    assert.equal(hybrid.modelTiers.fast, 'gpt-6-luna');
+    assert.equal(hybrid.modelTiers.balanced, 'gpt-6.2-sol');
     assert.equal(hybrid.modelTiers.strong, 'o4-mini');
 
     // 2. End-to-end Coordinator routing with hybrid explicit tier + automatic complexity heuristic
@@ -360,9 +367,9 @@ test('Step 7: Model Provider Hub manages credentials, hot-switches F.R.I.D.A.Y. 
     assert.equal(updatedHub.routerProvider, 'deepseek');
     assert.equal(updatedHub.routerModel, 'deepseek-chat');
     assert.equal(updatedHub.workerProvider, 'google');
-    assert.equal(updatedHub.tiers.fast, 'gemini-2.5-flash');
-    assert.equal(updatedHub.tiers.balanced, 'gemini-2.5-flash');
-    assert.equal(updatedHub.tiers.strong, 'gemini-2.5-pro');
+    assert.equal(updatedHub.tiers.fast, 'gemini-3.5-flash-lite');
+    assert.equal(updatedHub.tiers.balanced, 'gemini-helium');
+    assert.equal(updatedHub.tiers.strong, 'gemini-4-neon');
 
     const dsProvider = updatedHub.providers.find(p => p.id === 'deepseek')!;
     assert.equal(dsProvider.configured, true);
@@ -397,12 +404,12 @@ test('Step 7: Model Provider Hub manages credentials, hot-switches F.R.I.D.A.Y. 
     // 未勾选任何模型时，Worker 模型池只包含当前 Worker provider 的默认模型，并保留各自原生思考等级
     assert.deepEqual(
       (unselectedHub.modelPool ?? []).map(m => m.spec).sort(),
-      ['google/gemini-2.5-flash', 'google/gemini-2.5-pro'],
+      ['google/gemini-3.5-flash-lite', 'google/gemini-4-neon', 'google/gemini-helium'],
     );
     assert.ok((unselectedHub.modelPool ?? []).every(m => Array.isArray(m.thinkingLevels) && m.thinkingLevels.length >= 1));
     assert.throws(
       () => coordinator.modelHub.selectWorkerModel({ model: 'dashscope/not-enabled-model' }),
-      /未在模型中心启用；当前可用：google\/gemini-2\.5-flash, google\/gemini-2\.5-pro/,
+      /未在模型中心启用；当前可用：google\/gemini-helium, google\/gemini-4-neon, google\/gemini-3\.5-flash-lite/,
     );
     assert.throws(() => coordinator.modelHub.selectWorkerModel({ model: 'not-enabled-model' }), /未在模型中心启用/);
     await assert.rejects(
@@ -422,7 +429,7 @@ test('Step 7: Model Provider Hub manages credentials, hot-switches F.R.I.D.A.Y. 
       providerId: 'dashscope',
       selectedModels: [{ id: qwenModels[0]! }, { id: qwenModels[1]! }],
     });
-    assert.equal(multiHub.modelPool?.length, 6, 'pool = 2 default provider models + 4 explicitly selected models');
+    assert.equal(multiHub.modelPool?.length, 7, 'pool = 3 default provider models + 4 explicitly selected models');
     assert.ok(multiHub.modelPool?.every(m => Array.isArray(m.thinkingLevels) && m.thinkingLevels.length >= 1));
     assert.deepEqual(multiHub.providers.find(p => p.id === 'dashscope')?.selectedModels, [
       { id: qwenModels[0] }, { id: qwenModels[1] },
