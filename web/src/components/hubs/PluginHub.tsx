@@ -667,18 +667,20 @@ export function PluginHub() {
                     const qc = quickChecks[p.name];
                     const stInfo = getPluginStatusInfo(p);
                     return (
-                      <Card key={p.name}>
-                        <CardHeader className="pb-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <CardTitle className="text-xs font-semibold truncate">{getPluginDisplayTitle(p)}</CardTitle>
+                      <Card key={p.name} className="min-w-0 overflow-hidden">
+                        <CardHeader className="min-w-0 grid-cols-1 pb-1">
+                          <div className="flex min-w-0 items-center justify-between gap-2">
+                            <CardTitle className="min-w-0 flex-1 truncate text-xs font-semibold" title={getPluginDisplayTitle(p)}>
+                              {getPluginDisplayTitle(p)}
+                            </CardTitle>
                             <div className="flex shrink-0 items-center gap-1">
                               <Badge variant="outline">{getPluginDomainLabel(p, hasSurface)}</Badge>
                               <Badge variant={p.enabled === false ? 'secondary' : 'success'}>{stInfo.label}</Badge>
                             </div>
                           </div>
-                          <CardDescription className="line-clamp-2 text-[11px]">{getPluginSummary(p)}</CardDescription>
+                          <CardDescription className="min-w-0 line-clamp-2 break-words text-[11px]">{getPluginSummary(p)}</CardDescription>
                         </CardHeader>
-                        <CardContent className="space-y-2 text-xs">
+                        <CardContent className="min-w-0 space-y-2 text-xs">
                           {qc?.summary && (
                             <div className={`flex items-start justify-between gap-2 rounded border px-2 py-1 text-[11px] ${qc.ok ? 'border-success/30 bg-success/5 text-foreground' : 'border-warning/30 bg-warning/5 text-muted-foreground'}`}>
                               <span className="min-w-0 flex-1 break-words">{qc.summary}</span>

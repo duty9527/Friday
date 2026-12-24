@@ -180,6 +180,9 @@ const ACTION_FALLBACK_LABELS: Record<string, string> = {
   track: '自动跟人',
   features: '内置功能',
   greeter: '迎宾认人',
+  recover: '一键自愈',
+  clear_queue: '清理队列',
+  test_page: '打印测试页',
 };
 
 const PARAM_KEY_LABELS: Record<string, string> = {
@@ -265,6 +268,9 @@ const PARAM_KEY_LABELS: Record<string, string> = {
   quietStart: '静默开始',
   quietEnd: '静默结束',
   awayResetMinutes: '离开重置(分)',
+  confirm: '显式授权',
+  clearJobs: '清理未完成作业',
+  forceRestartCups: '强制重启 CUPS',
 };
 
 const PLATFORM_LABELS: Record<string, string> = {
@@ -338,6 +344,12 @@ export const PLUGIN_PRESENTATION: Record<string, PluginPresentationMeta> = {
     shortTitle: '主机与仓库脉搏',
     domain: '系统运维',
     summary: '零依赖监测主机 CPU/内存/磁盘余量与 Git 仓库状态，支持异常阈值静默巡航与零 Token 准点提醒。',
+    quickCheckArgs: {},
+  },
+  printer: {
+    shortTitle: '本机打印机 · HP 1020',
+    domain: '桌面外设',
+    summary: '诊断与自愈本机 CUPS/USB 打印机，检查 USB 速率、FWVER 固件在线、硬件状态与卡死后端，支持一键恢复与语音快控。',
     quickCheckArgs: {},
   },
   music: {

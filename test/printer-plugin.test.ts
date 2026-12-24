@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { listPluginsSync } from '../src/plugin.js';
 import { classifyPluginCs80Scene } from '../src/cs80-scene.js';
+import { getPluginDisplayTitle, getPluginDomainLabel, getPluginSummary } from '../src/web/shared/plugin-catalog.js';
 import {
   DEFAULT_HEAL_HELPER_PATH,
   diagnosePrinter,
@@ -220,6 +221,10 @@ test('printer plugin manifest is discovered on Linux and CS80 scene rules classi
     assert.deepEqual(printer.actions, ['status', 'recover', 'clear_queue', 'test_page']);
     const darwinPrinter = darwinPlugins.find(p => p.name === 'printer');
     assert.equal(darwinPrinter?.enabled ?? false, false, 'linux-only printer plugin disabled on darwin');
+
+    assert.equal(getPluginDisplayTitle(printer), '本机打印机 · HP 1020');
+    assert.equal(getPluginDomainLabel(printer, false), '桌面外设');
+    assert.match(getPluginSummary(printer), /FWVER/);
 
     assert.equal(classifyPluginCs80Scene('printer', 'status', {}), undefined);
     assert.equal(classifyPluginCs80Scene('printer', 'recover', {})?.scene, 'printing');
