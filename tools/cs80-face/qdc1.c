@@ -177,6 +177,7 @@ typedef struct link_s {
   uint8_t *tx;
   size_t tx_cap;
   uint32_t seq;
+  uint16_t max_pkt;
 } link_t;
 
 #if defined(__linux__) /* ---------- Linux：usbfs（接口 32 超出 libusb 0..31 位图） ---------- */
@@ -189,7 +190,7 @@ static int read_sys(const char *path, char *buf, size_t n) {
   return 0;
 }
 
-static int find_device(char *out, size_t n) {
+static int find_device(char *out, size_t n, char *sys_name, size_t sys_n) {
   DIR *d = opendir("/sys/bus/usb/devices");
   if (!d) return -1;
   struct dirent *e;
@@ -206,6 +207,7 @@ static int find_device(char *out, size_t n) {
     snprintf(p, sizeof p, "/sys/bus/usb/devices/%s/devnum", e->d_name);
     if (read_sys(p, dev, sizeof dev)) continue;
     snprintf(out, n, "/dev/bus/usb/%03d/%03d", atoi(bus), atoi(dev));
+    if (sys_name && sys_n > 0) snprintf(sys_name, sys_n, "%s", e->d_name);
     found = 0;
     break;
   }
@@ -213,10 +215,30 @@ static int find_device(char *out, size_t n) {
   return found;
 }
 
+static uint16_t detect_linux_max_pkt(const char *sys_name, int iface_number, uint8_t ep_out) {
+  if (sys_name && sys_name[0]) {
+    char p[512], buf[32];
+    snprintf(p, sizeof p, "/sys/bus/usb/devices/%.128s:1.%d/ep_%02x/wMaxPacketSize", sys_name, iface_number, ep_out);
+    if (read_sys(p, buf, sizeof buf) == 0) {
+      unsigned long v = strtoul(buf, NULL, 16) & 0x07fful;
+      if (v == 64ul || v == 512ul || v == 1024ul) return (uint16_t)v;
+    }
+    snprintf(p, sizeof p, "/sys/bus/usb/devices/%.128s/speed", sys_name);
+    if (read_sys(p, buf, sizeof buf) == 0) {
+      if (strcmp(buf, "12") == 0) return 64u;
+      if (strcmp(buf, "480") == 0) return 512u;
+    }
+  }
+  /* 读不到端点包长时保守按 64 字节拆包（512 是 64 的整数倍，两种速率都能规避 ZLP bug）。 */
+  return 64u;
+}
+
 static int open_link(link_t *l, int iface_number) {
-  char path[128];
+  char path[128], sys_name[256];
+  sys_name[0] = 0;
   l->fd = -1;
-  if (find_device(path, sizeof path)) {
+  l->max_pkt = 64u;
+  if (find_device(path, sizeof path, sys_name, sizeof sys_name)) {
     tlog("cs80: 找不到 2c7c:0901 设备\n");
     return -1;
   }
@@ -242,6 +264,7 @@ static int open_link(link_t *l, int iface_number) {
   l->iface = iface_number;
   l->ep_out = getenv("CS80_EP_OUT") ? (uint8_t)strtoul(getenv("CS80_EP_OUT"), NULL, 0) : 0x08;
   l->ep_in = getenv("CS80_EP_IN") ? (uint8_t)strtoul(getenv("CS80_EP_IN"), NULL, 0) : 0x8b;
+  l->max_pkt = detect_linux_max_pkt(sys_name, iface_number, l->ep_out);
   l->tx_cap = TX_BUF_BYTES;
   l->tx = malloc(l->tx_cap);
   if (!l->tx) {
@@ -252,7 +275,10 @@ static int open_link(link_t *l, int iface_number) {
     l->tx_cap = 0;
     return -4;
   }
-  tlog("cs80: %s if%d ep_out=0x%02x ep_in=0x%02x\n", path, iface_number, l->ep_out, l->ep_in);
+  tlog("cs80: %s if%d ep_out=0x%02x ep_in=0x%02x max_pkt=%u\n", path, iface_number, l->ep_out, l->ep_in, l->max_pkt);
+  if (l->max_pkt == 64u) {
+    tlog("cs80: warning: USB full-speed (max_pkt=64); ZLP split enabled for 64-byte multiples\n");
+  }
   /* 清掉上一轮进程遗留的迟到 ACK，避免新会话第一个命令读到旧 seq。 */
   for (int i = 0; i < 32; i++) {
     uint8_t junk[256];
@@ -372,8 +398,11 @@ static int open_link(link_t *l, int iface_number) {
       if (type != kUSBBulk) continue;
       if (dir == kUSBIn)
         l->pipe_in = i;
-      else
+      else {
         l->pipe_out = i;
+        uint16_t clean_mps = (uint16_t)(mps & 0x07ffu);
+        l->max_pkt = (clean_mps == 64u || clean_mps == 512u || clean_mps == 1024u) ? clean_mps : 64u;
+      }
     }
     if (!l->pipe_out || !l->pipe_in) {
       (*intf)->USBInterfaceClose(intf);
@@ -457,6 +486,7 @@ static int open_link(link_t *l, int iface_number) {
   COMMTIMEOUTS to = {50, 0, 2000, 2, 2000};
   SetCommTimeouts(l->port, &to);
   PurgeComm(l->port, PURGE_RXCLEAR | PURGE_TXCLEAR);
+  l->max_pkt = 64u;
   l->tx_cap = TX_BUF_BYTES;
   l->tx = malloc(l->tx_cap);
   if (!l->tx) {
@@ -515,17 +545,18 @@ static void sleep_ms(int ms) {
 #endif
 }
 
-/* 高速度端点 wMaxPacketSize=512。一次 URB 的长度如果正好是 512 的整数倍，
- * HCD 会用零长度包(ZLP)标记传输结束；这台固件的 QDC1/CDC 接收路径对 ZLP
- * 处理有 bug：它会把整条命令当成没收完，3 s 后回 status=8，屏上就闪一下
- * 「等待连接」。实测 16 tile 的 patch 压出 3552 B + 32 B 头 = 3584 = 7×512
- * 时必现。QDC1 本身是字节流，把最后一字节拆成单独一次写即可绕开。
- * 整帧裸块的 32+512000 不是 512 整数倍，不受影响。 */
+/* 高速端点 wMaxPacketSize=512，全速(12M)降速时为 64。一次 URB 的长度如果正好是
+ * 端点 wMaxPacketSize 的整数倍，HCD 会用零长度包(ZLP)标记传输结束；这台固件的
+ * QDC1/CDC 接收路径对 ZLP 处理有 bug：它会把整条命令当成没收完，3 s 后回 status=8，
+ * 屏上就闪一下「等待连接」。高速下 3584=7×512 必现，降速到 12M 后任意 64 字节
+ * 整数倍（如 10688=167×64）也会高频触发。QDC1 本身是字节流，按当前端点实际
+ * max_pkt（未知时保守按 64）把最后一字节拆成单独一次写即可彻底绕开。 */
 static int raw_write_all(link_t *l, const void *buf, uint32_t len) {
-  if (len > 1 && (len % 512) == 0) {
+  uint32_t pkt = (l->max_pkt == 64u || l->max_pkt == 512u || l->max_pkt == 1024u) ? (uint32_t)l->max_pkt : 64u;
+  if (len > 1 && (len % pkt) == 0) {
     static int debug_zlp = -1;
     if (debug_zlp < 0) debug_zlp = getenv("CS80_DEBUG_ZLP") != NULL;
-    if (debug_zlp) tlog("cs80: split write %u B (512-multiple, avoid ZLP)\n", len);
+    if (debug_zlp) tlog("cs80: split write %u B (%u-multiple, avoid ZLP)\n", len, pkt);
     int r = raw_write(l, buf, len - 1);
     if (r) return r;
     return raw_write(l, (const uint8_t *)buf + len - 1, 1);

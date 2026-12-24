@@ -300,6 +300,16 @@ export function classifyPluginCs80Scene(
     return undefined;
   }
 
+  if (name === 'printer') {
+    if (act === 'test_page') {
+      return { scene: 'printing', caption: '正在向打印机发送测试页…' };
+    }
+    if (act === 'recover' || act === 'clear_queue') {
+      return { scene: 'printing', caption: '正在修复本机打印机…' };
+    }
+    return undefined;
+  }
+
   if (name.includes('print') || act.includes('print')) {
     return { scene: 'printing', caption: '正在操作打印机输出文档…' };
   }

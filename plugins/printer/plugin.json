@@ -1,0 +1,53 @@
+{
+  "name": "printer",
+  "title": "本机 USB 打印机诊断与自愈 (CUPS / HP LaserJet 1020)",
+  "runtime": "in-process",
+  "voiceFastpath": true,
+  "voiceFastpathTimeoutMs": 20000,
+  "platforms": [
+    "linux"
+  ],
+  "promptHint": "诊断或修复本机 CUPS/USB 打印机（如 HP LaserJet 1020，非米家智能设备）：支持只读 6 项深检（status：USB/速率、FWVER 固件在线、硬件实时状态/缺纸、CUPS 队列与残留告警、卡死 hp 进程、近期断连日志）、一键自愈（recover：清卡死任务、终止卡死后端/重启 CUPS、自动补刷固件并复验）、清理队列（clear_queue）与显式授权后的测试页（test_page）。",
+  "description": "面向本机 Linux CUPS 与 USB 打印机（重点兼容 HP LaserJet 1020 动态固件机型）的确定性诊断与一键自愈插件，支持语音快通道与极窄白名单特权助手联动。",
+  "entry": "index.mjs",
+  "actions": [
+    "status",
+    "recover",
+    "clear_queue",
+    "test_page"
+  ],
+  "actionTimeouts": {
+    "status": 15000,
+    "recover": 35000,
+    "clear_queue": 15000,
+    "test_page": 20000
+  },
+  "actionSpecs": [
+    {
+      "name": "status",
+      "label": "打印机 6 项深度诊断",
+      "description": "只读检查 USB 连接与速率、IEEE-1284 FWVER 固件是否真正加载、HPLIP 硬件实时状态（空闲/缺纸/半截任务挂起）、CUPS 队列与残留 IPP 告警、卡死或高 CPU 的 hp/hpcups 进程，以及最近 2 小时断连/报错日志。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "recover",
+      "label": "一键修复打印机并复验",
+      "description": "自动清理未完成/挂死作业、通过白名单助手终止卡死 hp 后端并重启 CUPS（清残留 media-empty-error 与幽灵作业计数）、缺失固件时自动补刷 HP 1020 固件，并在完成后重新执行 6 项深检回报真实结果（不打印任何用户文档）。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "clear_queue",
+      "label": "仅清理打印队列",
+      "description": "取消指定队列的未完成作业并恢复启用/接收作业，不重启 CUPS，不重打任何用户文档。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "test_page",
+      "label": "打印标准测试页（需显式授权）",
+      "description": "仅在 confirm=true（老板明确授权）时提交一张标准 CUPS 测试页验证实际出纸；默认拒绝执行。",
+      "defaultArgs": {
+        "confirm": false
+      }
+    }
+  ]
+}
