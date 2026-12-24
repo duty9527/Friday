@@ -15,7 +15,11 @@ import {
   createSrpClientEphemeral,
 } from '../plugins/apple-devices/icloud-srp.mjs';
 import { saveSystemGeoConfig, wgs84ToGcj02 } from '../plugins/_shared/amap-geo.mjs';
-import { keepaliveTick } from '../plugins/apple-devices/keepalive.mjs';
+import {
+  computeKeepaliveSleepMs,
+  keepaliveTick,
+  NETWORK_NOT_READY_BACKOFF_MS,
+} from '../plugins/apple-devices/keepalive.mjs';
 import { runAction as runAppleAction, maskAppleId } from '../plugins/apple-devices/index.mjs';
 import { listPluginsSync, runPlugin, tryPluginVoiceFastpath } from '../src/plugin.js';
 import { serve } from '../src/server.js';
@@ -1965,6 +1969,115 @@ test('17. settled online devices with isLocating=true honor cacheTtlSec without 
     assert.equal(cachedRes.data.fromCache, true);
     assert.equal(mock.calls.length, callsBefore, 'settled cached watch must not trigger background iCloud sync');
     assert.equal(cachedRes.data.devices[0].batteryPercent, 63);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('18. Keepalive uses fast backoff on boot network-not-ready errors, dynamic sleep, full 15m refresh window, and preserves FMIP subsession across transient network/5xx failures', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'friday-apple-fast-retry-'));
+  let now = 1_761_000_000_000;
+  try {
+    const sampleDev = {
+      id: 'RAW-FAST-RETRY-1',
+      name: '主力 iPhone',
+      deviceDisplayName: 'iPhone 17 Pro',
+      rawDeviceModel: 'iPhone18,4',
+      deviceClass: 'iPhone',
+      deviceStatus: '200',
+      batteryLevel: 0.78,
+      batteryStatus: 'NotCharging',
+      features: { SND: true, LOC: true },
+    };
+    const mock = createMockAppleFetch({
+      appleId: 'fastretry@icloud.com',
+      password: 'Password123!',
+      require2fa: false,
+      devices: [sampleDev],
+      initClientHandler: () => makeMockResponse(200, {
+        statusCode: '200',
+        serverContext: { serverTimestamp: now, callbackIntervalInMS: 2000, sessionLifespan: 900_000, tag: 'init-v1' },
+        content: [sampleDev],
+      }, {
+        'set-cookie': ['X-APPLE-WEBAUTH-FMIP=FMIP_LIVE_COOKIE; Domain=.icloud.com.cn; Path=/; HttpOnly'],
+      }),
+      refreshClientHandler: () => makeMockResponse(200, {
+        statusCode: '200',
+        serverContext: { serverTimestamp: now, callbackIntervalInMS: 2000, sessionLifespan: 900_000, tag: 'refresh-v2' },
+        content: [sampleDev],
+      }),
+    });
+
+    const loginRes = await runAppleAction('auth-login', {
+      appleId: 'fastretry@icloud.com',
+      password: 'Password123!',
+    }, { dataDir, fetchFn: mock.fetchFn, nowFn: () => now, locatePollDelayMs: 0 });
+    assert.equal(loginRes.ok, true);
+
+    // 18a. Dynamic worker sleep helper wakes promptly for short retries while capping idle/long waits at 30s
+    assert.equal(computeKeepaliveSleepMs(null, now), 30_000);
+    assert.equal(computeKeepaliveSleepMs(now + 5_000, now), 5_250);
+    assert.equal(computeKeepaliveSleepMs(now - 500, now), 1_000);
+    assert.equal(computeKeepaliveSleepMs(now + 60_000, now), 30_000);
+
+    // 18b. At +14m30s (< 15m sessionLifespan), boot DNS EAI_AGAIN triggers fast 5s->10s->20s backoff and preserves FMIP subsession
+    const firstRetryMs = NETWORK_NOT_READY_BACKOFF_MS[0] ?? 0;
+    const secondRetryMs = NETWORK_NOT_READY_BACKOFF_MS[1] ?? 0;
+    assert.equal(firstRetryMs, 5_000);
+    assert.equal(secondRetryMs, 10_000);
+    now += 14 * 60_000 + 30_000;
+    const dnsErr = Object.assign(new Error('getaddrinfo EAI_AGAIN p205-fmipweb.icloud.com.cn'), { code: 'EAI_AGAIN' });
+    const dnsFailFetch = (async () => { throw dnsErr; }) as unknown as typeof fetch;
+
+    const fail1 = await keepaliveTick(dataDir, { fetchFn: dnsFailFetch, nowFn: () => now });
+    assert.equal(fail1.result, 'transient_failure');
+    assert.equal(fail1.nextRetryAt, now + firstRetryMs); // +5s
+    assert.equal(fail1.needsLoginAt, null);
+
+    // Before 5s elapsed -> stays idle
+    now += 4_000;
+    assert.equal((await keepaliveTick(dataDir, { fetchFn: mock.fetchFn, nowFn: () => now })).result, 'idle');
+
+    // At +5s -> second EAI_AGAIN backs off 10s
+    now += 1_000;
+    const fail2 = await keepaliveTick(dataDir, { fetchFn: dnsFailFetch, nowFn: () => now });
+    assert.equal(fail2.result, 'transient_failure');
+    assert.equal(fail2.nextRetryAt, now + secondRetryMs); // +10s
+
+    // Network comes up 10s later (total elapsed 14m45s < 15m!) -> rescues live subsession via /refreshClient without calling /initClient
+    now += 10_000;
+    const callsBeforeRescue = mock.calls.length;
+    const rescued = await keepaliveTick(dataDir, { fetchFn: mock.fetchFn, nowFn: () => now });
+    assert.equal(rescued.result, 'refreshed');
+    assert.equal(rescued.failures, 0);
+    assert.equal(rescued.nextRetryAt, null);
+    const rescueSlice = mock.calls.slice(callsBeforeRescue);
+    assert.equal(rescueSlice.length, 1);
+    assert.ok(rescueSlice[0]?.url.includes('/fmipservice/client/web/refreshClient'), 'must attempt /refreshClient while still inside 15m lifespan');
+
+    // 18c. Past 15m (+16m), proactive /initClient hitting DNS EAI_AGAIN or HTTP 503 must NOT destructively wipe persisted FMIP subsession
+    const sessBeforeStale = JSON.parse(readFileSync(join(dataDir, 'session.json'), 'utf8'));
+    assert.equal(sessBeforeStale.cookies['X-APPLE-WEBAUTH-FMIP'], 'FMIP_LIVE_COOKIE');
+    assert.ok(sessBeforeStale.fmipServerContext);
+    const savedUpdatedAt = sessBeforeStale.fmipContextUpdatedAt;
+
+    now += 16 * 60_000;
+    const staleDnsFail = await keepaliveTick(dataDir, { fetchFn: dnsFailFetch, nowFn: () => now });
+    assert.equal(staleDnsFail.result, 'transient_failure');
+    assert.equal(staleDnsFail.nextRetryAt, now + firstRetryMs);
+    const sessAfterDns = JSON.parse(readFileSync(join(dataDir, 'session.json'), 'utf8'));
+    assert.equal(sessAfterDns.cookies['X-APPLE-WEBAUTH-FMIP'], 'FMIP_LIVE_COOKIE', 'EAI_AGAIN must not wipe X-APPLE-WEBAUTH-FMIP');
+    assert.equal(sessAfterDns.fmipContextUpdatedAt, savedUpdatedAt, 'EAI_AGAIN must not wipe fmipContextUpdatedAt');
+    assert.deepEqual(sessAfterDns.fmipServerContext, sessBeforeStale.fmipServerContext, 'EAI_AGAIN must not wipe fmipServerContext');
+
+    // HTTP 503 on proactive /initClient also preserves FMIP subsession
+    now += firstRetryMs;
+    const http503Fetch = (async () => makeMockResponse(503, { error: 'service busy' })) as unknown as typeof fetch;
+    const stale503 = await keepaliveTick(dataDir, { fetchFn: http503Fetch, nowFn: () => now });
+    assert.equal(stale503.result, 'transient_failure');
+    const sessAfter503 = JSON.parse(readFileSync(join(dataDir, 'session.json'), 'utf8'));
+    assert.equal(sessAfter503.cookies['X-APPLE-WEBAUTH-FMIP'], 'FMIP_LIVE_COOKIE', 'HTTP 503 on /initClient must not wipe X-APPLE-WEBAUTH-FMIP');
+    assert.equal(sessAfter503.fmipContextUpdatedAt, savedUpdatedAt);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }

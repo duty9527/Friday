@@ -1,8 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { findFallbackTelegramChannel } from '../im/types.js';
 import { listPluginsSync, runPlugin, type PluginRunResult } from '../plugin.js';
+import { formatFlowSessionId } from '../session.js';
+import type { Store } from '../store.js';
+import type { MessageOrigin } from '../view.js';
 import { isRunningUnderNodeTest } from './subconscious-loop.js';
+import { resolveStoreChannelOrigin } from './timer-scheduler.js';
 
 export const PLUGIN_REFRESH_INTERVALS = Object.freeze({
   fundMarketMs: 2 * 60_000,
@@ -84,9 +90,11 @@ export function isFundMarketHours(nowMs = Date.now()): boolean {
 
 export interface PluginRefreshHost {
   home: string;
+  store?: Store;
   mode: 'real' | 'offline';
   closingSignal: AbortSignal;
   isClosing: () => boolean;
+  notifyOutbound?: () => void;
   enabled?: boolean;
   nowFn?: () => number;
   platform?: string;
@@ -210,13 +218,77 @@ export function isBlePeerBusy(home: string, nowMs: number): boolean {
   );
 }
 
+const APPLE_LOGIN_ALERT_META_KEY = 'apple_login_alert_state_v1';
+const APPLE_LOGIN_ALERT_CHECK_INTERVAL_MS = 30_000;
+
+const SHANGHAI_ALERT_TIME_FMT = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+function maskAppleIdForAlert(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  const atIdx = s.indexOf('@');
+  if (atIdx > 0) {
+    const local = s.slice(0, atIdx);
+    const domain = s.slice(atIdx);
+    if (local.length <= 1) return `***${domain}`;
+    if (local.length === 2) return `${local[0]}***${domain}`;
+    return `${local[0]}***${local[local.length - 1]}${domain}`;
+  }
+  if (s.length <= 4) return '***';
+  return `${s.slice(0, 2)}***${s.slice(-2)}`;
+}
+
+interface AppleLoginAlertInfo {
+  incidentAt: number;
+  isExpired: boolean;
+  appleId: string;
+  lastSuccessAt: number;
+  stage: string;
+  status: number;
+}
+
+function inspectAppleLoginAlertState(session: Record<string, unknown> | null): AppleLoginAlertInfo | null {
+  if (!session) return null;
+  const recovery = session.fmipRecovery && typeof session.fmipRecovery === 'object' && !Array.isArray(session.fmipRecovery)
+    ? (session.fmipRecovery as Record<string, unknown>)
+    : undefined;
+  const exhaustedAt = toFiniteTs(recovery?.exhaustedAt);
+  const expiredAt = toFiniteTs(session.expiredAt);
+  const isExpired = session.state === 'expired';
+  if (!isExpired && exhaustedAt <= 0) return null;
+
+  const lastError = session.lastError && typeof session.lastError === 'object' && !Array.isArray(session.lastError)
+    ? (session.lastError as Record<string, unknown>)
+    : undefined;
+  const incidentAt = exhaustedAt || expiredAt || toFiniteTs(lastError?.at) || 1;
+  const statusRaw = Number(lastError?.status);
+  return {
+    incidentAt,
+    isExpired,
+    appleId: maskAppleIdForAlert(session.appleId),
+    lastSuccessAt: toFiniteTs(session.lastFindMySuccessAt) || toFiniteTs(session.fmipContextUpdatedAt),
+    stage: typeof lastError?.stage === 'string' ? lastError.stage.trim() : '',
+    status: Number.isInteger(statusRaw) && statusRaw > 0 ? statusRaw : 0,
+  };
+}
+
 /**
  * Coordinates low-overhead, single-flight silent background refreshes for live-data plugins.
  */
 export class PluginRefreshScheduler {
   private readonly home: string;
+  private readonly store?: Store;
+  private readonly mode: 'real' | 'offline';
   private readonly closingSignal: AbortSignal;
   private readonly isClosing: () => boolean;
+  private readonly notifyOutbound?: () => void;
   private readonly enabled: boolean;
   private readonly nowFn: () => number;
   private readonly platform: string;
@@ -232,6 +304,7 @@ export class PluginRefreshScheduler {
   private miotLiveLastSuccessAt = 0;
   private appleActiveLastSuccessAt = 0;
   private appleKeepaliveLastSuccessAt = 0;
+  private lastAppleAlertCheckAt?: number;
   private lastCheckAt?: number;
   private lastCompletedAt?: number;
   private activeJob?: Promise<void>;
@@ -239,8 +312,11 @@ export class PluginRefreshScheduler {
 
   constructor(host: PluginRefreshHost) {
     this.home = host.home;
+    this.store = host.store;
+    this.mode = host.mode;
     this.closingSignal = host.closingSignal;
     this.isClosing = host.isClosing;
+    this.notifyOutbound = host.notifyOutbound;
     this.enabled =
       host.enabled ??
       (host.mode === 'real'
@@ -532,6 +608,122 @@ export class PluginRefreshScheduler {
     return session?.state === 'expired' || Boolean((session?.fmipRecovery as { exhaustedAt?: number } | undefined)?.exhaustedAt);
   }
 
+  private resolveAppleAlertTarget(): { origin: MessageOrigin; fallbackNote?: string } {
+    if (!this.store) return { origin: { channel: 'local' } };
+    const wechatOrigin = resolveStoreChannelOrigin(this.store, 'wechat');
+    if (wechatOrigin) {
+      return { origin: wechatOrigin };
+    }
+    const tg = findFallbackTelegramChannel(this.store.listImChannels());
+    if (tg) {
+      return {
+        origin: {
+          channel: 'telegram',
+          channelId: tg.channel.id,
+          accountId: tg.channel.accountId,
+          conversationId: tg.target,
+          senderId: tg.target,
+          replyWebhook: tg.channel.webhookUrl,
+        },
+        fallbackNote: '微信通道当前未激活或已停用，本次 Apple 登录提醒已自动通过 Telegram 私聊兜底投递。',
+      };
+    }
+    return { origin: { channel: 'local' } };
+  }
+
+  /**
+   * Checks whether `apple-devices` has entered a terminal needs-login state and emits
+   * a single deduplicated IM alert (WeChat primary with automatic Telegram fallback).
+   * Persists the alerted incident timestamp in SQLite metadata so restarts never duplicate it.
+   */
+  checkAppleLoginAlert(now = this.nowFn()): boolean {
+    if (!this.enabled || !this.store || this.isClosing()) return false;
+    const manifests = this.listPluginsFn(this.home, { platform: this.platform });
+    if (!manifests.some(p => p.name === 'apple-devices' && p.enabled)) return false;
+
+    const session = readJsonRecordSafe(join(this.home, 'plugins', 'apple-devices', 'session.json'));
+    const saved = this.store.conversation.meta<{ notifiedIncidentAt?: number; notifiedAt?: number }>(APPLE_LOGIN_ALERT_META_KEY);
+    const alert = inspectAppleLoginAlertState(session);
+    if (!alert) {
+      if (saved?.notifiedIncidentAt) {
+        this.store.conversation.setMeta(APPLE_LOGIN_ALERT_META_KEY, { notifiedIncidentAt: 0, notifiedAt: 0 });
+      }
+      return false;
+    }
+    if (saved?.notifiedIncidentAt === alert.incidentAt) {
+      return false;
+    }
+
+    const target = this.resolveAppleAlertTarget();
+    const lines: string[] = [
+      '🍎 Apple 查找需要重新登录',
+      alert.isExpired
+        ? 'Apple ID 登录会话已过期，设备定位与电量已停止自动更新。'
+        : 'Apple 查找（Find My）会话多次自动恢复失败，设备定位与电量已停止自动更新。',
+    ];
+    if (alert.appleId) {
+      lines.push(`账号：${alert.appleId}`);
+    }
+    if (alert.lastSuccessAt > 0) {
+      lines.push(`上次成功同步：${SHANGHAI_ALERT_TIME_FMT.format(new Date(alert.lastSuccessAt))}`);
+    }
+    if (alert.stage && alert.status > 0) {
+      lines.push(`最近状态：${alert.stage} (HTTP ${alert.status})`);
+    }
+    lines.push('请打开 Web 控制台「应用与插件 → 苹果设备」重新登录验证。');
+    const deliveredText = target.fallbackNote
+      ? `${lines.join('\n')}\n\n> ℹ️ ${target.fallbackNote}`
+      : lines.join('\n');
+
+    const msgId = randomUUID();
+    const sessionId = formatFlowSessionId(msgId);
+    const channelLabel = target.origin.channel === 'wechat'
+      ? '微信'
+      : target.origin.channel === 'telegram'
+        ? 'Telegram 私聊'
+        : '本地会话';
+
+    this.store.transaction(() => {
+      const userMsg = this.store!.conversation.create({
+        id: msgId,
+        role: 'user',
+        source: 'system',
+        origin: target.origin,
+        sessionId,
+        text: '[Apple 查找会话状态提醒]',
+        status: 'completed',
+        paths: [],
+        mode: this.mode,
+        at: now,
+      });
+      this.store!.conversation.create({
+        id: randomUUID(),
+        replyTo: userMsg.id,
+        role: 'assistant',
+        source: 'system',
+        origin: target.origin,
+        sessionId,
+        text: deliveredText,
+        status: 'completed',
+        paths: [],
+        mode: this.mode,
+        at: now + 1,
+      });
+      this.store!.conversation.setMeta(APPLE_LOGIN_ALERT_META_KEY, {
+        notifiedIncidentAt: alert.incidentAt,
+        notifiedAt: now,
+      });
+    });
+
+    this.store.notice(
+      'system',
+      'apple_login_required',
+      `Apple 查找需要重新登录（已推送：${channelLabel}）`,
+    );
+    this.notifyOutbound?.();
+    return true;
+  }
+
   private prepareAppleDevicesPlan(now: number): RefreshPlan | null {
     const dir = join(this.home, 'plugins', 'apple-devices');
     const sess = readJsonRecordSafe(join(dir, 'session.json'));
@@ -670,9 +862,17 @@ export class PluginRefreshScheduler {
    * Evaluates at most one eligible plugin refresh per tick and spaces jobs via staggerMs.
    */
   tick(): void {
-    if (!this.enabled || this.isClosing() || this.activeJob) return;
+    if (!this.enabled || this.isClosing()) return;
     const now = this.nowFn();
     if (now - this.startedAt < this.initialDelayMs) return;
+
+    const alertInterval = this.checkIntervalMs === 0 ? 0 : APPLE_LOGIN_ALERT_CHECK_INTERVAL_MS;
+    if (this.lastAppleAlertCheckAt === undefined || now - this.lastAppleAlertCheckAt >= alertInterval) {
+      this.lastAppleAlertCheckAt = now;
+      this.checkAppleLoginAlert(now);
+    }
+
+    if (this.activeJob) return;
     if (this.lastCheckAt !== undefined && now - this.lastCheckAt < this.checkIntervalMs) return;
     if (this.lastCompletedAt !== undefined && now - this.lastCompletedAt < this.staggerMs) return;
 

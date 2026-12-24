@@ -11,6 +11,7 @@ import {
   isFundMarketHours,
 } from '../src/orchestrator/plugin-refresh.js';
 import type { PluginManifest, PluginRunResult } from '../src/plugin.js';
+import { Store } from '../src/store.js';
 
 function withTmpHome(fn: (home: string) => Promise<void> | void): Promise<void> {
   const home = mkdtempSync(join(tmpdir(), 'friday-plugin-refresh-'));
@@ -614,5 +615,160 @@ test('Apple passive worker heartbeat suppresses duplicate refresh and stale hear
     assert.equal(scheduler.appleNeedsLogin(), true);
     writeJson(join(dir, 'session.json'), { state: 'pending_2fa' });
     assert.equal(scheduler.appleNeedsLogin(), false);
+  });
+});
+
+test('PluginRefreshScheduler sends deduplicated WeChat-first / Telegram-fallback IM alert when Apple Find My requires login', async () => {
+  await withTmpHome(async home => {
+    let now = Date.parse('2026-12-24T13:30:20+08:00');
+    const dir = join(home, 'plugins', 'apple-devices');
+    const store = new Store(home);
+    try {
+      store.saveImChannel({
+        id: 'wechat-main',
+        platform: 'wechat',
+        name: '微信',
+        enabled: true,
+        notifyAll: true,
+        botToken: 'wx-tok',
+        defaultTarget: 'wx-boss',
+        allowedSenders: ['wx-boss'],
+        contextTokens: { 'wx-boss': 'fresh-ctx' },
+        contextTokenUpdatedAt: { 'wx-boss': now - 60_000 },
+        inboundCount: 0,
+        outboundCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      store.saveImChannel({
+        id: 'tg-main',
+        platform: 'telegram',
+        name: 'Livis',
+        enabled: true,
+        notifyAll: false,
+        botToken: '123456:TESTTOKEN',
+        accountId: '@livis_duty_bot',
+        defaultTarget: '5094804721',
+        allowedSenders: [],
+        inboundCount: 0,
+        outboundCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      let outboundCalls = 0;
+      const makeScheduler = (enabledPlugins = ['apple-devices']) => new PluginRefreshScheduler({
+        home,
+        store,
+        mode: 'real',
+        enabled: true,
+        closingSignal: new AbortController().signal,
+        isClosing: () => false,
+        notifyOutbound: () => { outboundCalls += 1; },
+        nowFn: () => now,
+        initialDelayMs: 0,
+        checkIntervalMs: 0,
+        staggerMs: 0,
+        listPluginsFn: h => makeManifests(h, enabledPlugins),
+        runPluginFn: async (_h, plugin, action = 'status') => ({
+          ok: true,
+          notify: false,
+          message: '',
+          plugin,
+          action,
+        }),
+      });
+
+      // 1. Recovering state (no exhaustedAt yet) -> must NOT send IM alert
+      writeJson(join(dir, 'session.json'), {
+        state: 'authenticated',
+        appleId: 'alice99@icloud.com',
+        lastFindMySuccessAt: now - 38 * 60_000,
+        fmipRecovery: { failures: 2, scope: 'findmy', nextRetryAt: now + 180_000 },
+      });
+      writeJson(join(dir, 'keepalive.json'), { heartbeatAt: now });
+      const scheduler = makeScheduler();
+      scheduler.tick();
+      await scheduler.awaitSettled();
+      assert.equal(outboundCalls, 0);
+
+      // 2. Recovery exhausted -> sends exactly 1 WeChat-first IM alert with masked Apple ID & diagnostics
+      const exhaustedAt = now - 7_000;
+      writeJson(join(dir, 'session.json'), {
+        state: 'authenticated',
+        appleId: 'alice99@icloud.com',
+        lastFindMySuccessAt: Date.parse('2026-12-24T12:51:55+08:00'),
+        fmipRecovery: { failures: 4, scope: 'findmy', exhaustedAt },
+        lastError: { at: exhaustedAt, action: 'devices', stage: 'fmip_init', code: 'AUTH_EXPIRED', status: 450, message: 'err' },
+      });
+      scheduler.tick();
+      await scheduler.awaitSettled();
+      assert.equal(outboundCalls, 1);
+
+      const firstReply = store.conversation.history(undefined, 10).items.find(m => m.role === 'assistant');
+      assert.ok(firstReply, 'expected persisted assistant alert message');
+      assert.equal(firstReply.origin?.channel, 'wechat');
+      assert.equal(firstReply.origin?.channelId, 'wechat-main');
+      assert.equal(firstReply.origin?.conversationId, 'wx-boss');
+      assert.match(firstReply.text, /Apple 查找需要重新登录/);
+      assert.match(firstReply.text, /a\*\*\*9@icloud\.com/);
+      assert.equal(firstReply.text.includes('alice99@icloud.com'), false, 'raw Apple ID must be masked');
+      assert.match(firstReply.text, /fmip_init \(HTTP 450\)/);
+      assert.match(firstReply.text, /12\/24 12:51/);
+
+      // 3. Repeated ticks AND a fresh scheduler instance (simulating friday.service restart) must NOT duplicate
+      now += 60_000;
+      scheduler.tick();
+      await scheduler.awaitSettled();
+      const restarted = makeScheduler();
+      restarted.tick();
+      await restarted.awaitSettled();
+      assert.equal(outboundCalls, 1);
+
+      // 4. User re-logs in -> clears dedup state cleanly with zero alerts
+      now += 60_000;
+      writeJson(join(dir, 'session.json'), {
+        state: 'authenticated',
+        appleId: 'alice99@icloud.com',
+        lastFindMySuccessAt: now,
+        fmipContextUpdatedAt: now,
+      });
+      writeJson(join(dir, 'keepalive.json'), { heartbeatAt: now });
+      restarted.tick();
+      await restarted.awaitSettled();
+      assert.equal(outboundCalls, 1);
+
+      // 5. Disable WeChat & trigger a new expired incident -> falls back directly to Telegram private chat
+      const wx = store.getImChannel('wechat-main');
+      wx.enabled = false;
+      store.saveImChannel(wx);
+      now += 3_600_000;
+      writeJson(join(dir, 'session.json'), {
+        state: 'expired',
+        appleId: 'alice99@icloud.com',
+        expiredAt: now,
+        lastError: { at: now, action: 'devices', stage: 'validate', code: 'AUTH_EXPIRED', status: 421, message: 'expired' },
+      });
+      restarted.tick();
+      await restarted.awaitSettled();
+      assert.equal(outboundCalls, 2);
+
+      const tgReply = store.conversation.history(undefined, 20).items.filter(m => m.role === 'assistant').at(-1);
+      assert.ok(tgReply);
+      assert.equal(tgReply.origin?.channel, 'telegram');
+      assert.equal(tgReply.origin?.conversationId, '5094804721');
+      assert.match(tgReply.text, /Apple ID 登录会话已过期/);
+      assert.match(tgReply.text, /Telegram 私聊兜底/);
+
+      // 6. Disabled apple-devices plugin suppresses alerts even on a brand new incident
+      now += 3_600_000;
+      writeJson(join(dir, 'session.json'), { state: 'expired', expiredAt: now });
+      const disabledScheduler = makeScheduler([]);
+      disabledScheduler.tick();
+      await disabledScheduler.awaitSettled();
+      assert.equal(outboundCalls, 2);
+    } finally {
+      store.close();
+    }
   });
 });

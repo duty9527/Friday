@@ -1212,6 +1212,45 @@ function clearFmipSubsession(session) {
 }
 
 /**
+ * Snapshot short-lived Find My subsession state before a proactive re-init so transient
+ * local network/DNS/5xx errors do not destructively wipe a potentially still-live subsession.
+ * @param {Record<string, any>} session
+ * @returns {{ fmipServerContext: any; fmipContextUpdatedAt: any; fmipCookie: string | undefined }}
+ */
+function snapshotFmipSubsession(session) {
+  const jar = session?.cookies && typeof session.cookies === 'object' && !Array.isArray(session.cookies)
+    ? session.cookies
+    : undefined;
+  return {
+    fmipServerContext: session?.fmipServerContext,
+    fmipContextUpdatedAt: session?.fmipContextUpdatedAt,
+    fmipCookie: typeof jar?.['X-APPLE-WEBAUTH-FMIP'] === 'string' ? jar['X-APPLE-WEBAUTH-FMIP'] : undefined,
+  };
+}
+
+/**
+ * Restore a previously captured Find My subsession snapshot when proactive `/initClient`
+ * fails before Apple rejects auth (e.g., DNS EAI_AGAIN, ENETUNREACH, timeout, or 5xx/429).
+ * @param {Record<string, any>} session
+ * @param {{ fmipServerContext: any; fmipContextUpdatedAt: any; fmipCookie: string | undefined } | null | undefined} snapshot
+ */
+function restoreFmipSubsession(session, snapshot) {
+  if (!snapshot) return;
+  if (snapshot.fmipServerContext !== undefined) {
+    session.fmipServerContext = snapshot.fmipServerContext;
+  }
+  if (snapshot.fmipContextUpdatedAt !== undefined) {
+    session.fmipContextUpdatedAt = snapshot.fmipContextUpdatedAt;
+  }
+  if (snapshot.fmipCookie) {
+    if (!session.cookies || typeof session.cookies !== 'object' || Array.isArray(session.cookies)) {
+      session.cookies = {};
+    }
+    session.cookies['X-APPLE-WEBAUTH-FMIP'] = snapshot.fmipCookie;
+  }
+}
+
+/**
  * Schedule bounded recovery after the immediate renewal paths have failed.
  * @param {Record<string, any>} session
  * @param {() => number} nowFn
@@ -1273,6 +1312,7 @@ async function postFmipRaw({ session, path, body, fetchFn = fetch, signal }) {
  *   baseClientContext: Record<string, unknown>;
  *   locate: boolean;
  *   includeFamily: boolean;
+ *   proactiveSnapshot?: { fmipServerContext: any; fmipContextUpdatedAt: any; fmipCookie: string | undefined } | null;
  *   fetchFn?: typeof fetch;
  *   signal?: AbortSignal;
  *   nowFn?: () => number;
@@ -1283,6 +1323,7 @@ async function initFmipSession({
   baseClientContext,
   locate,
   includeFamily,
+  proactiveSnapshot = null,
   fetchFn = fetch,
   signal,
   nowFn = Date.now,
@@ -1294,13 +1335,19 @@ async function initFmipSession({
     },
   });
 
-  let resp = await postFmipRaw({
-    session,
-    path: '/fmipservice/client/web/initClient',
-    body: makeInitBody(),
-    fetchFn,
-    signal,
-  });
+  let resp;
+  try {
+    resp = await postFmipRaw({
+      session,
+      path: '/fmipservice/client/web/initClient',
+      body: makeInitBody(),
+      fetchFn,
+      signal,
+    });
+  } catch (err) {
+    restoreFmipSubsession(session, proactiveSnapshot);
+    throw err;
+  }
 
   if (resp.status === 401 || resp.status === 450) {
     let authRejectedStatus = resp.status;
@@ -1406,6 +1453,7 @@ async function initFmipSession({
   }
 
   if (!resp.ok) {
+    restoreFmipSubsession(session, proactiveSnapshot);
     throw new AppleClientError(
       extractAppleServiceError(resp.data, `iCloud Find My 初始化失败 (HTTP ${resp.status})`),
       'FMIP_REQUEST_FAILED',
@@ -1521,7 +1569,7 @@ function storeFmipServerContext(session, payload, includeFamily, nowFn = Date.no
 }
 
 /**
- * Determine whether the cached `fmipServerContext` has approached or exceeded Apple's `sessionLifespan` (default 15m).
+ * Determine whether the cached `fmipServerContext` has reached or exceeded Apple's `sessionLifespan` (default 15m).
  * @param {Record<string, any>} session
  * @param {number} nowMs
  * @returns {boolean}
@@ -1536,7 +1584,7 @@ function isFmipContextStale(session, nowMs) {
   }
   const lifespanMs = Number(session.fmipServerContext.sessionLifespan);
   const effectiveLifespan = Number.isFinite(lifespanMs) && lifespanMs > 0 ? lifespanMs : 900_000;
-  const staleThresholdMs = Math.max(60_000, effectiveLifespan - 60_000);
+  const staleThresholdMs = Math.max(60_000, effectiveLifespan);
   return (nowMs - updatedAt) >= staleThresholdMs;
 }
 
@@ -1574,7 +1622,9 @@ export async function fetchFindMyDevices({
     && ((session.fmipIncludeFamily !== undefined && session.fmipIncludeFamily !== wantFamily)
       || (session.fmipIncludeFamily === undefined && wantFamily)),
   );
+  let proactiveSnapshot = null;
   if (familyChanged || isFmipContextStale(session, nowFn())) {
+    proactiveSnapshot = snapshotFmipSubsession(session);
     clearFmipSubsession(session);
   }
 
@@ -1648,6 +1698,7 @@ export async function fetchFindMyDevices({
       baseClientContext,
       locate,
       includeFamily: wantFamily,
+      proactiveSnapshot,
       fetchFn,
       signal,
       nowFn,
@@ -1764,12 +1815,14 @@ export async function playFindMySound({ session, rawDeviceId, subject, fetchFn =
   };
 
   if (isFmipContextStale(session, nowFn())) {
+    const proactiveSnapshot = snapshotFmipSubsession(session);
     clearFmipSubsession(session);
     await initFmipSession({
       session,
       baseClientContext,
       locate: false,
       includeFamily: session.fmipIncludeFamily ?? true,
+      proactiveSnapshot,
       fetchFn,
       signal,
       nowFn,

@@ -319,9 +319,11 @@ export class Coordinator {
 
     this.pluginRefresh = new PluginRefreshScheduler({
       home: this.home,
+      store: this.store,
       mode: this.factory.mode,
       closingSignal: this.closingAbort.signal,
       isClosing: () => this.closing,
+      notifyOutbound: () => this.notifyOutbound(),
       enabled: this.subconsciousRuntime?.pluginAutoRefresh,
       nowFn: this.subconsciousRuntime?.now,
     });
