@@ -12,7 +12,7 @@ import { resolveEnv } from '../paths.js';
 import { encodeFloat32ToWavBuffer } from './asr-engine.js';
 import { normalizeUtteranceSamples } from './audio-frontend.js';
 
-export const DEFAULT_ENDPOINT_PROBE_SILENCE_MS = 320;
+export const DEFAULT_ENDPOINT_PROBE_SILENCE_MS = 240;
 export const DEFAULT_ENDPOINT_EXTEND_SILENCE_MS = 2_200;
 export const DEFAULT_IDLE_AUDIO_GATE_VERIFY_MS = 750;
 export const MAX_ENDPOINT_PROBES_PER_UTTERANCE = 2;
@@ -34,13 +34,14 @@ export interface VoiceAudioGateRequest {
   timeoutMs?: number;
 }
 
-export type VoiceAudioGateAction = 'pass' | 'reject' | 'early_end' | 'extend' | 'default';
+export type VoiceAudioGateAction = 'pass' | 'reject' | 'dismiss' | 'early_end' | 'extend' | 'default';
 
 export interface VoiceAudioGateVerdict {
   mode: VoiceAudioDecisionMode;
   stage: VoiceAudioDecisionStage;
   result: VoiceTurnDecisionResult;
   shouldReject: boolean;
+  shouldDismiss: boolean;
   endpointAction: 'early_end' | 'extend' | 'default';
   wouldAction: VoiceAudioGateAction;
   effectiveAction: VoiceAudioGateAction;
@@ -108,9 +109,17 @@ export function interpretVoiceTurnDecision(
 ): VoiceAudioGateVerdict {
   const fromModel = isGeminiDecisionSource(result.source);
   let wouldReject = false;
+  let wouldDismiss = false;
   let wouldEndpoint: 'early_end' | 'extend' | 'default' = 'default';
 
   if (fromModel) {
+    if (
+      req.mode === 'follow_up'
+      && result.speechIntent === 'exit_conversation'
+      && (result.intentConfidence ?? 0) >= 0.80
+    ) {
+      wouldDismiss = true;
+    }
     if (req.stage === 'endpoint_probe') {
       if (req.mode === 'follow_up') {
         wouldReject = shouldRejectDirectedSpeech('followup_gate', result);
@@ -131,10 +140,13 @@ export function interpretVoiceTurnDecision(
 
   const wouldAction: VoiceAudioGateAction = wouldReject
     ? 'reject'
-    : (req.stage === 'endpoint_probe' ? wouldEndpoint : (fromModel ? 'pass' : 'default'));
+    : (wouldDismiss && req.stage !== 'endpoint_probe'
+      ? 'dismiss'
+      : (req.stage === 'endpoint_probe' ? wouldEndpoint : (fromModel ? 'pass' : 'default')));
 
   const active = mode === 'active';
   const shouldReject = active && wouldReject;
+  const shouldDismiss = active && wouldDismiss;
   const endpointAction: 'early_end' | 'extend' | 'default' = active ? wouldEndpoint : 'default';
   const effectiveAction: VoiceAudioGateAction = active
     ? wouldAction
@@ -152,6 +164,7 @@ export function interpretVoiceTurnDecision(
     stage: req.stage,
     result,
     shouldReject,
+    shouldDismiss,
     endpointAction,
     wouldAction,
     effectiveAction,

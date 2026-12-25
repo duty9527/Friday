@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
-import type { VoiceTurnContextItem } from '../decision.js';
+import { isGeminiDecisionSource, type VoiceTurnContextItem } from '../decision.js';
 import { resolveEnv } from '../paths.js';
 import type { ImChannelConfig } from '../store.js';
 import type { XiaoaiMatchedSpeaker } from '../im/types.js';
@@ -1519,6 +1519,9 @@ export class XiaoaiKwsMonitor {
       };
       this.workers.set(key, worker);
       this.startWorkerStream(worker, spotter);
+      if (this.asrWakeRescue && !this.options.recognizerFactory && !this.recognizer && !this.recognizerPromise) {
+        void this.ensureRecognizer().catch(() => {});
+      }
     }
   }
 
@@ -4154,7 +4157,7 @@ export class XiaoaiKwsMonitor {
         : worker.currentEndSilenceMs;
     const resolvedEndSilenceMs = worker.dynamicEndSilenceMs ?? baseEndSilenceMs;
     const effectiveEndSilenceMs = worker.endpointProbeInFlight
-      ? Math.max(resolvedEndSilenceMs, this.endpointProbeSilenceMs + 500)
+      ? Math.max(resolvedEndSilenceMs, this.endpointProbeSilenceMs + 700)
       : resolvedEndSilenceMs;
 
     if (
@@ -4244,8 +4247,10 @@ export class XiaoaiKwsMonitor {
         return;
       }
       console.log(`[xiaoai-audio-decision] ${worker.channel.id}/${worker.target.id}: ${verdict.summary}`);
-      worker.lastAudioDecisionVerdict = verdict;
-      worker.lastAudioDecisionSpeechSamples = speechOnlySamples;
+      if (isGeminiDecisionSource(verdict.result.source)) {
+        worker.lastAudioDecisionVerdict = verdict;
+        worker.lastAudioDecisionSpeechSamples = speechOnlySamples;
+      }
 
       if (worker.isFollowUpCapture && verdict.shouldReject) {
         const remaining = worker.captureDeadlineAt - Date.now();
@@ -4629,7 +4634,11 @@ export class XiaoaiKwsMonitor {
           const cached = captureMeta.audioDecisionVerdict;
           const speechLen = captureMeta.speechOnlySamples ?? audioForAsr.length;
           const cachedLen = captureMeta.audioDecisionSpeechSamples ?? 0;
-          if (cached && Math.abs(speechLen - cachedLen) <= msToSamples(350)) {
+          if (
+            cached
+            && isGeminiDecisionSource(cached.result.source)
+            && Math.abs(speechLen - cachedLen) <= msToSamples(350)
+          ) {
             cachedFollowUpVerdict = cached;
           } else {
             const recentTurns = (() => {
@@ -4742,6 +4751,13 @@ export class XiaoaiKwsMonitor {
           if (this.closed || worker.stopped) return;
           if (gateVerdict && !cachedFollowUpVerdict) {
             console.log(`[xiaoai-audio-decision] ${worker.channel.id}/${worker.target.id}: ${gateVerdict.summary}`);
+          }
+          if (gateVerdict?.shouldDismiss && !bypassCancel && cleanText.length <= 16) {
+            console.log(
+              `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: dismissed by audio decision (${JSON.stringify(cleanText)})`,
+            );
+            this.cancelSpeakerLed(worker, keyword, 'cancel', cleanText, false);
+            return;
           }
           if (gateVerdict?.shouldReject) {
             if (worker.mode === 'kws' && worker.kwsStream) {

@@ -1290,13 +1290,13 @@ export function resolveVoiceAudioDecisionMode(raw?: string): VoiceAudioDecisionM
 function defaultVoiceDecisionTimeoutMs(stage: VoiceAudioDecisionStage): number {
   switch (stage) {
     case 'endpoint_probe':
-      return 450;
+      return 850;
     case 'live_barge_in':
-      return 600;
-    case 'live_idle_gate':
-      return 650;
-    case 'followup_gate':
       return 900;
+    case 'live_idle_gate':
+      return 1_000;
+    case 'followup_gate':
+      return 1_400;
   }
 }
 
@@ -1370,7 +1370,7 @@ export async function evaluateVoiceTurnDecision(
         barge_in_stop: 'Explicit interruption, stop, pause, cancel, or correction directed at Friday (e.g., "停", "闭嘴", "别说了", "等等", "不是这个").',
         backchannel_or_noise: 'Cough, sigh, throat-clearing, laughter, ambient sound, or passive listening filler ("嗯", "哦", "哈哈") not intended to interrupt or trigger a new assistant turn.',
         talking_to_others_or_self: 'Talking to another person in the room (family/colleagues), phone call, reading TV/phone aloud, or unrelated self-muttering.',
-        exit_conversation: 'Dismissing or ending the voice conversation with Friday ("没事了", "退下", "好了", "不用了", "拜拜", "挂了").',
+        exit_conversation: 'Declining a follow-up offer, dismissing, or ending the voice conversation with Friday ("不需要", "不用了", "算了", "没事了", "退下", "退下吧", "好了", "拜拜", "挂了").',
       },
     },
   };

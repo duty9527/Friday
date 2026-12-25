@@ -874,3 +874,105 @@ test('XiaoaiKwsMonitor bypasses audio decision on continuous fastpath and runs f
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('XiaoaiKwsMonitor does not cache timed-out heuristic probe and dismisses follow-up on high-confidence exit_conversation', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-audio-dec-exit-'));
+  const streamOut = new PassThrough();
+  const utterances: string[] = [];
+  const cancels: Array<{ reason: string; text?: string }> = [];
+
+  const { gate, requests } = makeMockAudioGate((req) => {
+    if (req.stage === 'endpoint_probe') {
+      // Simulate endpoint_probe timeout -> heuristic fallback (must NOT be cached!)
+      return {
+        directedToAssistant: true,
+        directedProbability: 0.85,
+        speechIntent: 'unknown',
+        latencyMs: 850,
+        source: 'heuristic',
+        attempted: true,
+        fallbackReason: 'The operation was aborted due to timeout',
+      };
+    }
+    // Parallel followup_gate succeeds and detects exit_conversation from raw audio
+    return {
+      directedToAssistant: true,
+      directedProbability: 0.89,
+      directedConfidence: 0.91,
+      speechIntent: 'exit_conversation',
+      intentConfidence: 0.93,
+      latencyMs: 610,
+      source: GEMINI_DECISION_MODEL,
+      attempted: true,
+    };
+  }, 'active');
+
+  const spotter: XiaoaiKwsSpotter = {
+    createStream: () => ({}),
+    acceptWaveform: () => {},
+    isReady: () => false,
+    decode: () => {},
+    getResult: () => '',
+    reset: () => {},
+  };
+
+  const monitor = new XiaoaiKwsMonitor({
+    homeDir: home,
+    endSilenceMs: 900,
+    endpointProbeSilenceMs: 240,
+    audioDecisionGate: gate,
+    streamFactory: (): XiaoaiKwsStreamHandle => ({
+      stdout: streamOut,
+      kill: () => streamOut.end(),
+      onClose: (cb) => {
+        streamOut.once('close', () => cb(0));
+      },
+    }),
+    spotterFactory: () => spotter,
+    recognizerFactory: () => ({
+      // Simulate far-field ASR mishearing "不需要，退下吧" as "需要, 吹一下吧。"
+      transcribe: async () => '需要, 吹一下吧。',
+    }),
+    vadFactory: () => ({
+      isSpeech: (samples) => {
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) sumSq += samples[i]! * samples[i]!;
+        return Math.sqrt(sumSq / Math.max(1, samples.length)) >= 0.05;
+      },
+      reset: () => {},
+    }),
+    onUtterance: (ev) => {
+      utterances.push(ev.text);
+    },
+    onTranscribing: () => {},
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+    onCaptureCancel: (ev) => {
+      cancels.push({ reason: ev.reason, text: ev.text });
+    },
+  });
+
+  try {
+    const channel = makeDummyChannel();
+    monitor.sync([channel]);
+    await delay(40);
+
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
+    const speech200ms = encodePcm16(makeTone(0.25, 3200));
+    const silence100ms = encodePcm16(new Float32Array(1600));
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    for (let i = 0; i < 12; i++) {
+      streamOut.write(silence100ms);
+      await delay(5);
+    }
+
+    await until(() => cancels.length === 1);
+    assert.equal(requests.some((r) => r.stage === 'endpoint_probe'), true);
+    assert.equal(requests.some((r) => r.stage === 'followup_gate'), true);
+    assert.equal(cancels[0]!.reason, 'cancel');
+    assert.equal(utterances.length, 0);
+  } finally {
+    monitor.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
