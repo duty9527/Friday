@@ -181,10 +181,14 @@ export class HarnessStore {
     return Boolean(row);
   }
 
-  releaseExpiredInboxLeases(now = Date.now()): number {
-    const res = this.db
-      .prepare("UPDATE inbox_events SET status='pending', lease_until=NULL, updated_at=? WHERE status='processing'")
-      .run(now);
+  releaseExpiredInboxLeases(now = Date.now(), options?: { forceAll?: boolean }): number {
+    const res = options?.forceAll
+      ? this.db
+          .prepare("UPDATE inbox_events SET status='pending', lease_until=NULL, updated_at=? WHERE status='processing'")
+          .run(now)
+      : this.db
+          .prepare("UPDATE inbox_events SET status='pending', lease_until=NULL, updated_at=? WHERE status='processing' AND (lease_until IS NULL OR lease_until <= ?)")
+          .run(now, now);
     return Number(res.changes ?? 0);
   }
 

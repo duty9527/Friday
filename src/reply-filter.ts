@@ -43,7 +43,7 @@ export function sanitizePublicReply(
   }
   out = out
     .replace(/[（(]\s*[）)]/g, '')
-    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/(?<=[^\s])[ \t]{2,}/g, ' ')
     .replace(/[ \t]+([，。；：！？,.;:!?])/g, '$1');
   return out;
 }
@@ -220,7 +220,7 @@ export function enforceChannelReplyHygiene(
     }
 
     return s
-      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/(?<=[^\s])[ \t]{2,}/g, ' ')
       .replace(/[ \t]+([，。；：！？,.;:!?])/g, '$1')
       .replace(/[ \t]+\n/g, '\n');
   });
@@ -229,14 +229,30 @@ export function enforceChannelReplyHygiene(
   return out;
 }
 
-const UNBACKED_PROMISE_RE = /(?:已经?|正在|这就|马上|立刻)(?:帮你|替你|为你)?(?:派发|下发|安排|交给|转给|拉起)(?:了)?(?:后台|子\s*AI|Worker)|(?:后台|任务)(?:已经?|正在)(?:下发|派发|启动|执行|排查|跑起来)/;
+const UNBACKED_DISPATCH_CLAIM_RE = /(?:已经?|正在|这就|马上|立刻)(?:帮你|替你|为你)?(?:派发|下发|安排|交给|转给|拉起)(?:了)?(?:后台|子\s*AI|Worker)|(?:后台|任务)(?:已经?|正在)(?:下发|派发|启动|拉起)/;
+const UNBACKED_RUNNING_STATE_RE = /(?:后台|任务)(?:已经?|正在)(?:执行|排查|跑起来)/;
+
+export interface UnbackedWorkPromiseOptions {
+  hasActiveWork?: boolean;
+  inspectedWork?: boolean;
+}
 
 /**
  * Deterministic detector (T-08) for hallucinated background-work promises when
  * Router produced a reply without invoking any work-dispatch or plugin tool.
+ * Avoids false positives on truthful status checks when work is actually active
+ * or when `inspect_work` ran in the same turn.
  */
-export function detectUnbackedWorkPromise(text: string): { matched: boolean; phrase?: string } {
+export function detectUnbackedWorkPromise(
+  text: string,
+  options?: UnbackedWorkPromiseOptions,
+): { matched: boolean; phrase?: string } {
   if (!text) return { matched: false };
-  const m = UNBACKED_PROMISE_RE.exec(text);
-  return m ? { matched: true, phrase: m[0] } : { matched: false };
+  const dispatchMatch = UNBACKED_DISPATCH_CLAIM_RE.exec(text);
+  if (dispatchMatch) return { matched: true, phrase: dispatchMatch[0] };
+  if (!options?.hasActiveWork && !options?.inspectedWork) {
+    const runningMatch = UNBACKED_RUNNING_STATE_RE.exec(text);
+    if (runningMatch) return { matched: true, phrase: runningMatch[0] };
+  }
+  return { matched: false };
 }

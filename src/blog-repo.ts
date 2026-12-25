@@ -716,8 +716,9 @@ export interface BlogPublishAuditResult {
 }
 
 const BLOG_SECRET_PATTERNS: Array<{ label: string; re: RegExp }> = [
-  { label: 'API Key / Token', re: /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/ },
+  { label: 'API Key / Token', re: /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|bot\d+:[A-Za-z0-9_-]{12,})\b/ },
   { label: 'Bearer 凭证', re: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}\b/i },
+  { label: '内联敏感凭证赋值', re: /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|password|passwd|cookie|secret)\s*[:=]\s*["']?[^\s"',;]{6,}/i },
   { label: '私钥块', re: /-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----/ },
   { label: '中国大陆手机号', re: /(?<!\d)1[3-9]\d{9}(?!\d)/ },
   { label: '私有局域网 IP', re: /\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b/ },
@@ -726,6 +727,79 @@ const BLOG_SECRET_PATTERNS: Array<{ label: string; re: RegExp }> = [
 
 const BLOG_EMAIL_RE = /\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
 const PUBLIC_BLOG_EMAIL_ALLOW = /^(?:friday@lyvis\.ai|.*@example\.(?:com|org|net))$/i;
+
+function maskEmailAddress(email: string): string {
+  const at = email.indexOf('@');
+  if (at <= 0) return '[已脱敏]';
+  return `${email.slice(0, 1)}***@${email.slice(at + 1)}`;
+}
+
+/**
+ * Redacts secrets, phone numbers, personal emails, private LAN IPs, and personal home paths
+ * from text destined for public blog process traces.
+ */
+export function redactBlogSensitiveText(text: string): string {
+  if (!text) return text;
+  let out = text;
+  for (const rule of BLOG_SECRET_PATTERNS) {
+    const flags = rule.re.flags.includes('g') ? rule.re.flags : `${rule.re.flags}g`;
+    out = out.replace(new RegExp(rule.re.source, flags), '[已脱敏]');
+  }
+  out = out.replace(BLOG_EMAIL_RE, email => (PUBLIC_BLOG_EMAIL_ALLOW.test(email) ? email : '[已脱敏]'));
+  return out;
+}
+
+/**
+ * Sanitizes a public `BlogProcessTrace` so earlier draft/roundtable/discussion thinking
+ * or summaries never leak raw sensitive values into the public git repository.
+ */
+export function sanitizeBlogProcessTrace<T extends Omit<BlogProcessTrace, 'slug'>>(trace: T): T {
+  const sanitizeStr = (val: string | undefined): string | undefined =>
+    val === undefined ? undefined : redactBlogSensitiveText(val);
+  return {
+    ...trace,
+    title: redactBlogSensitiveText(trace.title),
+    ...(trace.roundtableReason !== undefined ? { roundtableReason: sanitizeStr(trace.roundtableReason) } : {}),
+    steps: trace.steps.map(step => {
+      const { thinking, ...rest } = step;
+      return {
+        ...rest,
+        title: redactBlogSensitiveText(rest.title),
+        ...(step.stage !== 'privacy_revision' && thinking !== undefined ? { thinking: redactBlogSensitiveText(thinking) } : {}),
+        ...(rest.summary !== undefined ? { summary: sanitizeStr(rest.summary) } : {}),
+        ...(rest.userPromptPreview !== undefined ? { userPromptPreview: sanitizeStr(rest.userPromptPreview) } : {}),
+        ...(rest.queries ? { queries: rest.queries.map(q => redactBlogSensitiveText(q)) } : {}),
+        ...(rest.decision
+          ? {
+              decision: {
+                ...rest.decision,
+                ...(rest.decision.reason !== undefined ? { reason: sanitizeStr(rest.decision.reason) } : {}),
+              },
+            }
+          : {}),
+        ...(rest.sources
+          ? {
+              sources: rest.sources.map(src => ({
+                ...src,
+                title: redactBlogSensitiveText(src.title),
+              })),
+            }
+          : {}),
+        ...(rest.review
+          ? {
+              review: {
+                summary: redactBlogSensitiveText(rest.review.summary),
+                blindSpots: rest.review.blindSpots.map(s => redactBlogSensitiveText(s)),
+                counterArguments: rest.review.counterArguments.map(s => redactBlogSensitiveText(s)),
+                concreteAdditions: rest.review.concreteAdditions.map(s => redactBlogSensitiveText(s)),
+                factualChecks: rest.review.factualChecks.map(s => redactBlogSensitiveText(s)),
+              },
+            }
+          : {}),
+      };
+    }),
+  };
+}
 
 function normalizeComparableUrl(raw: string): string {
   return raw.trim().replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
@@ -756,7 +830,7 @@ export function auditBlogPostForPublish(input: {
   for (const m of combined.matchAll(BLOG_EMAIL_RE)) {
     const email = m[1]!;
     if (!PUBLIC_BLOG_EMAIL_ALLOW.test(email)) {
-      violations.push(`检测到禁止公开发布的个人邮箱地址：${email}`);
+      violations.push(`检测到禁止公开发布的个人邮箱地址：${maskEmailAddress(email)}`);
       categories.push('个人邮箱地址');
       break;
     }
@@ -808,9 +882,23 @@ export async function writeCommitAndPushPost(
       audit.violations,
     );
   }
-  const safeInput = audit.strippedUrls.length
-    ? { ...input, content: audit.sanitizedContent }
-    : input;
+  const sanitizedTrace = input.processTrace ? sanitizeBlogProcessTrace(input.processTrace) : undefined;
+  if (sanitizedTrace) {
+    const traceAudit = auditBlogPostForPublish({
+      title: '',
+      content: JSON.stringify(sanitizedTrace),
+    });
+    if (!traceAudit.passed) {
+      throw new BlogPublishGuardError(
+        `博客过程轨迹隐私红线拦截：${traceAudit.violations.join('；')}`,
+        traceAudit.violations,
+      );
+    }
+  }
+  const safeInput = {
+    ...(audit.strippedUrls.length ? { ...input, content: audit.sanitizedContent } : input),
+    ...(sanitizedTrace ? { processTrace: sanitizedTrace } : {}),
+  };
 
   await syncBlogRepo(config, signal);
 
@@ -839,12 +927,12 @@ export async function writeCommitAndPushPost(
 
   const pathsToAdd = [relativePath];
   let traceRelativePath: string | undefined;
-  if (input.processTrace) {
+  if (safeInput.processTrace) {
     traceRelativePath = `src/content/blog-traces/${slug}.json`;
     const traceAbsPath = join(config.repoDir, traceRelativePath);
     await mkdir(dirname(traceAbsPath), { recursive: true });
     const fullTrace: BlogProcessTrace = {
-      ...input.processTrace,
+      ...safeInput.processTrace,
       slug,
     };
     await writeFile(traceAbsPath, `${JSON.stringify(fullTrace, null, 2)}\n`, 'utf8');

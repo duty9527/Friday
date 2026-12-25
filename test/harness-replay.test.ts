@@ -7,16 +7,27 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   buildRuleBasedSegmentHandoff,
+  compactHostEventText,
   transformAgentContextMessages,
   type AgentFactory,
 } from '../src/agent.js';
+import { formatAgyWorkerPrompt } from '../src/agent/agy-runtime.js';
 import { Coordinator } from '../src/coordinator.js';
 import { shouldSkipTrivialChatBatch } from '../src/distiller.js';
 import { evaluateBackgroundBudget, resetBackgroundBudgetNoticeCache } from '../src/orchestrator/budget-guard.js';
 import { runPreDeliveryMachineCheck } from '../src/orchestrator/delivery-check.js';
-import { assessHighRiskBashCommand, computeApprovalBinding, verifyApprovalBinding } from '../src/orchestrator/safety-guard.js';
+import {
+  assessHighRiskBashCommand,
+  computeApprovalBinding,
+  isBossApprovalGranted,
+  verifyApprovalBinding,
+} from '../src/orchestrator/safety-guard.js';
 import { mineRecurringWorkflowCandidates } from '../src/orchestrator/workflow-miner.js';
 import { Store } from '../src/store.js';
+
+async function makeTempDir(prefix: string) {
+  return mkdtemp(join(await realpath(tmpdir()), prefix));
+}
 
 async function until(predicate: () => boolean | Promise<boolean>, attempts = 400) {
   for (let i = 0; i < attempts; i++) {
@@ -419,12 +430,55 @@ test('Shadow Replay 6: Outbox L0/L1/L2 gating, background budget breaker, high-r
   resetBackgroundBudgetNoticeCache();
   const store = new Store(home);
   try {
-    // 1. High-risk bash command deterministic guard + approval hash bypass
+    // 1. High-risk bash command deterministic guard (incl. multiline bypass) + approval semantics + agy verbatim injection
     assert.equal(assessHighRiskBashCommand('rm -rf /').blocked, true);
+    assert.equal(assessHighRiskBashCommand('rm --recursive --force /').blocked, true);
+    assert.equal(assessHighRiskBashCommand('cd /repo\ngit reset --hard').blocked, true);
+    assert.equal(assessHighRiskBashCommand('echo hi\nrm -rf /').blocked, true);
+    assert.equal(assessHighRiskBashCommand('git clean -df').blocked, true);
+    assert.equal(assessHighRiskBashCommand('git clean -d -f').blocked, true);
     assert.equal(assessHighRiskBashCommand('git reset --hard HEAD~1').blocked, true);
     assert.equal(assessHighRiskBashCommand('git push origin main --force').blocked, true);
     assert.equal(assessHighRiskBashCommand('DROP TABLE memories;').blocked, true);
     assert.equal(assessHighRiskBashCommand('npm test').blocked, false);
+
+    assert.equal(isBossApprovalGranted(['取消操作']), false);
+    assert.equal(isBossApprovalGranted(['不要执行']), false);
+    assert.equal(isBossApprovalGranted(['同意取消']), false);
+    assert.equal(isBossApprovalGranted(['先别删，换个方案']), false);
+    assert.equal(isBossApprovalGranted(['']), false);
+    assert.equal(isBossApprovalGranted(['批准执行']), true);
+    assert.equal(isBossApprovalGranted(['同意']), true);
+    assert.equal(isBossApprovalGranted(['ok']), true);
+
+    const driftFile = join(home, 'cmd-target.txt');
+    await writeFile(driftFile, 'v1', 'utf8');
+    const cmdWithFileBinding = computeApprovalBinding({
+      scope: 'high_risk_command',
+      cwd: home,
+      command: 'git reset --hard HEAD~1',
+      targetPaths: ['cmd-target.txt'],
+    });
+    assert.ok(cmdWithFileBinding.fileSnapshotHash, 'computeApprovalBinding must auto-populate fileSnapshotHash');
+    assert.equal(verifyApprovalBinding(cmdWithFileBinding, home).intact, true);
+    await writeFile(driftFile, 'v2', 'utf8');
+    assert.equal(verifyApprovalBinding(cmdWithFileBinding, home).intact, false);
+
+    const agyPrompt = formatAgyWorkerPrompt(JSON.stringify({
+      kind: 'TASK',
+      prompt: '优化超时处理',
+      cwd: home,
+      userVerbatim: {
+        originalText: '严禁修改 auth-api.ts 接口',
+        recentUserTurns: [{ seq: 2, text: '不要改 legacy.ts' }],
+      },
+      compiledContext: {
+        activeConstraints: ['仅限 src/ 目录'],
+      },
+    }), { isFirstTurn: true, cwd: home, profile: 'coding' });
+    assert.ok(agyPrompt.includes('严禁修改 auth-api.ts 接口'));
+    assert.ok(agyPrompt.includes('不要改 legacy.ts'));
+    assert.ok(agyPrompt.includes('仅限 src/ 目录'));
 
     const binding = computeApprovalBinding({ scope: 'high_risk_command', command: 'git reset --hard HEAD~1' });
     assert.equal(
@@ -463,6 +517,39 @@ test('Shadow Replay 6: Outbox L0/L1/L2 gating, background budget breaker, high-r
     }));
     const withHandoff = transformAgentContextMessages(longHistory, 'router', { segmentHandoff: handoff });
     assert.ok(JSON.stringify(withHandoff[0]).includes('SEGMENT_HANDOFF'), 'segment handoff is pinned at head after pruning');
+    assert.equal(withHandoff[0]?.role, 'user');
+    assert.notEqual(withHandoff[1]?.role, 'user', 'handoff must merge into head user turn instead of producing consecutive user messages');
+    // Unpruned short history must NOT receive stale segmentHandoff
+    const shortHistory = longHistory.slice(-4);
+    const shortOut = transformAgentContextMessages(shortHistory, 'router', { segmentHandoff: handoff });
+    assert.equal(JSON.stringify(shortOut).includes('SEGMENT_HANDOFF'), false);
+    // Calling transformAgentContextMessages again on already-handoff-tagged history must not duplicate it
+    const dedupCheck = transformAgentContextMessages([withHandoff[0]!, ...longHistory], 'router', { segmentHandoff: handoff });
+    assert.equal((JSON.stringify(dedupCheck).match(/\[SEGMENT_HANDOFF\]/g) ?? []).length, 1);
+
+    // compactHostEventText compacts WORKER_REPORTS_BATCH & HOST_CORRECTION historical envelopes
+    const compactedBatch = compactHostEventText(
+      `HOST_EVENT\n${JSON.stringify({
+        kind: 'WORKER_REPORTS_BATCH',
+        workingLedger: { matters: ['big'] },
+        reports: [{ taskId: 't1', report: 'X'.repeat(500), qualityGate: { score: 2 }, machineCheck: { passed: true }, verifierResult: { verified: true } }],
+      })}`,
+      true,
+    );
+    const batchObj = JSON.parse(compactedBatch.slice('HOST_EVENT\n'.length)) as { workingLedger?: unknown; reports: Array<Record<string, unknown>> };
+    assert.equal(batchObj.workingLedger, undefined);
+    assert.equal(batchObj.reports[0]!.qualityGate, undefined);
+    assert.equal(batchObj.reports[0]!.machineCheck, undefined);
+    assert.equal(batchObj.reports[0]!.verifierResult, undefined);
+    assert.ok(String(batchObj.reports[0]!.report).length <= 300);
+
+    const compactedCorrection = compactHostEventText(
+      `HOST_EVENT\n${JSON.stringify({ kind: 'HOST_CORRECTION', blockedReplyPreview: 'fake promise', workingLedger: {} })}`,
+      true,
+    );
+    const corrObj = JSON.parse(compactedCorrection.slice('HOST_EVENT\n'.length)) as Record<string, unknown>;
+    assert.equal(corrObj.blockedReplyPreview, undefined);
+    assert.equal(corrObj.workingLedger, undefined);
 
     // 4. Outbox L1 tier prevents external IM push end-to-end via ImGateway while L2 pushes normally
     const pushedPayloads: string[] = [];
@@ -566,8 +653,228 @@ test('Shadow Replay 6: Outbox L0/L1/L2 gating, background budget breaker, high-r
     assert.equal(store.harness.listWorkflowCandidates({ status: 'pending', now }).length, 0);
     store.harness.setWorkflowCandidateStatus(mined[0]!.id, 'dismissed', { now });
     assert.equal(mineRecurringWorkflowCandidates(store, now + 90_000_000).length, 0, 'dismissed candidate stays permanently muted');
+
+    // Enabled timer with empty/punctuation-only normalized text must NOT suppress mining
+    store.saveTimer({
+      id: 'timer-empty-norm',
+      name: '123',
+      instruction: '！。',
+      intervalMs: 60_000,
+      enabled: true,
+      nextRunAt: now + 60_000,
+      createdAt: now,
+      missedRuns: 0,
+    });
+    store.conversation.create({ id: 'wf-3', role: 'user', sessionId: 'sess-day-3', text: '请帮我整理本周服务器巡检指标', status: 'completed', paths: [], mode: 'real', at: now - 7200_000 });
+    store.conversation.create({ id: 'wf-4', role: 'user', sessionId: 'sess-day-4', text: '请帮我整理本周服务器巡检指标', status: 'completed', paths: [], mode: 'real', at: now - 1800_000 });
+    assert.ok(mineRecurringWorkflowCandidates(store, now).some(c => c.title.includes('服务器巡检')));
   } finally {
     store.close();
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('Regression: ASK_BOSS rejection never approves command, batch preserves followups & headless isolation, inbox recovery & handoff advance', async () => {
+  // Part A: ASK_BOSS rejection ("取消操作") MUST NOT grant command hash approval
+  const homeA = await makeTempDir('friday-reg-reject-');
+  const decisionPayloads: Array<Record<string, unknown>> = [];
+  let askRound = 0;
+  const factoryA: AgentFactory = {
+    mode: 'offline',
+    nativeTools: true,
+    async create(role, _id, tools) {
+      return {
+        close() {},
+        async prompt(text) {
+          const ev = JSON.parse(text) as Record<string, unknown>;
+          if (role === 'worker') {
+            if (ev.kind === 'BOSS_DECISION') {
+              decisionPayloads.push(ev);
+              return '已遵照拒绝指示，未执行高危命令。';
+            }
+            askRound++;
+            if (askRound === 1) {
+              return JSON.stringify({
+                kind: 'ASK_BOSS',
+                question: '是否执行 git reset --hard HEAD~1？',
+                options: ['批准执行', '取消操作'],
+                command: 'git reset --hard HEAD~1',
+              });
+            }
+            return 'done';
+          }
+          const call = async (name: string, args: unknown) =>
+            JSON.parse(await tools.find(t => t.name === name)!.execute(JSON.stringify(args)));
+          if (ev.kind === 'CHAT') {
+            const msgText = String((ev.message as { text?: string })?.text ?? '');
+            if (msgText.includes('重置')) {
+              await call('start_work', { instruction: '检查 git 重置', cwd: homeA });
+              return '已派发任务。';
+            }
+            const t = coordA.store.list()[0]!;
+            await call('continue_work', { taskId: t.id, instruction: msgText });
+            return '已转达你的决定。';
+          }
+          if (ev.kind === 'WORKER_QUESTION') return `请示：${String(ev.question)}`;
+          if (ev.kind === 'WORKER_REPORT') return String(ev.report);
+          return 'ok';
+        },
+      };
+    },
+  };
+  const coordA = new Coordinator(homeA, factoryA, { skipExecutor: true });
+  try {
+    await coordA.ready();
+    coordA.chat('reg-ask-1', '帮我看看 git 重置');
+    await until(() => coordA.store.list().some(t => Boolean(t.pendingQuestion)));
+    coordA.chat('reg-ask-reject', '取消操作');
+    await until(() => coordA.store.list().some(t => t.status === 'completed'));
+    assert.equal(decisionPayloads.length, 1);
+    assert.equal(decisionPayloads[0]!.highRiskCommandApproved, false);
+  } finally {
+    await coordA.close();
+    await rm(homeA, { recursive: true, force: true });
+  }
+
+  // Part B: WORKER_REPORTS_BATCH keeps headless tasks separate, includes autoDispatchesRemaining + stagedAttachments,
+  // and preserves pending followups arriving during the coalesce window.
+  const homeB = await makeTempDir('friday-reg-batch-');
+  const seenBatch: Array<Record<string, unknown>> = [];
+  const seenSingle: Array<Record<string, unknown>> = [];
+  const factoryB: AgentFactory = {
+    mode: 'offline',
+    nativeTools: true,
+    async create(role, _id, tools) {
+      return {
+        close() {},
+        async prompt(text) {
+          const ev = JSON.parse(text) as Record<string, unknown>;
+          if (role === 'worker') {
+            return `完成 ${String(ev.prompt)}`;
+          }
+          const call = async (name: string, args: unknown) =>
+            JSON.parse(await tools.find(t => t.name === name)!.execute(JSON.stringify(args)));
+          if (ev.kind === 'NEW_TASK') {
+            await call('dispatch_worker', {});
+            return 'dispatched';
+          }
+          if (ev.kind === 'CHAT') {
+            await call('start_work', { instruction: '批处理A', cwd: homeB });
+            await call('start_work', { instruction: '批处理B', cwd: homeB });
+            return '已派出两项。';
+          }
+          if (ev.kind === 'WORKER_REPORTS_BATCH') {
+            seenBatch.push(ev);
+            return `合批结果：${String(ev.batchCount)}`;
+          }
+          if (ev.kind === 'WORKER_REPORT') {
+            seenSingle.push(ev);
+            return `单条结果：${String(ev.report)}`;
+          }
+          return 'ok';
+        },
+      };
+    },
+  };
+  const coordB = new Coordinator(homeB, factoryB, { skipExecutor: true, reportCoalesceMs: 120 });
+  try {
+    await coordB.ready();
+    // Submit a headless task (!originMessageId) + a chat batch
+    const headlessTask = await coordB.submit('headless-1', '后台巡检无源头', [], 60_000);
+    const chatMsg = coordB.chat('reg-batch-msg', '跑两项批处理');
+    await until(() => coordB.store.list().filter(t => t.status === 'completed').length >= 3);
+    await until(() => coordB.store.conversation.allMessages().some(m => m.replyTo === chatMsg.id && m.text.includes('合批结果：2')));
+    assert.equal(seenBatch.length, 1);
+    assert.equal(seenBatch[0]!.autoDispatchesRemaining, 2);
+    assert.equal((seenBatch[0]!.reports as Array<{ taskId: string }>).some(r => r.taskId === headlessTask.id), false);
+
+    // Verify segment handoff keeps advancing past 160 messages
+    for (let i = 0; i < 170; i++) {
+      coordB.store.conversation.create({
+        id: `seg-m-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        text: i % 2 === 0 ? `注意：不要修改 src/seg-${i}.ts` : `收到 ${i}`,
+        status: 'completed',
+        paths: [],
+        mode: 'offline',
+      });
+    }
+    const refreshFn = (coordB as unknown as { refreshSegmentHandoffIfNeeded: () => void }).refreshSegmentHandoffIfNeeded.bind(coordB);
+    refreshFn();
+    const h1 = coordB.store.harness.getSegmentHandoff();
+    assert.ok(h1 && h1.coveredUpToSeq && h1.coveredCount > 0);
+    for (let i = 170; i < 200; i++) {
+      coordB.store.conversation.create({
+        id: `seg-m-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        text: i % 2 === 0 ? `务必保留 src/seg-${i}.ts` : `收到 ${i}`,
+        status: 'completed',
+        paths: [],
+        mode: 'offline',
+      });
+    }
+    refreshFn();
+    const h2 = coordB.store.harness.getSegmentHandoff();
+    assert.ok(h2 && (h2.coveredUpToSeq ?? 0) > (h1.coveredUpToSeq ?? 0), 'coveredUpToSeq must advance past 160 messages');
+    assert.ok((h2.segmentIndex ?? 0) > (h1.segmentIndex ?? 0));
+  } finally {
+    await coordB.close();
+    await rm(homeB, { recursive: true, force: true });
+  }
+
+  // Part C: Inbox lease semantics + poison-pill protection + Round-1 followup clearing task.report
+  const homeC = await makeTempDir('friday-reg-inbox-');
+  const seedStore = new Store(homeC);
+  seedStore.create({
+    id: 'task-poison-1',
+    requestId: 'req-poison-1',
+    fingerprint: 'fp-poison-1',
+    prompt: '毒丸报告任务',
+    status: 'running',
+    revision: 0,
+    files: [],
+    mode: 'offline',
+    createdAt: Date.now() - 5000,
+    limitMs: 600_000,
+    activeMs: 500,
+    report: '卡住的报告',
+  });
+  const poisonEv = seedStore.harness.enqueueInbox({
+    kind: 'WORKER_REPORT',
+    dedupKey: 'report:task-poison-1:0:1',
+    taskId: 'task-poison-1',
+    payload: { taskId: 'task-poison-1' },
+  }).event;
+  // Simulate 5 prior attempts (next claim will be attempt 6 -> poison pill trips pause)
+  for (let i = 0; i < 5; i++) {
+    seedStore.harness.claimPendingInbox('WORKER_REPORT', { limit: 10, now: 1000 + i * 200_000, leaseMs: 5_000 });
+  }
+  // Also verify unexpired lease stays processing unless forceAll=true
+  const liveLeaseEv = seedStore.harness.enqueueInbox({
+    kind: 'SYSTEM',
+    dedupKey: 'sys-lease-check',
+    payload: {},
+  }).event;
+  seedStore.harness.claimPendingInbox('SYSTEM', { limit: 5, now: Date.now(), leaseMs: 300_000 });
+  // Releases only the expired poisonEv lease; liveLeaseEv stays processing until forceAll=true in Store.recover()
+  assert.equal(seedStore.harness.releaseExpiredInboxLeases(Date.now()), 1);
+  assert.equal(seedStore.harness.listPendingInbox('WORKER_REPORT').find(e => e.id === poisonEv.id)?.status, 'pending');
+  assert.equal(seedStore.harness.listPendingInbox('SYSTEM').find(e => e.id === liveLeaseEv.id)?.status, 'processing');
+  seedStore.close();
+
+  const factoryC: AgentFactory = {
+    mode: 'offline',
+    nativeTools: false,
+    async create() { return { close() {}, async prompt() { return 'ok'; } }; },
+  };
+  const coordC = new Coordinator(homeC, factoryC, { skipExecutor: true });
+  try {
+    await coordC.ready();
+    assert.equal(coordC.store.get('task-poison-1').status, 'paused');
+    assert.equal(coordC.store.harness.listPendingInbox('WORKER_REPORT').some(e => e.id === poisonEv.id), false);
+    assert.equal(coordC.store.harness.listPendingInbox('SYSTEM').find(e => e.id === liveLeaseEv.id)?.status, 'pending');
+  } finally {
+    await coordC.close();
+    await rm(homeC, { recursive: true, force: true });
   }
 });

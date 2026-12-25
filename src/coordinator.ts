@@ -15,8 +15,8 @@ import {
 } from './agent.js';
 import { publicData } from './conversation.js';
 import { GEMINI_DECISION_MODEL, isGeminiDecisionSource } from './decision.js';
-import { runPreDeliveryMachineCheck, runReadonlyDeliveryVerifier } from './orchestrator/delivery-check.js';
-import { computeApprovalBinding, verifyApprovalBinding } from './orchestrator/safety-guard.js';
+import { captureOutboxMtimes, runPreDeliveryMachineCheck, runReadonlyDeliveryVerifier } from './orchestrator/delivery-check.js';
+import { computeApprovalBinding, isBossApprovalGranted, verifyApprovalBinding } from './orchestrator/safety-guard.js';
 import { Executor } from './executor.js';
 import { readSnapshot, snapshot, type InputFile } from './files.js';
 import { classifyBashCommandCs80Scene, notifyCs80Scene, type Cs80SceneId } from './cs80-scene.js';
@@ -638,8 +638,8 @@ export class Coordinator {
   }
 
   private recoverPendingInboxReports(): void {
-    const pending = this.store.harness.listPendingInbox('WORKER_REPORT', 20);
-    for (const item of pending) {
+    const claimed = this.store.harness.claimPendingInbox('WORKER_REPORT', { limit: 20 });
+    for (const item of claimed) {
       if (!item.taskId) {
         this.store.harness.settleInbox(item.id, 'failed');
         continue;
@@ -653,6 +653,11 @@ export class Coordinator {
       }
       if (!task.report || !['queued', 'running'].includes(task.status)) {
         this.store.harness.settleInbox(item.id, 'done');
+        continue;
+      }
+      if (item.attempts > 5) {
+        this.store.harness.settleInbox(item.id, 'failed');
+        this.store.transition(task.id, 'paused', '持久化汇报投递多次重试失败，已暂停避免循环崩溃。', task.report);
         continue;
       }
       const run: Run = {
@@ -670,8 +675,17 @@ export class Coordinator {
         inboxEventId: item.id,
       };
       this.runs.set(task.id, run);
-      this.activeWorkerSlots.add(task.id);
       this.launch(run, async () => {
+        try {
+          await this.acquireWorkerSlot(run);
+        } catch {
+          this.store.harness.requeueInbox(item.id);
+          return;
+        }
+        if (!this.valid(run)) {
+          this.store.harness.requeueInbox(item.id);
+          return;
+        }
         const current = this.store.get(task.id);
         const report = current.report ?? '';
         const machineCheck: MachineCheckResult = current.machineCheck ?? {
@@ -707,9 +721,31 @@ export class Coordinator {
         }
         if (outcome.failed) {
           this.finish(run, 'completed', undefined, report, report);
+          const settledTask = this.store.get(task.id);
+          if (this.subconscious.isDistillerEnabled() && current.originMessageId && !outcome.savedMemory && settledTask.status === 'completed') {
+            this.subconscious.enqueueTaskDistillation(settledTask.id);
+          }
+          return;
+        }
+        if (outcome.delivered === undefined) {
+          this.store.harness.settleInbox(item.id, 'done');
+          run.inboxEventId = undefined;
+          const updated = this.store.get(task.id);
+          if (report.trim() && !parseWorkerQuestion(report)) {
+            updated.partialReport = report;
+          }
+          delete updated.report;
+          this.store.save(updated);
+          run.deliveringReport = false;
+          run.resumed = true;
+          await this.work(run);
           return;
         }
         this.finish(run, 'completed', undefined, report, outcome.silentHandoff ? report : outcome.delivered);
+        const settledTask = this.store.get(task.id);
+        if (this.subconscious.isDistillerEnabled() && outcome.acceptedByRouter && current.originMessageId && !outcome.savedMemory && settledTask.status === 'completed') {
+          this.subconscious.enqueueTaskDistillation(settledTask.id);
+        }
       });
     }
   }
@@ -720,14 +756,17 @@ export class Coordinator {
       if (recent.length <= ROUTER_CONTEXT_KEEP_MAX + ROUTER_CONTEXT_PRUNE_STEP) return;
       const existing = this.store.harness.getSegmentHandoff();
       const targetCovered = Math.floor((recent.length - ROUTER_CONTEXT_KEEP_MAX) / ROUTER_CONTEXT_PRUNE_STEP) * ROUTER_CONTEXT_PRUNE_STEP;
-      if (targetCovered <= 0 || (existing && existing.coveredCount >= targetCovered)) return;
-      const dropped = recent.slice(0, targetCovered).map(m => ({ role: m.role, content: m.text }));
+      if (targetCovered <= 0) return;
+      const prevSeq = existing?.coveredUpToSeq ?? 0;
+      const newlyRolledOut = recent.slice(0, targetCovered).filter(m => m.seq > prevSeq);
+      if (newlyRolledOut.length < ROUTER_CONTEXT_PRUNE_STEP) return;
+      const dropped = newlyRolledOut.map(m => ({ role: m.role, content: m.text }));
       const summary = buildRuleBasedSegmentHandoff(dropped, existing?.summary);
       if (!summary.trim()) return;
       this.store.harness.saveSegmentHandoff({
         segmentIndex: (existing?.segmentIndex ?? 0) + 1,
-        coveredCount: targetCovered,
-        coveredUpToSeq: recent[targetCovered - 1]?.seq,
+        coveredCount: (existing?.coveredCount ?? 0) + newlyRolledOut.length,
+        coveredUpToSeq: newlyRolledOut.at(-1)!.seq,
         summary,
         keyPaths: [],
         activeDecisions: [],
@@ -1483,13 +1522,15 @@ export class Coordinator {
                 const executed = actions.some(a =>
                   ['new_work', 'followup', 'related_work', 'plugin', 'timer'].includes(a.kind) && a.status === 'accepted',
                 );
+                const inspectedWork = actions.some(a => a.kind === 'inspect' && a.status === 'accepted');
+                const hasActiveWork = knownWorks.some(t => t.status === 'queued' || t.status === 'running');
                 const channel = (context.deliveryOrigin ?? currentMessage.origin)?.channel ?? 'local';
                 const cleaned = this.publicText(rawReply, {
                   channel,
                   turnKind: dispatched ? 'dispatch' : 'chat',
                 });
                 const audit = !executed && !isMemberSpeaker
-                  ? detectUnbackedWorkPromise(cleaned)
+                  ? detectUnbackedWorkPromise(cleaned, { hasActiveWork, inspectedWork })
                   : { matched: false };
                 return { dispatched, executed, channel, cleaned, audit };
               };
@@ -2496,6 +2537,8 @@ export class Coordinator {
     };
 
     const followupTexts: string[] = priorFollowups.map(ev => ev.text.trim()).filter(Boolean);
+    const baselineStagedMtimes = await captureOutboxMtimes(this.home);
+    let reportRound = 0;
     const persistPartialReport = (candidate: string) => {
       if (candidate.trim() && !parseWorkerQuestion(candidate)) {
         const partialTask = this.store.get(task.id);
@@ -2572,25 +2615,14 @@ export class Coordinator {
           let yieldedToPendingFollowup = false;
           let preQuestionIds = new Set<string>();
           const approvalBinding = (asked.targetPaths?.length || asked.command || asked.recipient)
-            ? (() => {
-                const full = computeApprovalBinding({
-                  scope: asked.command ? 'high_risk_command' : asked.recipient ? 'external_delivery' : 'artifact_approval',
-                  cwd: task.cwd,
-                  targetPaths: asked.targetPaths,
-                  command: asked.command,
-                  recipient: asked.recipient,
-                  summary: asked.question.slice(0, 180),
-                });
-                if (asked.command && asked.targetPaths?.length) {
-                  full.fileSnapshotHash = computeApprovalBinding({
-                    scope: full.scope,
-                    cwd: task.cwd,
-                    targetPaths: asked.targetPaths,
-                    recipient: asked.recipient,
-                  }).targetHash;
-                }
-                return full;
-              })()
+            ? computeApprovalBinding({
+                scope: asked.command ? 'high_risk_command' : asked.recipient ? 'external_delivery' : 'artifact_approval',
+                cwd: task.cwd,
+                targetPaths: asked.targetPaths,
+                command: asked.command,
+                recipient: asked.recipient,
+                summary: asked.question.slice(0, 180),
+              })
             : undefined;
           const matterKey = task.cwd ? `cwd:${task.cwd}` : `task:${task.id}`;
           try {
@@ -2682,13 +2714,16 @@ export class Coordinator {
           const resumedTask = this.store.get(task.id);
           const storedBinding = resumedTask.pendingQuestion?.approvalBinding ?? approvalBinding;
           const bindingCheck = verifyApprovalBinding(storedBinding, task.cwd);
-          if (bindingCheck.intact && storedBinding?.commandHash) {
-            approvedCommandHashes.add(storedBinding.commandHash);
-          }
           const latestFollowups = this.store.events(task.id)
             .filter(ev => ev.state === 'pending' && !preQuestionIds.has(ev.id))
             .map(ev => ev.text.trim())
             .filter(Boolean);
+          const commandApproved = bindingCheck.intact
+            && Boolean(storedBinding?.commandHash)
+            && isBossApprovalGranted(latestFollowups);
+          if (commandApproved && storedBinding?.commandHash) {
+            approvedCommandHashes.add(storedBinding.commandHash);
+          }
           delete resumedTask.pendingQuestion;
           resumedTask.reason = '已收到老板拍板，继续推进';
           this.store.save(resumedTask);
@@ -2705,6 +2740,7 @@ export class Coordinator {
           input = {
             kind: 'BOSS_DECISION',
             question: asked.question,
+            ...(storedBinding?.commandHash ? { highRiskCommandApproved: commandApproved } : {}),
             ...(!bindingCheck.intact ? { bindingDriftWarning: bindingCheck.reason, originalTargetHash: storedBinding?.targetHash, currentTargetHash: bindingCheck.currentHash } : {}),
             ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}),
           };
@@ -2713,11 +2749,23 @@ export class Coordinator {
 
         run.deliveringReport = true;
         const taskOps = this.store.operations(task.id);
+        const currentTaskForCheck = this.store.get(task.id);
+        const excludeStagedNames = new Set<string>();
+        for (const other of this.store.list()) {
+          if (other.id === task.id) continue;
+          if (other.createdAt < currentTaskForCheck.createdAt - 60_000) continue;
+          for (const name of other.machineCheck?.stagedAttachments ?? []) {
+            excludeStagedNames.add(name);
+          }
+        }
         const { effectiveReport, check: machineCheck } = await runPreDeliveryMachineCheck({
           home: this.home,
-          task: this.store.get(task.id),
+          task: currentTaskForCheck,
           report,
           operations: taskOps,
+          baselineStagedMtimes,
+          excludeStagedNames,
+          hasConcurrentTasks: this.activeWorkerSlots.size > 1,
         });
         if (!this.valid(run)) return;
         report = effectiveReport;
@@ -2804,7 +2852,7 @@ export class Coordinator {
 
         const inboxEntry = this.store.harness.enqueueInbox({
           kind: 'WORKER_REPORT',
-          dedupKey: `report:${task.id}:${preEvalTask.revision}`,
+          dedupKey: `report:${task.id}:${preEvalTask.revision}:${++reportRound}`,
           taskId: task.id,
           payload: { taskId: task.id, originMessageId: task.originMessageId },
         });
@@ -2835,8 +2883,17 @@ export class Coordinator {
           return;
         }
         if (deliveryOutcome.delivered === undefined) {
+          if (run.inboxEventId) {
+            this.store.harness.settleInbox(run.inboxEventId, 'done');
+            run.inboxEventId = undefined;
+          }
           run.deliveringReport = false;
-          persistPartialReport(report);
+          const nextRoundTask = this.store.get(task.id);
+          if (report.trim() && !parseWorkerQuestion(report)) {
+            nextRoundTask.partialReport = report;
+          }
+          delete nextRoundTask.report;
+          this.store.save(nextRoundTask);
           const pendingAttachments = run.pendingFollowupAttachments?.splice(0) ?? [];
           input = { kind: 'FOLLOWUP', ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}) };
           continue;
@@ -2866,7 +2923,11 @@ export class Coordinator {
     inboxEventId?: string;
   }): Promise<{ delivered?: string; silentHandoff: boolean; acceptedByRouter: boolean; savedMemory: boolean; stopped?: boolean; failed?: boolean }> {
     const coalesceMs = this.resolveReportCoalesceMs();
-    if (coalesceMs <= 0 || this.closing) {
+    const timerId = input.task.timerId ?? parseTimerIdFromRequestId(input.task.requestId);
+    const linkedTimer = timerId ? this.store.listTimers().find(t => t.id === timerId) : undefined;
+    const isGoalTimer = Boolean(linkedTimer?.goalCondition && linkedTimer.enabled);
+    // Keep headless tasks (!originMessageId) and goal-driven timers on the dedicated single-report path.
+    if (coalesceMs <= 0 || this.closing || !input.task.originMessageId || isGoalTimer) {
       return this.deliverSingleWorkerReport(input);
     }
     const origin = input.run.deliveryOrigin ?? input.task.origin;
@@ -2905,26 +2966,70 @@ export class Coordinator {
     const live = items.filter(item => this.valid(item.run));
     for (const stale of items) {
       if (!this.valid(stale.run)) {
+        if (stale.inboxEventId) this.store.harness.requeueInbox(stale.inboxEventId);
         stale.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false, stopped: true });
       }
     }
     if (!live.length) return;
-    if (live.length === 1) {
-      const only = live[0]!;
+    const ready: typeof live = [];
+    for (const item of live) {
+      if (this.store.hasPending(item.task.id)) {
+        if (item.inboxEventId) this.store.harness.settleInbox(item.inboxEventId, 'done');
+        item.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false });
+      } else {
+        ready.push(item);
+      }
+    }
+    if (!ready.length) return;
+    if (ready.length === 1) {
+      const only = ready[0]!;
       only.resolve(await this.deliverSingleWorkerReport(only));
       return;
     }
 
     // Coalesce >=2 dense completions into a single Router turn (WORKER_REPORTS_BATCH) so Boss gets one unified summary.
-    const primary = live[0]!;
+    let activeReady = ready;
+    const primary = activeReady[0]!;
     try {
-      const batchResult = await this.serialRouter(primary.run, async () => {
+      const batchOutcome = await this.serialRouter(primary.run, async () => {
+        const stillReady: typeof activeReady = [];
+        const pendingMidWait: typeof activeReady = [];
+        for (const item of activeReady) {
+          if (this.store.hasPending(item.task.id)) pendingMidWait.push(item);
+          else stillReady.push(item);
+        }
+        activeReady = stillReady;
+        for (const pendingItem of pendingMidWait) {
+          if (pendingItem.inboxEventId) this.store.harness.settleInbox(pendingItem.inboxEventId, 'done');
+          pendingItem.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false });
+        }
+        if (stillReady.length === 0) {
+          return { mode: 'empty' as const };
+        }
+        if (stillReady.length === 1) {
+          return { mode: 'single' as const, item: stillReady[0]! };
+        }
+
+        const batchPrimary = stillReady[0]!;
         const imChannels = this.store.listImChannelViews()
           .filter(c => c.enabled)
           .map(({ id, platform, name, loginStatus, defaultTarget }) => ({ id, platform, name, loginStatus, defaultTarget }));
-        const rDeliveryOrigin = primary.run.deliveryOrigin ?? primary.task.origin;
+        const rDeliveryOrigin = batchPrimary.run.deliveryOrigin ?? batchPrimary.task.origin;
         const turnState = { dispatched: false, sentFile: false, savedMemory: false };
-        const reports = live.map(item => {
+        let autoDispatchesRemaining = 2;
+        const stagedAttachmentsSet = new Set<string>();
+        const reports = stillReady.map(item => {
+          const preReport = this.store.get(item.task.id);
+          preReport.report = item.report;
+          preReport.qualityGate = item.qualityGate;
+          preReport.machineCheck = item.machineCheck;
+          if (item.verifierResult) preReport.verifierResult = item.verifierResult;
+          this.store.save(preReport);
+          const chainKey = resolveReportChainKey(this.store, preReport);
+          autoDispatchesRemaining = Math.min(autoDispatchesRemaining, Math.max(0, 2 - this.reportAutoDispatches.get(chainKey)));
+          for (const staged of item.machineCheck.stagedAttachments ?? []) {
+            stagedAttachmentsSet.add(staged);
+          }
           const truncSuffix = `\n…[已截断，完整共${item.report.length}字，详情调 inspect_work]`;
           const preview = item.report.length > 600
             ? `${item.report.slice(0, Math.max(0, 600 - truncSuffix.length))}${truncSuffix}`
@@ -2939,13 +3044,16 @@ export class Coordinator {
             ...(item.verifierResult ? { verifierResult: item.verifierResult } : {}),
           };
         });
+        const stagedAttachments = [...stagedAttachmentsSet];
         const text = await this.prompt(
-          primary.run,
+          batchPrimary.run,
           this.router!,
           JSON.stringify({
             kind: 'WORKER_REPORTS_BATCH',
             batchCount: reports.length,
             reports,
+            autoDispatchesRemaining,
+            ...(stagedAttachments.length ? { stagedAttachments } : {}),
             deliveryChannel: rDeliveryOrigin?.channel ?? 'local',
             ...buildVoiceTurnHint(this.home, rDeliveryOrigin?.channel ?? 'local'),
             ...(imChannels.length ? { imChannels } : {}),
@@ -2958,38 +3066,109 @@ export class Coordinator {
             turnState.savedMemory = scope.reportTurnSavedMemory;
           },
         );
-        if (primary.run.replyId) {
-          for (const extra of live.slice(1)) {
-            this.store.conversation.link(primary.run.replyId, extra.task.id);
+        const hasPendingFlags = stillReady.map(item => this.store.hasPending(item.task.id));
+        const primaryHasPending = hasPendingFlags[0] ?? false;
+        const silent = turnState.dispatched && !turnState.sentFile;
+        if (batchPrimary.run.replyId) {
+          for (const extra of stillReady.slice(1)) {
+            this.store.conversation.link(batchPrimary.run.replyId, extra.task.id);
           }
-          if (turnState.dispatched && !turnState.sentFile) {
-            this.store.conversation.delete(primary.run.replyId);
-            primary.run.replyId = undefined;
+          if (silent) {
+            this.store.conversation.delete(batchPrimary.run.replyId);
+            batchPrimary.run.replyId = undefined;
+            this.notifyOutbound();
+          } else if (primaryHasPending) {
+            this.store.conversation.update(batchPrimary.run.replyId, {
+              text,
+              status: 'completed',
+              deliveryTier: 'L2',
+              ...(batchPrimary.run.deliveryOrigin ? { origin: batchPrimary.run.deliveryOrigin } : {}),
+              reason: '阶段回复：工作仍在继续，将处理新补充要求。',
+            });
+            batchPrimary.run.replyId = undefined;
             this.notifyOutbound();
           }
         }
         return {
+          mode: 'batch' as const,
+          items: stillReady,
+          hasPendingFlags,
           text,
-          silentHandoff: turnState.dispatched && !turnState.sentFile,
+          silentHandoff: silent,
           acceptedByRouter: !turnState.dispatched,
           savedMemory: turnState.savedMemory,
         };
       });
 
-      for (let i = 0; i < live.length; i++) {
-        const item = live[i]!;
+      if (batchOutcome.mode === 'empty') return;
+      if (batchOutcome.mode === 'single') {
+        batchOutcome.item.resolve(await this.deliverSingleWorkerReport(batchOutcome.item));
+        return;
+      }
+
+      for (let i = 0; i < batchOutcome.items.length; i++) {
+        const item = batchOutcome.items[i]!;
         if (item.inboxEventId) this.store.harness.settleInbox(item.inboxEventId, 'done');
-        item.run.acceptedByRouter = batchResult.acceptedByRouter;
+        if (batchOutcome.hasPendingFlags[i]) {
+          item.resolve({
+            delivered: undefined,
+            silentHandoff: false,
+            acceptedByRouter: false,
+            savedMemory: batchOutcome.savedMemory,
+          });
+          continue;
+        }
+        item.run.acceptedByRouter = batchOutcome.acceptedByRouter;
         item.resolve({
-          delivered: i === 0 ? batchResult.text : item.report,
-          silentHandoff: i === 0 ? batchResult.silentHandoff : true,
-          acceptedByRouter: batchResult.acceptedByRouter,
-          savedMemory: batchResult.savedMemory,
+          delivered: i === 0 ? batchOutcome.text : item.report,
+          silentHandoff: i === 0 ? batchOutcome.silentHandoff : true,
+          acceptedByRouter: batchOutcome.acceptedByRouter,
+          savedMemory: batchOutcome.savedMemory,
         });
       }
     } catch {
-      // Fallback: deliver individually if batched Router turn failed.
-      for (const item of live) {
+      if (this.closing) {
+        for (const item of activeReady) {
+          if (item.inboxEventId) this.store.harness.requeueInbox(item.inboxEventId);
+          item.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false, stopped: true });
+        }
+        return;
+      }
+      const activePrimary = activeReady[0];
+      if (activePrimary?.run.replyDeliveryAborted) {
+        if (activePrimary.run.replyId) {
+          this.store.conversation.update(activePrimary.run.replyId, {
+            status: 'interrupted',
+            reason: '已停止汇总播报；后台任务完整报告已保留。',
+          });
+          activePrimary.run.replyId = undefined;
+          this.notifyOutbound();
+        }
+        for (const item of activeReady) {
+          if (item.inboxEventId) this.store.harness.settleInbox(item.inboxEventId, 'done');
+          item.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false, stopped: true });
+        }
+        return;
+      }
+      if (activePrimary?.run.replyId) {
+        try {
+          const replyMsg = this.store.conversation.get(activePrimary.run.replyId);
+          if (!replyMsg.text.trim()) {
+            this.store.conversation.delete(activePrimary.run.replyId);
+          }
+        } catch {
+          // ignore already deleted reply
+        }
+        activePrimary.run.replyId = undefined;
+        this.notifyOutbound();
+      }
+      // Fallback: deliver individually only for live items if batched Router turn failed transiently.
+      for (const item of activeReady) {
+        if (!this.valid(item.run)) {
+          if (item.inboxEventId) this.store.harness.requeueInbox(item.inboxEventId);
+          item.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false, stopped: true });
+          continue;
+        }
         item.resolve(await this.deliverSingleWorkerReport(item));
       }
     }
@@ -3105,8 +3284,7 @@ export class Coordinator {
         return text;
       });
       if (inboxEventId) {
-        if (delivered === undefined) this.store.harness.requeueInbox(inboxEventId);
-        else this.store.harness.settleInbox(inboxEventId, 'done');
+        this.store.harness.settleInbox(inboxEventId, 'done');
       }
     } catch (reportErr) {
       if (!this.valid(run)) {

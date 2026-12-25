@@ -11,6 +11,8 @@ import { normalizeBashToolArgs } from '../src/agent/sdk-runtime.js';
 import {
   auditBlogPostForPublish,
   BlogPublishGuardError,
+  redactBlogSensitiveText,
+  sanitizeBlogProcessTrace,
   saveAgentBlogConfig,
   writeCommitAndPushPost,
   type AgentBlogConfig,
@@ -18,7 +20,7 @@ import {
 } from '../src/blog-repo.js';
 import { Coordinator } from '../src/coordinator.js';
 import type { AgentBlogController } from '../src/orchestrator/agent-blog.js';
-import { runPreDeliveryMachineCheck } from '../src/orchestrator/delivery-check.js';
+import { parseDeliveryVerifierOutput, runPreDeliveryMachineCheck } from '../src/orchestrator/delivery-check.js';
 import { BoundedCounterMap, type ChatRun } from '../src/orchestrator/chat-coalescer.js';
 import {
   createRouterTools,
@@ -30,6 +32,7 @@ import type { Run } from '../src/orchestrator/worker-runner.js';
 import {
   detectUnbackedWorkPromise,
   enforceChannelReplyHygiene,
+  sanitizePublicReply,
 } from '../src/reply-filter.js';
 import { Store, type Task } from '../src/store.js';
 import { sanitizeMemoryWriteFields } from '../src/store/memory-store.js';
@@ -80,6 +83,15 @@ test('T-01: enforceChannelReplyHygiene enforces WeChat tag whitelist/banlist, <=
   assert.equal(
     enforceChannelReplyHygiene('已安排去查了[旺柴]', { channel: 'wechat', turnKind: 'dispatch' }),
     '已安排去查了',
+  );
+  // Markdown leading indentation is preserved while mid-line multi-spaces still collapse
+  assert.equal(
+    enforceChannelReplyHygiene('- top\n  - nested  item\n    - deep', { channel: 'local', turnKind: 'chat' }),
+    '- top\n  - nested item\n    - deep',
+  );
+  assert.equal(
+    sanitizePublicReply('- top\n  - nested  item', []),
+    '- top\n  - nested item',
   );
   assert.equal(
     enforceChannelReplyHygiene('测试全部通过[庆祝]', { channel: 'wechat', turnKind: 'worker_event' }),
@@ -261,11 +273,18 @@ test('T-05: run_plugin enforces per-turn camera visual tuning cap (max 4 attempt
     assert.equal(fifth.maxAttempts, MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN);
     assert.equal(pluginExecCount, MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN);
 
-    // Non-visual status query still works even after visual tuning hits cap
+    // Non-visual status query and presets op=list still work even after visual tuning hits cap
     const statusRaw = await runPluginTool.execute(JSON.stringify({ plugin: 'camera', pluginAction: 'status' }), 'c-status');
     const statusParsed = JSON.parse(statusRaw) as { ok: boolean; capped?: boolean };
     assert.equal(statusParsed.ok, true);
-    assert.equal(pluginExecCount, MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN + 1);
+    const listPresetsRaw = await runPluginTool.execute(JSON.stringify({ plugin: 'camera', pluginAction: 'presets', args: { op: 'list' } }), 'c-plist');
+    assert.equal((JSON.parse(listPresetsRaw) as { ok: boolean }).ok, true);
+    // presets op=goto IS counted as a visual tuning attempt and must be capped at >4
+    const gotoPresetsRaw = await runPluginTool.execute(JSON.stringify({ plugin: 'camera', pluginAction: 'presets', args: { op: 'goto', presetToken: '1' } }), 'c-pgoto');
+    const gotoParsed = JSON.parse(gotoPresetsRaw) as { ok: boolean; capped?: boolean };
+    assert.equal(gotoParsed.ok, false);
+    assert.equal(gotoParsed.capped, true);
+    assert.equal(pluginExecCount, MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN + 2);
   } finally {
     store.close();
     await rm(home, { recursive: true, force: true });
@@ -439,6 +458,29 @@ test('T-07 & T-09: runPreDeliveryMachineCheck auto-discovers staged attachments 
     assert.equal(check.isFridayRepo, true);
     assert.ok(check.dirtyRepoNotice?.includes('Friday'), `Expected dirtyRepoNotice, got: ${check.dirtyRepoNotice}`);
     assert.ok(check.gitChangedFiles?.some(line => line.includes('index.ts')));
+
+    // Baseline isolation, exclude list, and concurrent auto-camera filtering
+    await writeFile(join(outboxDir, 'camera-snapshot-1.jpg'), 'JPG', 'utf8');
+    await writeFile(join(outboxDir, 'claimed-by-other.pdf'), 'PDF', 'utf8');
+    const baseline = new Map<string, number>([
+      ['old-notes.md', Date.now() + 10_000],
+      ['weekly-report.pdf', Date.now() + 10_000],
+    ]);
+    const { check: isolatedCheck } = await runPreDeliveryMachineCheck({
+      home,
+      task: makeTaskFixture({ prompt: '生成财务总结', mode: 'real', execution: 'native', cwd: repoDir }),
+      report: '已整理完成，无摄像头操作。',
+      operations: [],
+      baselineStagedMtimes: baseline,
+      excludeStagedNames: new Set(['claimed-by-other.pdf']),
+      hasConcurrentTasks: true,
+    });
+    assert.equal(isolatedCheck.stagedAttachments, undefined);
+
+    // Fail-closed verifier parser on non-JSON output
+    const invalidVer = parseDeliveryVerifierOutput('I think it looks fine probably');
+    assert.equal(invalidVer.verified, false);
+    assert.ok(invalidVer.gaps.length > 0);
   } finally {
     if (prevAttachmentEnv === undefined) delete process.env.FRIDAY_WECHAT_ATTACHMENT_DIR;
     else process.env.FRIDAY_WECHAT_ATTACHMENT_DIR = prevAttachmentEnv;
@@ -450,6 +492,11 @@ test('T-07 & T-09: runPreDeliveryMachineCheck auto-discovers staged attachments 
 test('T-08: detectUnbackedWorkPromise intercepts hallucinated dispatch, retries via HOST_CORRECTION, and falls back honestly if stubborn', async () => {
   assert.equal(detectUnbackedWorkPromise('已经帮你派发后台去查日志了，稍后同步你。').matched, true);
   assert.equal(detectUnbackedWorkPromise('今天天气不错，适合散步。').matched, false);
+  // Truthful status replies must NOT false-positive when active work exists or inspect_work ran
+  assert.equal(detectUnbackedWorkPromise('后台任务正在执行排查中，稍等。', { hasActiveWork: true }).matched, false);
+  assert.equal(detectUnbackedWorkPromise('后台任务正在排查中。', { inspectedWork: true }).matched, false);
+  assert.equal(detectUnbackedWorkPromise('后台任务正在排查中。').matched, true);
+  assert.equal(detectUnbackedWorkPromise('已经帮你下发后台了。', { hasActiveWork: true }).matched, true);
 
   // Scenario A: Attempt 1 hallucinates -> Coordinator sends HOST_CORRECTION -> Attempt 2 genuinely calls start_work
   const homeA = await makeTempDir('friday-t08-fix-');
@@ -587,8 +634,57 @@ test('T-11: blog privacy gate bounces leaky draft for natural rewrite first and 
   assert.ok(leaky.violations.some(v => v.includes('私有局域网 IP')));
   assert.ok(leaky.violations.some(v => v.includes('个人宿主机路径')));
   assert.ok(leaky.violations.some(v => v.includes('个人邮箱')));
+  assert.equal(leaky.violations.some(v => v.includes('boss@private-company.cn')), false, 'violations must mask raw emails');
+  assert.ok(leaky.violations.some(v => v.includes('b***@private-company.cn')));
   assert.ok(leaky.categories.includes('个人邮箱地址'));
   assert.equal(leaky.categories.some(c => c.includes('boss@private-company.cn')), false, 'categories must stay leak-free');
+
+  // Additional secret rules: Telegram bot token, fine-grained GitHub token, inline secret assignment
+  const extraSecrets = auditBlogPostForPublish({
+    title: '配置说明',
+    content: 'bot123456:ABCDEF1234567890 github_pat_1234567890abcdefghij password=myRealPassword1',
+  });
+  assert.equal(extraSecrets.passed, false);
+  assert.ok(extraSecrets.violations.some(v => v.includes('API Key / Token')));
+  assert.ok(extraSecrets.violations.some(v => v.includes('内联敏感凭证赋值')));
+
+  // redactBlogSensitiveText + sanitizeBlogProcessTrace redact prior thinking/reviews and drop privacy_revision.thinking
+  assert.equal(redactBlogSensitiveText('IP 192.168.1.196 email boss@private-company.cn'), 'IP [已脱敏] email [已脱敏]');
+  const cleanedTrace = sanitizeBlogProcessTrace({
+    version: 1,
+    title: '测试 192.168.1.196',
+    mode: 'autonomous',
+    collaborationMode: 'single',
+    roundtableRequested: false,
+    createdAt: '2026-12-25 18:00',
+    leadModel: { spec: 'openai/gpt-6.3-astra', name: 'Astra' },
+    collaborators: [],
+    researchEngines: [],
+    researchSourceCount: 0,
+    steps: [
+      {
+        stage: 'draft',
+        title: '初稿 /Users/duty/ai/Friday',
+        timestamp: '2026-12-25 18:00',
+        thinking: '包含 192.168.1.196 和 boss@private-company.cn 与 sk-abcdef1234567890abcd',
+        summary: '密码 password=secretValue123',
+      },
+      {
+        stage: 'privacy_revision',
+        title: '修订',
+        timestamp: '2026-12-25 18:01',
+        thinking: '这里绝不能出现 192.168.1.196',
+        summary: '已脱敏',
+      },
+    ],
+  });
+  const cleanedTraceJson = JSON.stringify(cleanedTrace);
+  assert.equal(cleanedTraceJson.includes('192.168.1.196'), false);
+  assert.equal(cleanedTraceJson.includes('/Users/duty/'), false);
+  assert.equal(cleanedTraceJson.includes('boss@private-company.cn'), false);
+  assert.equal(cleanedTraceJson.includes('sk-abcdef1234567890abcd'), false);
+  assert.equal(cleanedTraceJson.includes('secretValue123'), false);
+  assert.equal(cleanedTrace.steps.find(s => s.stage === 'privacy_revision')?.thinking, undefined);
 
   // Public allowlisted email + grounded URL pass; ungrounded external URL downgraded to plain text
   const clean = auditBlogPostForPublish({
@@ -635,6 +731,37 @@ test('T-11: blog privacy gate bounces leaky draft for natural rewrite first and 
     }),
     BlogPublishGuardError,
   );
+  // Hard fuse also blocks leaked values inside processTrace sources[].url before touching git/filesystem
+  await assert.rejects(
+    () => writeCommitAndPushPost(dummyConfig, {
+      title: 'Clean post',
+      description: 'Clean desc',
+      content: 'Clean public body.',
+      tags: ['test'],
+      mode: 'chat',
+      modelSpec: 'openai/gpt-4o',
+      modelName: 'GPT-4o',
+      processTrace: {
+        version: 1,
+        title: 'Clean',
+        mode: 'chat',
+        collaborationMode: 'single',
+        roundtableRequested: false,
+        createdAt: '2026-12-25 18:00',
+        leadModel: { spec: 'openai/gpt-4o', name: 'GPT-4o' },
+        collaborators: [],
+        researchEngines: [],
+        researchSourceCount: 1,
+        steps: [{
+          stage: 'research',
+          title: 'Research',
+          timestamp: '2026-12-25 18:00',
+          sources: [{ title: 'Internal', url: 'http://192.168.1.196/secret' }],
+        }],
+      },
+    }),
+    BlogPublishGuardError,
+  );
 
   // E2E Stage 1 + Stage 2 via AgentBlogController.writeAutonomous:
   // Seed a local bare blog repo
@@ -667,7 +794,7 @@ test('T-11: blog privacy gate bounces leaky draft for natural rewrite first and 
     const factoryOk: AgentFactory = {
       mode: 'offline',
       nativeTools: false,
-      async create(role, _id, tools) {
+      async create(role, _id, tools, options) {
         if (role !== 'blogger') return { close() {}, async prompt() { return 'ok'; } };
         return {
           close() {},
@@ -676,6 +803,11 @@ test('T-11: blog privacy gate bounces leaky draft for natural rewrite first and 
             seenStagesOk.push({ stage: payload.stage, privacyAuditViolations: payload.privacyAuditViolations });
             const submit = tools.find(t => t.name === 'submit_blog_post');
             if (payload.stage === 'draft' && submit) {
+              options?.onEvent?.({
+                kind: 'thinking',
+                text: '草稿思考中提到了 192.168.1.196 和 boss@private-company.cn 以及 /Users/duty/ai/Friday',
+                data: { final: true },
+              });
               await submit.execute(JSON.stringify({
                 title: '常驻智能体的安全边界',
                 slug: 'always-on-safety-boundary',
@@ -686,6 +818,11 @@ test('T-11: blog privacy gate bounces leaky draft for natural rewrite first and 
               return '{"submitted":true}';
             }
             if (payload.stage === 'synthesize' && submit && Array.isArray(payload.privacyAuditViolations)) {
+              options?.onEvent?.({
+                kind: 'thinking',
+                text: '正在移除 192.168.1.196 和 sk-abcdef1234567890abcd 以及 boss@private-company.cn',
+                data: { final: true },
+              });
               await submit.execute(JSON.stringify({
                 title: '常驻智能体的安全边界',
                 slug: 'always-on-safety-boundary',
@@ -722,8 +859,12 @@ test('T-11: blog privacy gate bounces leaky draft for natural rewrite first and 
       assert.ok(result.post.traceRelativePath);
       const traceRaw = await readFile(join(homeOk, 'duty-blog', result.post.traceRelativePath), 'utf8');
       const traceDoc = JSON.parse(traceRaw) as BlogProcessTrace;
-      assert.ok(traceDoc.steps.some(s => s.stage === 'privacy_revision'));
+      const revStep = traceDoc.steps.find(s => s.stage === 'privacy_revision');
+      assert.ok(revStep);
+      assert.equal(revStep.thinking, undefined, 'privacy_revision.thinking must never be published');
       assert.equal(traceRaw.includes('192.168.1.196'), false, 'trace JSON must never echo raw leaked IP');
+      assert.equal(traceRaw.includes('/Users/duty/'), false, 'trace JSON must never echo raw home path');
+      assert.equal(traceRaw.includes('sk-abcdef1234567890abcd'), false, 'trace JSON must never echo raw key');
       assert.equal(traceRaw.includes('boss@private-company.cn'), false, 'trace JSON must never echo raw leaked email');
     } finally {
       await coordOk.close();
@@ -818,6 +959,29 @@ test('T-12: sanitizeMemoryWriteFields and Store.saveMemory globally redact secre
     });
     assert.equal(distilledCard.topic, '夜间整理习惯');
     assert.deepEqual(distilledCard.tags, ['preference']);
+
+    // saveMemoryAsync must sanitize secrets & noise prefix BEFORE calling semantic.embed
+    const embeddedTexts: string[] = [];
+    store.attachSemanticEngine({
+      modelId: 'mock-embed-v1',
+      dim: 3,
+      isReady: () => true,
+      embed: async (t: string) => {
+        embeddedTexts.push(t);
+        return new Float32Array([1, 0, 0]);
+      },
+      embedBatch: async (items: string[]) => items.map(() => new Float32Array([1, 0, 0])),
+    });
+    await store.saveMemoryAsync({
+      topic: '任务经验：API 接入说明',
+      content: '密钥 sk-secret1234567890abcd 不可外泄',
+      tags: ['auto-consolidated', 'api'],
+      originKind: 'router',
+    });
+    assert.equal(embeddedTexts.length, 1);
+    assert.equal(embeddedTexts[0]!.includes('sk-secret1234567890abcd'), false, 'secrets must be redacted before embedding');
+    assert.equal(embeddedTexts[0]!.includes('任务经验'), false, 'noise prefixes must be stripped before embedding');
+    assert.equal(embeddedTexts[0]!.includes('auto-consolidated'), false, 'banned tags must be stripped before embedding');
   } finally {
     store.close();
     await rm(home, { recursive: true, force: true });

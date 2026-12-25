@@ -12,7 +12,8 @@ import { buildTaskDetail } from './mindmap/trace-parser.js';
 import { buildMindmapSnapshot } from './mindmap-flow.js';
 import { listPluginViews, runPlugin } from './plugin.js';
 import { integer, REQUEST_LIMIT, RESPONSE_LIMIT, socketPath, text, type Response } from './protocol.js';
-import type { ThinkingLevel, UsageCurrency, UsageGranularity } from './view.js';
+import type { UsagePrefsPatch } from './store.js';
+import type { ThinkingLevel, UsageCurrency, UsageGranularity, WorkflowCandidate } from './view.js';
 import type * as AmapGeoApi from '../plugins/_shared/amap-geo.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -135,7 +136,7 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
             });
           }
           case 'model-usage-prefs': {
-            const patch: { currency?: UsageCurrency; usdToCnyRate?: number } = {};
+            const patch: UsagePrefsPatch = {};
             if (command.currency !== undefined) {
               if (command.currency !== 'CNY' && command.currency !== 'USD') {
                 throw new Error('currency must be CNY or USD');
@@ -153,7 +154,57 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
               }
               patch.usdToCnyRate = command.usdToCnyRate;
             }
+            if (command.bgDailyBudgetUsd !== undefined) {
+              if (command.bgDailyBudgetUsd === null) {
+                patch.bgDailyBudgetUsd = null;
+              } else if (
+                typeof command.bgDailyBudgetUsd !== 'number'
+                || !Number.isFinite(command.bgDailyBudgetUsd)
+                || command.bgDailyBudgetUsd <= 0
+              ) {
+                throw new Error('bgDailyBudgetUsd must be a positive finite number or null');
+              } else {
+                patch.bgDailyBudgetUsd = command.bgDailyBudgetUsd;
+              }
+            }
+            if (command.bgReserveRatio !== undefined) {
+              if (command.bgReserveRatio === null) {
+                patch.bgReserveRatio = null;
+              } else if (
+                typeof command.bgReserveRatio !== 'number'
+                || !Number.isFinite(command.bgReserveRatio)
+                || command.bgReserveRatio < 0.05
+                || command.bgReserveRatio > 0.95
+              ) {
+                throw new Error('bgReserveRatio must be a finite number between 0.05 and 0.95, or null');
+              } else {
+                patch.bgReserveRatio = command.bgReserveRatio;
+              }
+            }
             return store.setUsagePrefs(patch);
+          }
+          case 'workflow-candidates': {
+            let status: WorkflowCandidate['status'] | undefined;
+            if (command.status !== undefined) {
+              if (
+                command.status !== 'pending'
+                && command.status !== 'accepted'
+                && command.status !== 'snoozed'
+                && command.status !== 'dismissed'
+              ) {
+                throw new Error('Invalid workflow candidate status');
+              }
+              status = command.status;
+            }
+            return { items: coordinator.listWorkflowCandidates(status) };
+          }
+          case 'workflow-candidate-respond': {
+            const id = text(command.id, 'id', 128);
+            const rawStatus = command.status;
+            if (rawStatus !== 'accepted' && rawStatus !== 'snoozed' && rawStatus !== 'dismissed') {
+              throw new Error('status must be accepted, snoozed, or dismissed');
+            }
+            return { candidate: coordinator.respondWorkflowCandidate(id, rawStatus) };
           }
           case 'mindmap-detail': {
             if (command.memoryId) return { content: store.getMemory(text(command.memoryId, 'memoryId', 128)).content };

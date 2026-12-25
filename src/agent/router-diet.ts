@@ -4,8 +4,10 @@ import type { Role } from './prompts.js';
 const ROUTER_TRANSIENT_EVENT_KINDS = new Set([
   'CHAT',
   'WORKER_REPORT',
+  'WORKER_REPORTS_BATCH',
   'WORKER_QUESTION',
   'WORKER_FAILED',
+  'HOST_CORRECTION',
 ]);
 
 export function compactHostEventText(text: string, isHistorical: boolean): string {
@@ -54,6 +56,11 @@ export function compactHostEventText(text: string, isHistorical: boolean): strin
           'autoDispatchesRemaining',
           'execution',
           'cwd',
+          'workingLedger',
+          'machineCheck',
+          'verifierResult',
+          'stagedAttachments',
+          'blockedReplyPreview',
         ]) {
           if (key in parsed) {
             delete parsed[key];
@@ -62,6 +69,20 @@ export function compactHostEventText(text: string, isHistorical: boolean): strin
         }
         if (typeof parsed.report === 'string' && parsed.report.length > 600) {
           parsed.report = `${parsed.report.slice(0, 599)}…`;
+          mutated = true;
+        }
+        if (parsed.kind === 'WORKER_REPORTS_BATCH' && Array.isArray(parsed.reports)) {
+          parsed.reports = parsed.reports.map(item => {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+            const rec = { ...(item as Record<string, unknown>) };
+            delete rec.qualityGate;
+            delete rec.machineCheck;
+            delete rec.verifierResult;
+            if (typeof rec.report === 'string' && rec.report.length > 300) {
+              rec.report = `${rec.report.slice(0, 299)}…`;
+            }
+            return rec;
+          });
           mutated = true;
         }
       }
@@ -555,15 +576,48 @@ export function transformAgentContextMessages<T extends { role?: string; content
     return message;
   });
 
-  if (role === 'router' && (options?.segmentHandoff?.trim() || (wasPruned && options?.autoRuleHandoff))) {
+  const hasSegmentHandoff = (msg: { content?: unknown }): boolean => {
+    if (typeof msg.content === 'string') return msg.content.includes('[SEGMENT_HANDOFF]');
+    if (Array.isArray(msg.content)) {
+      return msg.content.some(block =>
+        Boolean(
+          block
+          && typeof block === 'object'
+          && (block as { type?: unknown }).type === 'text'
+          && typeof (block as { text?: unknown }).text === 'string'
+          && (block as { text: string }).text.includes('[SEGMENT_HANDOFF]'),
+        ),
+      );
+    }
+    return false;
+  };
+
+  if (role === 'router' && wasPruned && (options?.segmentHandoff?.trim() || options?.autoRuleHandoff)) {
     const handoffText = options?.segmentHandoff?.trim()
       || buildRuleBasedSegmentHandoff(messages.slice(0, Math.max(0, messages.length - working.length)));
-    if (handoffText && !transformed.some(m => typeof m.content === 'string' && m.content.startsWith('[SEGMENT_HANDOFF]'))) {
+    if (handoffText && !transformed.some(hasSegmentHandoff)) {
+      const normalizedHandoff = handoffText.startsWith('[SEGMENT_HANDOFF]')
+        ? handoffText
+        : `[SEGMENT_HANDOFF]\n${handoffText}`;
       const systemEnd = transformed.findIndex(m => m.role !== 'system');
       const insertAt = systemEnd < 0 ? transformed.length : systemEnd;
+      const headMsg = transformed[insertAt];
+      if (headMsg && headMsg.role === 'user') {
+        const merged = typeof headMsg.content === 'string'
+          ? ({ ...headMsg, content: `${normalizedHandoff}\n\n${headMsg.content}` } as T)
+          : Array.isArray(headMsg.content)
+            ? ({ ...headMsg, content: [{ type: 'text', text: normalizedHandoff }, ...headMsg.content] } as T)
+            : ({ ...headMsg, content: [{ type: 'text', text: normalizedHandoff }] } as T);
+        return [
+          ...transformed.slice(0, insertAt),
+          merged,
+          ...transformed.slice(insertAt + 1),
+        ];
+      }
       const handoffMessage = {
         role: 'user',
-        content: [{ type: 'text', text: handoffText.startsWith('[SEGMENT_HANDOFF]') ? handoffText : `[SEGMENT_HANDOFF]\n${handoffText}` }],
+        content: [{ type: 'text', text: normalizedHandoff }],
+        timestamp: Date.now(),
       } as unknown as T;
       return [
         ...transformed.slice(0, insertAt),

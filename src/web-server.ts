@@ -656,6 +656,12 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
           case '/api/models': command = { command: 'model-hub' }; break;
           case '/api/blog-status': command = { command: 'blog-status' }; break;
           case '/api/geo-config': command = { command: 'geo-status' }; break;
+          case '/api/workflow-candidates':
+            command = {
+              command: 'workflow-candidates',
+              ...(search.get('status') ? { status: search.get('status') } : {}),
+            };
+            break;
           case '/api/usage': {
             let tzOffsetMin: number | undefined;
             if (search.has('tzOffsetMin')) {
@@ -751,6 +757,7 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
           '/api/blog-configure': 'blog-configure', '/api/blog-run': 'blog-run',
           '/api/geo-config': 'geo-configure', '/api/geo-probe': 'geo-probe',
           '/api/usage-prefs': 'model-usage-prefs',
+          '/api/workflow-candidate-respond': 'workflow-candidate-respond',
         };
         const command = Object.hasOwn(commands, url.pathname) ? commands[url.pathname] : undefined;
         if (!command) throw new HttpFailure(404, 'Unknown API endpoint');

@@ -91,7 +91,8 @@ export function mineRecurringWorkflowCandidates(
   const existingTimerNorms = new Set(
     store.listTimers()
       .filter(t => t.enabled)
-      .map(t => normalizePatternText(`${t.name} ${t.instruction}`)),
+      .map(t => normalizePatternText(`${t.name} ${t.instruction}`))
+      .filter(s => s.length >= 3),
   );
 
   const created: WorkflowCandidate[] = [];

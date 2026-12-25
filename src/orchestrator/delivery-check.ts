@@ -80,6 +80,35 @@ async function readGitWorkspaceSummary(cwd: string): Promise<{
   }
 }
 
+function resolveOutboxDir(home: string): string {
+  return resolve(resolveEnv('FRIDAY_WECHAT_ATTACHMENT_DIR', 'SUPER_AGENT_WECHAT_ATTACHMENT_DIR') || join(home, 'wechat-files'));
+}
+
+/**
+ * Captures current file mtimes in `wechat-files` right before a Worker starts so
+ * T-07 attachment discovery only picks up files newly created or modified during this run.
+ */
+export async function captureOutboxMtimes(home: string): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  const outboxDir = resolveOutboxDir(home);
+  if (!existsSync(outboxDir)) return out;
+  try {
+    const entries = await readdir(outboxDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      try {
+        const st = await stat(join(outboxDir, entry.name));
+        out.set(entry.name, st.mtimeMs);
+      } catch {
+        // ignore transient entry
+      }
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
 /**
  * Step 1 of two-step delivery verification (zero LLM tokens):
  * 1. Spills oversized reports (>65,536 chars) to disk with a structured head+tail
@@ -92,6 +121,9 @@ export async function runPreDeliveryMachineCheck(input: {
   task: Task;
   report: string;
   operations: Operation[];
+  baselineStagedMtimes?: ReadonlyMap<string, number>;
+  excludeStagedNames?: ReadonlySet<string>;
+  hasConcurrentTasks?: boolean;
 }): Promise<{ effectiveReport: string; check: MachineCheckResult }> {
   const { home, task, operations } = input;
   let effectiveReport = input.report;
@@ -167,24 +199,34 @@ export async function runPreDeliveryMachineCheck(input: {
 
   // T-07: Auto-discover files staged in wechat-files during this task's lifetime so Router never has to guess filenames.
   let stagedAttachments: string[] = [];
-  const outboxDir = resolve(resolveEnv('FRIDAY_WECHAT_ATTACHMENT_DIR', 'SUPER_AGENT_WECHAT_ATTACHMENT_DIR') || join(home, 'wechat-files'));
+  const outboxDir = resolveOutboxDir(home);
   if (existsSync(outboxDir)) {
     try {
       const entries = await readdir(outboxDir, { withFileTypes: true });
-      const recent: Array<{ name: string; mtimeMs: number }> = [];
+      const taskMentionsCamera = /(?:camera|snapshot|监控|摄像头|抓拍)/i.test(task.prompt);
+      const recent: Array<{ name: string; mtimeMs: number; mentioned: boolean }> = [];
       for (const entry of entries) {
         if (!entry.isFile() || entry.name.startsWith('.')) continue;
+        if (input.excludeStagedNames?.has(entry.name)) continue;
         try {
           const st = await stat(join(outboxDir, entry.name));
-          if (st.size > 0 && st.mtimeMs >= task.createdAt - 1_000) {
-            recent.push({ name: entry.name, mtimeMs: st.mtimeMs });
+          if (st.size <= 0) continue;
+          const baselineMtime = input.baselineStagedMtimes?.get(entry.name);
+          const isFresh = input.baselineStagedMtimes !== undefined
+            ? (baselineMtime === undefined || st.mtimeMs > baselineMtime)
+            : st.mtimeMs >= task.createdAt - 1_000;
+          if (!isFresh) continue;
+          const mentioned = effectiveReport.includes(entry.name);
+          if (input.hasConcurrentTasks && /^camera[-_]/i.test(entry.name) && !mentioned && !taskMentionsCamera) {
+            continue;
           }
+          recent.push({ name: entry.name, mtimeMs: st.mtimeMs, mentioned });
         } catch {
           // ignore transient entry
         }
       }
       stagedAttachments = recent
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .sort((a, b) => Number(b.mentioned) - Number(a.mentioned) || b.mtimeMs - a.mtimeMs)
         .slice(0, 8)
         .map(item => item.name);
     } catch {
@@ -272,8 +314,8 @@ export function parseDeliveryVerifierOutput(raw: string): DeliveryVerifierResult
     if (parsed) return parsed;
   }
   return {
-    verified: true,
-    gaps: [],
+    verified: false,
+    gaps: ['独立核验器输出格式异常，未能确认磁盘产物'],
     evidence: trimmed.slice(0, 400),
     checkedAt: Date.now(),
   };

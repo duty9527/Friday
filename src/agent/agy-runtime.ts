@@ -328,9 +328,35 @@ export function formatAgyWorkerPrompt(
     lines.push(`\n## 主任务\n${promptText}`);
   }
 
+  const userVerbatim = payload.userVerbatim && typeof payload.userVerbatim === 'object'
+    ? payload.userVerbatim as { originalText?: unknown; recentUserTurns?: unknown; note?: unknown }
+    : undefined;
+  if (userVerbatim && typeof userVerbatim.originalText === 'string' && userVerbatim.originalText.trim()) {
+    const verbatimParts = [`老板原话（最高优先级约束，即使主任务已转述也必须严格遵守）：\n${userVerbatim.originalText.trim()}`];
+    if (Array.isArray(userVerbatim.recentUserTurns) && userVerbatim.recentUserTurns.length > 0) {
+      const turnLines = userVerbatim.recentUserTurns
+        .filter((t): t is { text?: unknown } => Boolean(t && typeof t === 'object'))
+        .map(t => (typeof t.text === 'string' ? t.text.trim() : ''))
+        .filter(Boolean)
+        .map(t => `- ${t}`);
+      if (turnLines.length > 0) {
+        verbatimParts.push(`近期同会话老板补充原话：\n${turnLines.join('\n')}`);
+      }
+    }
+    lines.push(`\n## 老板原话约束 (userVerbatim)\n${verbatimParts.join('\n\n')}`);
+  }
+
   const compiled = payload.compiledContext && typeof payload.compiledContext === 'object'
     ? payload.compiledContext as Record<string, unknown>
     : undefined;
+  if (compiled && Array.isArray(compiled.activeConstraints) && compiled.activeConstraints.length > 0) {
+    const constraintLines = compiled.activeConstraints
+      .filter((c): c is string => typeof c === 'string' && Boolean(c.trim()))
+      .map(c => `- ${c.trim()}`);
+    if (constraintLines.length > 0) {
+      lines.push(`\n## 活跃事项已拍板约束 (activeConstraints)\n${constraintLines.join('\n')}`);
+    }
+  }
   if (compiled && typeof compiled.contextBrief === 'string' && compiled.contextBrief.trim()) {
     lines.push(`\n## 上下文摘要 (contextBrief)\n${compiled.contextBrief.trim()}`);
   }

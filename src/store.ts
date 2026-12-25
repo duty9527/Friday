@@ -562,7 +562,7 @@ export class Store {
   // --- Recovery & Lifecycle ---
   recover(): void {
     this.transaction(() => {
-      this.harness.releaseExpiredInboxLeases();
+      this.harness.releaseExpiredInboxLeases(Date.now(), { forceAll: true });
       this.tasks.recoverTasks();
       this.conversation.recover();
       this.usage.backfillFromJournalIfNeeded();

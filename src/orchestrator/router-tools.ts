@@ -1377,8 +1377,15 @@ export function createRouterTools(
       }
       const turn = host.getTurn();
       const normalizedSubAction = subAction.trim().toLowerCase();
+      const presetOp = normalizedSubAction === 'presets'
+        ? String(pluginArgs.op ?? pluginArgs.action ?? 'list').trim().toLowerCase()
+        : '';
+      const isCameraVisualAttempt = pluginName === 'camera' && (
+        CAMERA_VISUAL_TUNING_ACTIONS.has(normalizedSubAction)
+        || (normalizedSubAction === 'presets' && presetOp !== 'list')
+      );
       // Deterministic per-turn camera visual tuning / PTZ cap (T-05).
-      if (pluginName === 'camera' && CAMERA_VISUAL_TUNING_ACTIONS.has(normalizedSubAction) && turn) {
+      if (isCameraVisualAttempt && turn) {
         const nextAttempts = (turn.cameraVisualAttempts ?? 0) + 1;
         if (nextAttempts > MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN) {
           return JSON.stringify({

@@ -17,6 +17,7 @@ import {
   listBlogPosts,
   loadAgentBlogConfig,
   parseHHMMMinutes,
+  sanitizeBlogProcessTrace,
   saveAgentBlogConfig,
   syncBlogRepo,
   writeCommitAndPushPost,
@@ -1740,7 +1741,6 @@ export class AgentBlogController {
           modelSpec: revised.model.spec,
           modelName: revised.model.displayName,
           thinkingLevel: 'high',
-          ...(revised.thinking ? { thinking: revised.thinking } : {}),
           summary: `已按公开博客隐私红线将敏感细节自然改写为匿名工程表达${categoryText}。`,
         });
       } catch (err) {
@@ -1760,7 +1760,7 @@ export class AgentBlogController {
       ...contributingPeers,
     ];
 
-    const processTrace: Omit<BlogProcessTrace, 'slug'> = {
+    const processTrace: Omit<BlogProcessTrace, 'slug'> = sanitizeBlogProcessTrace({
       version: 1,
       title: finalDraft.title,
       mode: input.mode,
@@ -1773,7 +1773,7 @@ export class AgentBlogController {
       researchEngines: effectiveDossier?.usedEngines ?? [],
       researchSourceCount: references.length,
       steps: traceSteps,
-    };
+    });
 
     return await writeCommitAndPushPost(
       input.config,

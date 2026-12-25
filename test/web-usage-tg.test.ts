@@ -283,15 +283,23 @@ test('Web /api/view, /api/usage (day/week/month + tzOffsetMin), and /api/usage-p
     assert.equal(utc8Day.totals.calls, 1);
     assert.equal(utc8Day.buckets[0]?.calls, 1);
 
-    // 9. Update usage preferences (currency + rate)
+    // 9. Update usage preferences (currency + rate + background budget guard)
     const prefsRes = await fetch(`${f.base}/api/usage-prefs`, {
       method: 'POST',
       headers: f.headers,
-      body: JSON.stringify({ currency: 'USD', usdToCnyRate: 7.5 }),
+      body: JSON.stringify({ currency: 'USD', usdToCnyRate: 7.5, bgDailyBudgetUsd: 2.5, bgReserveRatio: 0.25 }),
     });
     assert.equal(prefsRes.status, 200);
     const prefs = await prefsRes.json() as UsagePreferences;
-    assert.deepEqual(prefs, { currency: 'USD', usdToCnyRate: 7.5 });
+    assert.deepEqual(prefs, { currency: 'USD', usdToCnyRate: 7.5, bgDailyBudgetUsd: 2.5, bgReserveRatio: 0.25 });
+
+    const clearBudgetRes = await fetch(`${f.base}/api/usage-prefs`, {
+      method: 'POST',
+      headers: f.headers,
+      body: JSON.stringify({ bgDailyBudgetUsd: null, bgReserveRatio: null }),
+    });
+    assert.equal(clearBudgetRes.status, 200);
+    assert.deepEqual(await clearBudgetRes.json(), { currency: 'USD', usdToCnyRate: 7.5 });
 
     const viewAfterPrefs = await (await fetch(`${f.base}/api/view`, { headers: f.headers })).json() as MainView;
     assert.equal(viewAfterPrefs.usageToday?.currency, 'USD');
@@ -312,6 +320,27 @@ test('Web /api/view, /api/usage (day/week/month + tzOffsetMin), and /api/usage-p
       method: 'POST',
       headers: f.headers,
       body: JSON.stringify({ usdToCnyRate: 200 }),
+    })).status, 400);
+    assert.equal((await fetch(`${f.base}/api/usage-prefs`, {
+      method: 'POST',
+      headers: f.headers,
+      body: JSON.stringify({ bgDailyBudgetUsd: -1 }),
+    })).status, 400);
+    assert.equal((await fetch(`${f.base}/api/usage-prefs`, {
+      method: 'POST',
+      headers: f.headers,
+      body: JSON.stringify({ bgReserveRatio: 0.99 }),
+    })).status, 400);
+
+    // 11. Workflow candidates GET / POST respond endpoints
+    const wfEmptyRes = await fetch(`${f.base}/api/workflow-candidates?status=pending`, { headers: f.headers });
+    assert.equal(wfEmptyRes.status, 200);
+    assert.deepEqual(await wfEmptyRes.json(), { items: [] });
+    assert.equal((await fetch(`${f.base}/api/workflow-candidates?status=bogus`, { headers: f.headers })).status, 400);
+    assert.equal((await fetch(`${f.base}/api/workflow-candidate-respond`, {
+      method: 'POST',
+      headers: f.headers,
+      body: JSON.stringify({ id: 'missing-id', status: 'invalid' }),
     })).status, 400);
   } finally {
     await f.close();
