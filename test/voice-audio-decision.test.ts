@@ -1,0 +1,876 @@
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  evaluateVoiceTurnDecision,
+  GEMINI_DECISION_MODEL,
+  resolveVoiceAudioDecisionMode,
+  type VoiceTurnDecisionInput,
+  type VoiceTurnDecisionResult,
+} from '../src/decision.js';
+import {
+  createXiaoaiAudioDecisionGate,
+  interpretVoiceTurnDecision,
+  type VoiceAudioGateRequest,
+  type XiaoaiAudioDecisionGate,
+} from '../src/xiaoai/audio-decision.js';
+import {
+  XiaoaiKwsMonitor,
+  type XiaoaiKwsSpotter,
+  type XiaoaiKwsStreamHandle,
+} from '../src/xiaoai/kws-monitor.js';
+import {
+  XiaoaiLiveCallController,
+  type XiaoaiLiveCallSessionEvents,
+  type XiaoaiLiveCallSessionLike,
+} from '../src/xiaoai/live-call.js';
+import type { XiaoaiLivePcmPlayerLike } from '../src/xiaoai/live-player.js';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+async function until(fn: () => boolean, timeoutMs = 3_000, stepMs = 10): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await delay(stepMs);
+  }
+  assert.fail(`Condition not met within ${timeoutMs}ms`);
+}
+
+function makeTone(amplitude: number, sampleCount: number): Float32Array {
+  const out = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    out[i] = amplitude * Math.sin((2 * Math.PI * 300 * i) / 16_000);
+  }
+  return out;
+}
+
+function encodePcm16(samples: Float32Array): Buffer {
+  const buf = Buffer.alloc(samples.length * 2);
+  for (let i = 0; i < samples.length; i++) {
+    const val = Math.max(-32768, Math.min(32767, Math.round((samples[i] ?? 0) * 32767)));
+    buf.writeInt16LE(val, i * 2);
+  }
+  return buf;
+}
+
+function makeDummyChannel() {
+  return {
+    id: 'xiaoai-lx06',
+    platform: 'xiaoai' as const,
+    name: '小爱音箱Pro',
+    enabled: true,
+    notifyAll: false,
+    apiBase: 'ssh://lx06=root@192.0.2.104?kws=1&prefix=星期五,Friday',
+    defaultTarget: 'lx06',
+    allowedSenders: [],
+    pollIntervalMs: 50,
+    inboundCount: 0,
+    outboundCount: 0,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+}
+
+function makeDummyTarget() {
+  return { id: 'lx06', userHost: 'root@192.0.2.104' };
+}
+
+class MockLiveCallSession implements XiaoaiLiveCallSessionLike {
+  handlers: XiaoaiLiveCallSessionEvents = {};
+  closed = false;
+  activityStarts = 0;
+  activityEnds = 0;
+  audioPackets: Buffer[] = [];
+  clientTexts: Array<{ text: string; turnComplete: boolean }> = [];
+
+  async waitUntilReady(): Promise<boolean> {
+    return true;
+  }
+
+  isUsable(): boolean {
+    return !this.closed;
+  }
+
+  setHandlers(events: XiaoaiLiveCallSessionEvents): void {
+    this.handlers = events;
+  }
+
+  sendActivityStart(): void {
+    this.activityStarts++;
+  }
+
+  sendAudioPcm16(pcm16kMono: Buffer): void {
+    this.audioPackets.push(Buffer.from(pcm16kMono));
+  }
+
+  sendActivityEnd(): void {
+    this.activityEnds++;
+  }
+
+  sendClientText(text: string, turnComplete = true): void {
+    this.clientTexts.push({ text, turnComplete });
+  }
+
+  sendToolResponse(): void {}
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+class MockLivePlayer implements XiaoaiLivePcmPlayerLike {
+  interruptCount = 0;
+  playing = false;
+  closed = false;
+
+  writePcm(): void {
+    if (!this.closed) this.playing = true;
+  }
+
+  async finishTurn(): Promise<void> {
+    this.playing = false;
+  }
+
+  interrupt(): void {
+    this.interruptCount++;
+    this.playing = false;
+  }
+
+  isPlaying(): boolean {
+    return this.playing;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.playing = false;
+  }
+}
+
+function makeMockAudioGate(
+  handler: (req: VoiceAudioGateRequest) => Promise<VoiceTurnDecisionResult> | VoiceTurnDecisionResult,
+  mode: 'active' | 'shadow' | 'off' = 'active',
+): { gate: XiaoaiAudioDecisionGate; requests: VoiceAudioGateRequest[] } {
+  const requests: VoiceAudioGateRequest[] = [];
+  const gate: XiaoaiAudioDecisionGate = {
+    getMode: () => mode,
+    isEnabled: () => mode !== 'off',
+    evaluate: async (req) => {
+      requests.push(req);
+      const res = await handler(req);
+      return interpretVoiceTurnDecision(mode, req, res);
+    },
+  };
+  return { gate, requests };
+}
+
+test('resolveVoiceAudioDecisionMode defaults to active and parses shadow/off cleanly', () => {
+  assert.equal(resolveVoiceAudioDecisionMode(undefined), 'active');
+  assert.equal(resolveVoiceAudioDecisionMode(''), 'active');
+  assert.equal(resolveVoiceAudioDecisionMode('active'), 'active');
+  assert.equal(resolveVoiceAudioDecisionMode('shadow'), 'shadow');
+  assert.equal(resolveVoiceAudioDecisionMode('dry-run'), 'shadow');
+  assert.equal(resolveVoiceAudioDecisionMode('off'), 'off');
+  assert.equal(resolveVoiceAudioDecisionMode('0'), 'off');
+  assert.equal(resolveVoiceAudioDecisionMode('false'), 'off');
+});
+
+test('evaluateVoiceTurnDecision sends multimodal text+audio blocks and parses calibrated answers', async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return new Response(
+      JSON.stringify({
+        answers: {
+          directed_to_friday: { type: 'noul', noul: 0.91, confidence: 0.89 },
+          speech_intent: { type: 'choice', choice: 'command_or_query', confidence: 0.94 },
+          utterance_complete: { type: 'noul', noul: 0.22, confidence: 0.86 },
+        },
+        usage: { total_input_tokens: 240, total_output_tokens: 0, total_tokens: 240 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await evaluateVoiceTurnDecision(
+      {
+        stage: 'endpoint_probe',
+        mode: 'live_call',
+        audioWavBase64: 'UklGRg==',
+        audioDurationMs: 1400,
+        silenceSoFarMs: 320,
+        recentTurns: [{ role: 'assistant', text: '需要帮你关掉哪盏灯？' }],
+        speakerName: '主人',
+        speakerRole: 'owner',
+      },
+      { apiKey: 'test-audio-key', baseUrl: 'https://api.example.test/v1beta' },
+    );
+
+    assert.equal(bodies.length, 1);
+    assert.equal(bodies[0]!.model, GEMINI_DECISION_MODEL);
+    const input = bodies[0]!.input as Array<Record<string, unknown>>;
+    assert.equal(input.length, 2);
+    assert.equal(input[0]!.type, 'text');
+    assert.match(String(input[0]!.text), /endpoint_probe/);
+    assert.match(String(input[0]!.text), /需要帮你关掉哪盏灯/);
+    assert.deepEqual(input[1], { type: 'audio', data: 'UklGRg==', mime_type: 'audio/wav' });
+
+    const questions = bodies[0]!.questions as Record<string, unknown>;
+    assert.ok(questions.directed_to_friday);
+    assert.ok(questions.speech_intent);
+    assert.ok(questions.utterance_complete);
+
+    assert.equal(res.source, GEMINI_DECISION_MODEL);
+    assert.equal(res.directedToAssistant, true);
+    assert.equal(res.directedProbability, 0.91);
+    assert.equal(res.speechIntent, 'command_or_query');
+    assert.equal(res.utteranceComplete, false);
+    assert.equal(res.completeProbability, 0.22);
+    assert.deepEqual(res.usage, { inputTokens: 240, outputTokens: 0, totalTokens: 240 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('evaluateVoiceTurnDecision fails open on missing credentials or HTTP errors', async () => {
+  const noCreds = await evaluateVoiceTurnDecision({
+    stage: 'live_barge_in',
+    mode: 'live_call',
+    audioWavBase64: 'UklGRg==',
+    audioDurationMs: 600,
+  });
+  assert.equal(noCreds.source, 'heuristic');
+  assert.equal(noCreds.directedToAssistant, true);
+  assert.equal(noCreds.attempted, false);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('upstream error', { status: 503 })) as typeof fetch;
+  try {
+    const failed = await evaluateVoiceTurnDecision(
+      {
+        stage: 'live_idle_gate',
+        mode: 'live_call',
+        audioWavBase64: 'UklGRg==',
+        audioDurationMs: 800,
+      },
+      { apiKey: 'k' },
+    );
+    assert.equal(failed.source, 'heuristic');
+    assert.equal(failed.directedToAssistant, true);
+    assert.equal(failed.attempted, true);
+    assert.match(failed.fallbackReason ?? '', /503/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('interpretVoiceTurnDecision enforces thresholds, shadow isolation, and fail-open behavior', () => {
+  const coughResult: VoiceTurnDecisionResult = {
+    directedToAssistant: false,
+    directedProbability: 0.14,
+    directedConfidence: 0.91,
+    speechIntent: 'backchannel_or_noise',
+    intentConfidence: 0.92,
+    latencyMs: 180,
+    source: GEMINI_DECISION_MODEL,
+    attempted: true,
+  };
+  const activeBarge = interpretVoiceTurnDecision('active', { stage: 'live_barge_in', mode: 'live_call' }, coughResult);
+  assert.equal(activeBarge.shouldReject, true);
+  assert.equal(activeBarge.effectiveAction, 'reject');
+
+  const shadowBarge = interpretVoiceTurnDecision('shadow', { stage: 'live_barge_in', mode: 'live_call' }, coughResult);
+  assert.equal(shadowBarge.shouldReject, false);
+  assert.equal(shadowBarge.wouldAction, 'reject');
+  assert.match(shadowBarge.summary, /shadow\(would=reject\)/);
+
+  // Explicit stop command always passes even if directed probability is noisy
+  const stopResult: VoiceTurnDecisionResult = {
+    directedToAssistant: false,
+    directedProbability: 0.25,
+    speechIntent: 'barge_in_stop',
+    intentConfidence: 0.88,
+    latencyMs: 160,
+    source: GEMINI_DECISION_MODEL,
+    attempted: true,
+  };
+  const stopVerdict = interpretVoiceTurnDecision('active', { stage: 'live_barge_in', mode: 'live_call' }, stopResult);
+  assert.equal(stopVerdict.shouldReject, false);
+
+  // Heuristic fallback never rejects or alters endpointing
+  const fallbackVerdict = interpretVoiceTurnDecision(
+    'active',
+    { stage: 'endpoint_probe', mode: 'follow_up' },
+    {
+      directedToAssistant: false,
+      directedProbability: 0.05,
+      completeProbability: 0.95,
+      speechIntent: 'talking_to_others_or_self',
+      latencyMs: 0,
+      source: 'heuristic',
+      attempted: true,
+    },
+  );
+  assert.equal(fallbackVerdict.shouldReject, false);
+  assert.equal(fallbackVerdict.endpointAction, 'default');
+});
+
+test('createXiaoaiAudioDecisionGate encodes WAV and caps trailing audio length', async () => {
+  const capturedInputs: VoiceTurnDecisionInput[] = [];
+  const gate = createXiaoaiAudioDecisionGate({
+    getMode: () => 'active',
+    evaluateDecision: async (input) => {
+      capturedInputs.push(input);
+      return {
+        directedToAssistant: true,
+        directedProbability: 0.88,
+        speechIntent: 'command_or_query',
+        completeProbability: 0.85,
+        completeConfidence: 0.88,
+        utteranceComplete: true,
+        latencyMs: 120,
+        source: GEMINI_DECISION_MODEL,
+        attempted: true,
+      };
+    },
+  });
+
+  // 8 seconds of audio should be capped to 5s for endpoint_probe
+  const longTone = makeTone(0.2, 16_000 * 8);
+  const verdict = await gate.evaluate({
+    stage: 'endpoint_probe',
+    mode: 'live_call',
+    samples: longTone,
+    sampleRate: 16_000,
+    silenceSoFarMs: 320,
+  });
+  assert.equal(capturedInputs.length, 1);
+  assert.equal(capturedInputs[0]!.audioDurationMs, 5_000);
+  const decoded = Buffer.from(capturedInputs[0]!.audioWavBase64, 'base64');
+  assert.equal(decoded.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(decoded.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(verdict.endpointAction, 'early_end');
+});
+
+test('XiaoaiLiveCallController blocks backchannel barge-in without interrupting playback, and allows real barge-in', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  const logs: string[] = [];
+  let nextIntent: VoiceTurnDecisionResult = {
+    directedToAssistant: false,
+    directedProbability: 0.12,
+    directedConfidence: 0.9,
+    speechIntent: 'backchannel_or_noise',
+    intentConfidence: 0.91,
+    latencyMs: 90,
+    source: GEMINI_DECISION_MODEL,
+    attempted: true,
+  };
+  const { gate, requests } = makeMockAudioGate(() => nextIntent, 'active');
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    audioDecisionGate: gate,
+    verifyBufferMs: 200,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({
+        matched: true,
+        score: 0.72,
+        threshold: 0.45,
+        speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.72 },
+      }),
+    },
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+    onLog: (m) => logs.push(m),
+  });
+
+  try {
+    // Simulate Friday actively speaking
+    controller.seedInitialTurn({ initialText: '讲个长故事' });
+    session.handlers.onOutputTranscription?.('从前有座山，山里有座庙');
+    session.handlers.onAudioChunk?.(Buffer.alloc(1600));
+    assert.equal(player.isPlaying(), true);
+
+    // Owner coughs / says "嗯" during playback -> should NOT interrupt
+    const frame = makeTone(0.25, 1600); // 100ms
+    controller.pushFrame(frame, { refRms: 0.01 });
+    controller.pushFrame(frame, { refRms: 0.01 });
+    await until(() => requests.length === 1 && controller.getState() === 'model_responding');
+
+    assert.equal(requests[0]!.stage, 'live_barge_in');
+    assert.equal(requests[0]!.assistantSpeaking, true);
+    assert.match(requests[0]!.assistantSpeakingSnippet ?? '', /山里有座庙/);
+    assert.equal(player.interruptCount, 0);
+    assert.equal(session.activityStarts, 0);
+
+    // Owner actually interrupts with a stop command -> MUST interrupt and stream
+    nextIntent = {
+      directedToAssistant: true,
+      directedProbability: 0.94,
+      directedConfidence: 0.95,
+      speechIntent: 'barge_in_stop',
+      intentConfidence: 0.96,
+      latencyMs: 80,
+      source: GEMINI_DECISION_MODEL,
+      attempted: true,
+    };
+    controller.pushFrame(frame, { refRms: 0.01 });
+    controller.pushFrame(frame, { refRms: 0.01 });
+    await until(() => controller.getState() === 'streaming_user');
+
+    assert.equal(requests.length, 2);
+    assert.equal(player.interruptCount, 1);
+    assert.equal(session.activityStarts, 1);
+  } finally {
+    controller.close('test_done');
+  }
+});
+
+test('XiaoaiLiveCallController rejects owner side-talk in listening_idle and preserves idle call', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  let sideTalk = true;
+  const { gate, requests } = makeMockAudioGate(() => (
+    sideTalk
+      ? {
+          directedToAssistant: false,
+          directedProbability: 0.11,
+          directedConfidence: 0.9,
+          speechIntent: 'talking_to_others_or_self',
+          intentConfidence: 0.89,
+          latencyMs: 95,
+          source: GEMINI_DECISION_MODEL,
+          attempted: true,
+        }
+      : {
+          directedToAssistant: true,
+          directedProbability: 0.92,
+          directedConfidence: 0.91,
+          speechIntent: 'command_or_query',
+          intentConfidence: 0.93,
+          latencyMs: 85,
+          source: GEMINI_DECISION_MODEL,
+          attempted: true,
+        }
+  ), 'active');
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    audioDecisionGate: gate,
+    idleVerifyBufferMs: 300,
+    verifyBufferMs: 200,
+    speakerGate: {
+      isActive: () => true,
+      verifyUtterance: () => ({
+        matched: true,
+        score: 0.78,
+        threshold: 0.45,
+        speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.78 },
+      }),
+    },
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  try {
+    controller.seedInitialTurn();
+    assert.equal(controller.getState(), 'listening_idle');
+
+    // Push 300ms of owner talking to spouse
+    const frame = makeTone(0.2, 1600); // 100ms
+    controller.pushFrame(frame);
+    controller.pushFrame(frame);
+    controller.pushFrame(frame);
+    await until(() => requests.length === 1 && controller.getState() === 'listening_idle');
+
+    assert.equal(requests[0]!.stage, 'live_idle_gate');
+    assert.equal(session.activityStarts, 0);
+
+    // Now owner talks to Friday -> streams cleanly
+    sideTalk = false;
+    controller.pushFrame(frame);
+    controller.pushFrame(frame);
+    controller.pushFrame(frame);
+    await until(() => controller.getState() === 'streaming_user');
+    assert.equal(session.activityStarts, 1);
+  } finally {
+    controller.close('test_done');
+  }
+});
+
+test('XiaoaiLiveCallController dynamic endpointing supports both early_end and hesitation extend', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  let completeProb = 0.18;
+  const { gate, requests } = makeMockAudioGate((req) => {
+    if (req.stage === 'endpoint_probe') {
+      return {
+        directedToAssistant: true,
+        directedProbability: 0.93,
+        speechIntent: 'command_or_query',
+        utteranceComplete: completeProb >= 0.5,
+        completeProbability: completeProb,
+        completeConfidence: 0.9,
+        latencyMs: 60,
+        source: GEMINI_DECISION_MODEL,
+        attempted: true,
+      };
+    }
+    return {
+      directedToAssistant: true,
+      directedProbability: 0.95,
+      speechIntent: 'command_or_query',
+      latencyMs: 50,
+      source: GEMINI_DECISION_MODEL,
+      attempted: true,
+    };
+  }, 'active');
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    audioDecisionGate: gate,
+    endSilenceMs: 700,
+    endpointProbeSilenceMs: 300,
+    endpointExtendSilenceMs: 1_800,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  try {
+    // Pre-verified one-breath speech enters streaming_user immediately
+    controller.seedInitialTurn({ preVerifiedChunks: [makeTone(0.2, 16_000 * 0.6)] });
+    assert.equal(controller.getState(), 'streaming_user');
+
+    const silence100ms = new Float32Array(1600);
+    const speech100ms = makeTone(0.2, 1600);
+
+    // Pause 300ms -> endpoint_probe returns incomplete (0.18) -> extends silence budget to 1800ms
+    controller.pushFrame(silence100ms);
+    controller.pushFrame(silence100ms);
+    controller.pushFrame(silence100ms);
+    await until(() => requests.length === 1);
+    await delay(30);
+
+    // Push 600ms MORE silence (total 900ms > default 700ms): MUST STILL BE STREAMING (not cut off!)
+    for (let i = 0; i < 6; i++) {
+      controller.pushFrame(silence100ms);
+    }
+    assert.equal(controller.getState(), 'streaming_user');
+    assert.equal(session.activityEnds, 0);
+
+    // Owner finishes speaking, then pauses 300ms -> probe returns complete (0.91) -> early_end immediately!
+    completeProb = 0.91;
+    controller.pushFrame(speech100ms);
+    controller.pushFrame(speech100ms);
+    controller.pushFrame(silence100ms);
+    controller.pushFrame(silence100ms);
+    controller.pushFrame(silence100ms);
+    await until(() => controller.getState() === 'model_responding');
+
+    assert.equal(requests.length, 2);
+    assert.equal(session.activityEnds, 1);
+  } finally {
+    controller.close('test_done');
+  }
+});
+
+test('XiaoaiKwsMonitor dynamic endpointing and follow-up directed-speech gate work end-to-end', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-audio-dec-'));
+  const streamOut = new PassThrough();
+  const utterances: Array<{ text: string; explicitWake?: boolean }> = [];
+  const cancels: Array<{ reason: string }> = [];
+  let modeBehavior: 'reject_followup' | 'extend_then_early_end' = 'reject_followup';
+  let probeCount = 0;
+
+  const { gate, requests } = makeMockAudioGate((req) => {
+    probeCount++;
+    if (modeBehavior === 'reject_followup') {
+      return {
+        directedToAssistant: false,
+        directedProbability: 0.12,
+        directedConfidence: 0.91,
+        speechIntent: 'talking_to_others_or_self',
+        intentConfidence: 0.9,
+        utteranceComplete: true,
+        completeProbability: 0.85,
+        completeConfidence: 0.88,
+        latencyMs: 50,
+        source: GEMINI_DECISION_MODEL,
+        attempted: true,
+      };
+    }
+    // First probe incomplete -> extend; second probe complete -> early_end
+    const completeProb = probeCount === 1 ? 0.16 : 0.92;
+    return {
+      directedToAssistant: true,
+      directedProbability: 0.94,
+      speechIntent: 'command_or_query',
+      utteranceComplete: completeProb >= 0.5,
+      completeProbability: completeProb,
+      completeConfidence: 0.9,
+      latencyMs: 50,
+      source: GEMINI_DECISION_MODEL,
+      attempted: true,
+    };
+  }, 'active');
+
+  const spotter: XiaoaiKwsSpotter = {
+    createStream: () => ({}),
+    acceptWaveform: () => {},
+    isReady: () => false,
+    decode: () => {},
+    getResult: () => '',
+    reset: () => {},
+  };
+
+  const monitor = new XiaoaiKwsMonitor({
+    homeDir: home,
+    endSilenceMs: 900,
+    endpointProbeSilenceMs: 300,
+    endpointExtendSilenceMs: 2_000,
+    audioDecisionGate: gate,
+    streamFactory: (): XiaoaiKwsStreamHandle => ({
+      stdout: streamOut,
+      kill: () => streamOut.end(),
+      onClose: (cb) => {
+        streamOut.once('close', () => cb(0));
+      },
+    }),
+    spotterFactory: () => spotter,
+    recognizerFactory: () => ({
+      transcribe: async () => '打开客厅灯',
+    }),
+    vadFactory: () => ({
+      isSpeech: (samples) => {
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) sumSq += samples[i]! * samples[i]!;
+        return Math.sqrt(sumSq / Math.max(1, samples.length)) >= 0.05;
+      },
+      reset: () => {},
+    }),
+    onUtterance: (ev) => {
+      utterances.push({ text: ev.text, explicitWake: ev.explicitWake });
+    },
+    onTranscribing: () => {},
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+    onCaptureCancel: (ev) => {
+      cancels.push({ reason: ev.reason });
+    },
+  });
+
+  try {
+    const channel = makeDummyChannel();
+    monitor.sync([channel]);
+    await delay(40);
+
+    // 1. Follow-up capture: owner speaks side chatter -> audio gate rejects & re-arms follow-up without calling onUtterance!
+    const entered = monitor.enterFollowUpCapture(channel.id, 'lx06', {
+      waitMs: 5_000,
+      discardMs: 0,
+      endSilenceMs: 900,
+    });
+    assert.equal(entered, true);
+
+    const speech200ms = encodePcm16(makeTone(0.25, 3200));
+    const silence100ms = encodePcm16(new Float32Array(1600));
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(silence100ms);
+    streamOut.write(silence100ms);
+    streamOut.write(silence100ms);
+
+    await until(() => requests.length === 1);
+    await delay(50);
+
+    assert.equal(utterances.length, 0);
+    assert.equal(cancels.length, 0); // Re-armed remaining follow-up window instead of cancelling!
+    assert.equal(monitor.getStatus(channel.id, 'lx06').workers[0]!.mode, 'capturing');
+
+    // 2. Now user actually speaks with a hesitation pause, then completes -> extend then early_end!
+    modeBehavior = 'extend_then_early_end';
+    probeCount = 0;
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    // Pause 300ms -> probe #1 returns incomplete (0.16) -> extend to 2000ms
+    streamOut.write(silence100ms);
+    streamOut.write(silence100ms);
+    streamOut.write(silence100ms);
+    await until(() => probeCount === 1);
+    await delay(30);
+
+    // Push 800ms more silence (total 1100ms > 900ms) -> MUST NOT have cut off yet!
+    for (let i = 0; i < 8; i++) {
+      streamOut.write(silence100ms);
+    }
+    await delay(30);
+    assert.equal(utterances.length, 0);
+
+    // Resume speaking and pause 300ms -> probe #2 returns complete (0.92) -> early_end emits utterance!
+    streamOut.write(speech200ms);
+    streamOut.write(silence100ms);
+    streamOut.write(silence100ms);
+    streamOut.write(silence100ms);
+    await until(() => utterances.length === 1);
+    assert.equal(utterances[0]!.text, '打开客厅灯');
+  } finally {
+    monitor.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('XiaoaiLiveCallController discards stale early_end probe if user resumes speaking while probe is in flight', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  let resolveProbe!: (res: VoiceTurnDecisionResult) => void;
+  const { gate, requests } = makeMockAudioGate(() => new Promise<VoiceTurnDecisionResult>((resolve) => {
+    resolveProbe = resolve;
+  }), 'active');
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    audioDecisionGate: gate,
+    endSilenceMs: 700,
+    endpointProbeSilenceMs: 300,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  try {
+    controller.seedInitialTurn({ preVerifiedChunks: [makeTone(0.2, 16_000 * 0.5)] });
+    const silence100ms = new Float32Array(1600);
+    const speech100ms = makeTone(0.2, 1600);
+
+    // Pause 300ms -> triggers in-flight probe
+    controller.pushFrame(silence100ms);
+    controller.pushFrame(silence100ms);
+    controller.pushFrame(silence100ms);
+    await until(() => requests.length === 1);
+
+    // User resumes speaking BEFORE the slow probe resolves
+    controller.pushFrame(speech100ms);
+    resolveProbe({
+      directedToAssistant: true,
+      directedProbability: 0.95,
+      speechIntent: 'command_or_query',
+      utteranceComplete: true,
+      completeProbability: 0.96,
+      completeConfidence: 0.95,
+      latencyMs: 220,
+      source: GEMINI_DECISION_MODEL,
+      attempted: true,
+    });
+    await delay(30);
+
+    // Stale early_end must be discarded!
+    assert.equal(controller.getState(), 'streaming_user');
+    assert.equal(session.activityEnds, 0);
+  } finally {
+    controller.close('test_done');
+  }
+});
+
+test('XiaoaiKwsMonitor bypasses audio decision on continuous fastpath and runs followup_gate at maxUtteranceMs', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-audio-dec-edge-'));
+  const streamOut = new PassThrough();
+  const utterances: string[] = [];
+  let fastLocal = true;
+
+  const { gate, requests } = makeMockAudioGate(() => ({
+    directedToAssistant: false,
+    directedProbability: 0.08,
+    directedConfidence: 0.94,
+    speechIntent: 'talking_to_others_or_self',
+    intentConfidence: 0.93,
+    latencyMs: 40,
+    source: GEMINI_DECISION_MODEL,
+    attempted: true,
+  }), 'active');
+
+  const spotter: XiaoaiKwsSpotter = {
+    createStream: () => ({}),
+    acceptWaveform: () => {},
+    isReady: () => false,
+    decode: () => {},
+    getResult: () => '',
+    reset: () => {},
+  };
+
+  const monitor = new XiaoaiKwsMonitor({
+    homeDir: home,
+    endSilenceMs: 900,
+    maxUtteranceMs: 800,
+    endpointProbeSilenceMs: 300,
+    audioDecisionGate: gate,
+    preferFastLocalForTarget: () => fastLocal,
+    streamFactory: (): XiaoaiKwsStreamHandle => ({
+      stdout: streamOut,
+      kill: () => streamOut.end(),
+      onClose: (cb) => {
+        streamOut.once('close', () => cb(0));
+      },
+    }),
+    spotterFactory: () => spotter,
+    recognizerFactory: () => ({
+      transcribe: async () => '往下',
+    }),
+    vadFactory: () => ({
+      isSpeech: (samples) => {
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) sumSq += samples[i]! * samples[i]!;
+        return Math.sqrt(sumSq / Math.max(1, samples.length)) >= 0.05;
+      },
+      reset: () => {},
+    }),
+    onUtterance: (ev) => {
+      utterances.push(ev.text);
+    },
+    onTranscribing: () => {},
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+  });
+
+  try {
+    const channel = makeDummyChannel();
+    monitor.sync([channel]);
+    await delay(40);
+
+    // 1. Continuous fastpath (e.g. tv-ir remote) -> audioDecisionGate completely bypassed (0 calls)
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 280, maxUtteranceMs: 800 }), true);
+    const speech200ms = encodePcm16(makeTone(0.25, 3200));
+    const silence200ms = encodePcm16(new Float32Array(3200));
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(silence200ms);
+    streamOut.write(silence200ms);
+    await until(() => utterances.length === 1);
+    assert.equal(utterances[0], '往下');
+    assert.equal(requests.length, 0);
+
+    // 2. Normal follow-up hitting maxUtteranceMs with continuous speech (no pause probe) -> runs followup_gate and rejects
+    fastLocal = false;
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900, maxUtteranceMs: 600 }), true);
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    await until(() => requests.some((r) => r.stage === 'followup_gate'));
+    await delay(50);
+    assert.equal(utterances.length, 1); // Rejected side-chatter, did NOT emit second utterance
+  } finally {
+    monitor.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});

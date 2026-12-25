@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { VoiceTurnContextItem } from '../../decision.js';
 import { notifyCs80Scene as pushCs80Scene, notifyCs80Voice as pushCs80Voice } from '../../cs80-scene.js';
 import { resolveEnv, resolvePluginDataDir } from '../../paths.js';
 import type { VoiceFastpathRequest, VoiceFastpathResult } from '../../plugin.js';
 import type { ImChannelConfig } from '../../store.js';
 import type { ChatMessage, MessageOrigin } from '../../view.js';
+import {
+  createXiaoaiAudioDecisionGate,
+  type XiaoaiAudioDecisionGate,
+} from '../../xiaoai/audio-decision.js';
 import {
   isXiaoaiPollable,
   parseXiaoaiWebhookPayload,
@@ -100,6 +105,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   private kwsDepsRef?: XiaoaiDeps;
   private speakerManager?: XiaoaiSpeakerManager;
   private speakerDepsRef?: XiaoaiDeps;
+  private audioDecisionGate?: XiaoaiAudioDecisionGate;
   private readonly speakerEnroll = new XiaoaiSpeakerEnrollController();
   private readonly fastpathSessions = new BoundedMap<string, FastpathSessionEntry>(128);
   private readonly fastpathExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -201,6 +207,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     this.speakerManager?.close();
     this.speakerManager = undefined;
     this.speakerDepsRef = undefined;
+    this.audioDecisionGate = undefined;
     this.speakerEnroll.clear();
     for (const timer of this.fastpathExpiryTimers.values()) {
       clearTimeout(timer);
@@ -211,6 +218,39 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     this.pendingActionAcks.clear();
     this.prewarmedTargets.clear();
     await closeXiaoaiSshConnections().catch(() => {});
+  }
+
+  private collectRecentAudioDecisionTurns(): VoiceTurnContextItem[] {
+    const out: VoiceTurnContextItem[] = [];
+    try {
+      const hist = this.ctx.coordinator?.store?.conversation?.history?.(undefined, 8)?.items ?? [];
+      for (const item of hist.slice(-4)) {
+        if (item.role !== 'user' && item.role !== 'assistant') continue;
+        const clean = stripXiaoaiDialogDirective(item.text).text.replace(/\s+/g, ' ').trim().slice(0, 140);
+        if (clean) {
+          out.push({ role: item.role, text: clean });
+        }
+      }
+    } catch {
+      // Ignore context lookup errors in minimal test stubs
+    }
+    return out.slice(-4);
+  }
+
+  private getAudioDecisionGate(): XiaoaiAudioDecisionGate | undefined {
+    if (this.deps?.audioDecisionGate) {
+      return this.deps.audioDecisionGate;
+    }
+    const evaluateFn = this.ctx.coordinator?.modelHub?.evaluateVoiceTurnDecision;
+    if (typeof evaluateFn !== 'function') {
+      return undefined;
+    }
+    if (!this.audioDecisionGate) {
+      this.audioDecisionGate = createXiaoaiAudioDecisionGate({
+        evaluateDecision: (input) => this.ctx.coordinator.modelHub.evaluateVoiceTurnDecision(input),
+      });
+    }
+    return this.audioDecisionGate;
   }
 
   getKwsStatus(channelId?: string, targetId?: string): ReturnType<XiaoaiKwsMonitor['getStatus']> | undefined {
@@ -413,6 +453,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         recognizerFactory: this.deps?.kwsRecognizerFactory,
         vadFactory: this.deps?.kwsVadFactory,
         resolveGoogleCredentials: () => this.ctx.coordinator.modelHub.resolveGoogleApiCredentials(),
+        audioDecisionGate: this.getAudioDecisionGate(),
+        getRecentTurns: () => this.collectRecentAudioDecisionTurns(),
         asrFetchImpl: this.deps?.fetchImpl,
         preferFastLocalForTarget: (chId, targetId) => this.isContinuousFastpathActive(chId, targetId),
         shouldStartLiveCall: (event) => this.isLiveCallEnabledForChannel(event.channel),
@@ -1565,7 +1607,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   private async handleKwsCaptureCancel(event: {
     channel: ImChannelConfig;
     target: XiaoaiSshTarget;
-    reason: 'cancel' | 'timeout' | 'empty' | 'speaker_rejected' | 'error';
+    reason: 'cancel' | 'timeout' | 'empty' | 'speaker_rejected' | 'audio_gate_rejected' | 'error';
     explicitWake?: boolean;
   }): Promise<void> {
     const expired = this.expireFastpathSessionIfNeeded(event.channel.id, event.target.id);
@@ -1608,7 +1650,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       }
     }
     if (!this.ctx.isClosing() && this.isContinuousFastpathActive(event.channel.id, event.target.id)) {
-      if (event.explicitWake && event.reason !== 'speaker_rejected') {
+      const gateRejected = event.reason === 'speaker_rejected' || event.reason === 'audio_gate_rejected';
+      if (event.explicitWake && !gateRejected) {
         this.clearFastpathSession(event.channel.id, event.target.id);
         this.notifyCs80Voice({ phase: 'listening', keyword: '你好星期五', followUp: false });
         await handleXiaoaiKeywordWake({
@@ -1626,7 +1669,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       }
       const armed = await this.armContinuousCapture(event.channel.id, event.target, {
         discardMs: 0,
-        refreshLed: event.reason !== 'speaker_rejected',
+        refreshLed: !gateRejected,
         allowDuringTranscribe: true,
       });
       if (armed) return;
@@ -2254,12 +2297,17 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     let lastPhase: 'listening' | 'thinking' | 'speaking' | 'idle' = 'idle';
     let controller!: XiaoaiLiveCallController;
 
+    const liveAudioDecisionGate = this.deps?.audioDecisionGate
+      ?? (creds?.apiKey ? this.getAudioDecisionGate() : undefined);
+
     controller = new XiaoaiLiveCallController({
       channel: params.channel,
       target: params.target,
       session,
       player,
       speakerGate: params.speakerGate,
+      audioDecisionGate: liveAudioDecisionGate,
+      getRecentTurns: () => this.collectRecentAudioDecisionTurns(),
       denoiserManager: params.denoiserManager,
       vad: params.vad,
       speechRmsThreshold: params.speechRmsThreshold,

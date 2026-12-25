@@ -6,6 +6,7 @@ import type { ChatMessage, ImChannelView, ImPlatform, MessageOrigin } from '../v
 import type { WechatQuote } from '../wechat/protocol.js';
 import type { ReceivedAttachment } from '../wechat-inbound.js';
 import type { XiaoaiSshRunner, XiaoaiSshTarget } from '../xiaoai/ssh.js';
+import type { XiaoaiAudioDecisionGate } from '../xiaoai/audio-decision.js';
 import type { XiaoaiKwsMonitorOptions } from '../xiaoai/kws-monitor.js';
 import type { XiaoaiLiveCallControllerOptions, XiaoaiLiveCallSessionLike } from '../xiaoai/live-call.js';
 import type { XiaoaiLivePcmPlayerLike } from '../xiaoai/live-player.js';
@@ -225,6 +226,7 @@ export interface XiaoaiDeps {
     channelId: string;
     target: XiaoaiSshTarget;
   }) => XiaoaiLivePcmPlayerLike;
+  audioDecisionGate?: XiaoaiAudioDecisionGate;
   liveCallTimeouts?: Partial<Pick<
     XiaoaiLiveCallControllerOptions,
     | 'initialWaitTimeoutMs'
@@ -234,7 +236,10 @@ export interface XiaoaiDeps {
     | 'maxCallDurationMs'
     | 'maxNoOwnerActivityMs'
     | 'verifyBufferMs'
+    | 'idleVerifyBufferMs'
     | 'endSilenceMs'
+    | 'endpointProbeSilenceMs'
+    | 'endpointExtendSilenceMs'
     | 'maxUtteranceMs'
     | 'responseTimeoutMs'
     | 'bargeInMinThreshold'

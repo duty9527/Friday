@@ -216,7 +216,10 @@ interface DecisionApiResponse {
   error?: { message?: string };
 }
 
-export type DecisionContentBlock = { type: 'text'; text: string } | { type: 'image'; data: string; mime_type: string };
+export type DecisionContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mime_type: string }
+  | { type: 'audio'; data: string; mime_type: string };
 export type DecisionInput = string | DecisionContentBlock[];
 
 export function resolveDecisionEndpoint(baseUrl?: string): string {
@@ -1204,6 +1207,257 @@ export async function evaluateWeiboInterest(
   } catch (error) {
     return {
       ...fallback,
+      attempted: true,
+      fallbackReason: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export type VoiceAudioDecisionMode = 'off' | 'shadow' | 'active';
+
+export type VoiceAudioDecisionStage =
+  | 'live_barge_in'
+  | 'live_idle_gate'
+  | 'endpoint_probe'
+  | 'followup_gate';
+
+export type VoiceSpeechIntent =
+  | 'command_or_query'
+  | 'barge_in_stop'
+  | 'backchannel_or_noise'
+  | 'talking_to_others_or_self'
+  | 'exit_conversation'
+  | 'unknown';
+
+export interface VoiceTurnContextItem {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface VoiceTurnDecisionInput {
+  stage: VoiceAudioDecisionStage;
+  mode: 'live_call' | 'follow_up' | 'explicit_wake';
+  audioWavBase64: string;
+  audioMimeType?: string;
+  audioDurationMs: number;
+  silenceSoFarMs?: number;
+  assistantSpeaking?: boolean;
+  assistantSpeakingSnippet?: string;
+  recentTurns?: VoiceTurnContextItem[];
+  speakerName?: string;
+  speakerRole?: 'owner' | 'member';
+  timeoutMs?: number;
+}
+
+export interface VoiceTurnDecisionResult {
+  directedToAssistant: boolean;
+  directedProbability: number;
+  directedConfidence?: number;
+  utteranceComplete?: boolean;
+  completeProbability?: number;
+  completeConfidence?: number;
+  speechIntent: VoiceSpeechIntent;
+  intentConfidence?: number;
+  latencyMs: number;
+  source: DecisionSource;
+  attempted: boolean;
+  usage?: { inputTokens: number; outputTokens?: number; cacheReadTokens?: number; totalTokens: number };
+  fallbackReason?: string;
+}
+
+const VALID_VOICE_SPEECH_INTENTS = new Set<VoiceSpeechIntent>([
+  'command_or_query',
+  'barge_in_stop',
+  'backchannel_or_noise',
+  'talking_to_others_or_self',
+  'exit_conversation',
+]);
+
+export function resolveVoiceAudioDecisionMode(raw?: string): VoiceAudioDecisionMode {
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized || normalized === 'active' || normalized === 'on' || normalized === '1' || normalized === 'true') {
+    return 'active';
+  }
+  if (normalized === 'off' || normalized === '0' || normalized === 'false') {
+    return 'off';
+  }
+  if (normalized === 'shadow' || normalized === 'log' || normalized === 'dryrun' || normalized === 'dry-run') {
+    return 'shadow';
+  }
+  return 'active';
+}
+
+function defaultVoiceDecisionTimeoutMs(stage: VoiceAudioDecisionStage): number {
+  switch (stage) {
+    case 'endpoint_probe':
+      return 450;
+    case 'live_barge_in':
+      return 600;
+    case 'live_idle_gate':
+      return 650;
+    case 'followup_gate':
+      return 900;
+  }
+}
+
+/**
+ * Calibrated multimodal audio+context gate powered by Gemini Decision 2 (Jev).
+ * Evaluates directed speech, barge-in intent, and dynamic endpointing in a single zero-output-token pass.
+ */
+export async function evaluateVoiceTurnDecision(
+  input: VoiceTurnDecisionInput,
+  credentials?: DecisionCredentials,
+): Promise<VoiceTurnDecisionResult> {
+  const startedAt = Date.now();
+  const fallback: VoiceTurnDecisionResult = {
+    directedToAssistant: true,
+    directedProbability: 0.85,
+    speechIntent: 'unknown',
+    latencyMs: 0,
+    source: 'heuristic',
+    attempted: false,
+  };
+
+  if (!credentials?.apiKey?.trim() || !input.audioWavBase64.trim()) {
+    return fallback;
+  }
+
+  const textPayload = JSON.stringify({
+    assistantName: '星期五 (Friday)',
+    stage: input.stage,
+    mode: input.mode,
+    audioDurationMs: Math.max(0, Math.round(input.audioDurationMs)),
+    ...(input.silenceSoFarMs !== undefined ? { silenceSoFarMs: Math.max(0, Math.round(input.silenceSoFarMs)) } : {}),
+    ...(input.assistantSpeaking ? { assistantSpeaking: true } : {}),
+    ...(input.assistantSpeakingSnippet?.trim()
+      ? { assistantSpeakingSnippet: input.assistantSpeakingSnippet.replace(/\s+/g, ' ').trim().slice(-140) }
+      : {}),
+    ...(input.speakerName
+      ? { speaker: { name: input.speakerName, role: input.speakerRole ?? 'owner' } }
+      : {}),
+    ...(input.recentTurns?.length
+      ? {
+          recentTurns: input.recentTurns
+            .slice(-4)
+            .map((t) => ({
+              role: t.role,
+              text: t.text.replace(/\s+/g, ' ').trim().slice(0, 140),
+            }))
+            .filter((t) => t.text.length > 0),
+        }
+      : {}),
+  });
+
+  const blocks: DecisionContentBlock[] = [
+    { type: 'text', text: textPayload },
+    { type: 'audio', data: input.audioWavBase64, mime_type: input.audioMimeType || 'audio/wav' },
+  ];
+
+  const directedInstructions = input.stage === 'live_barge_in'
+    ? 'The smart-speaker voice assistant "星期五 (Friday)" is currently speaking (see assistantSpeakingSnippet). Return high probability (>=0.5) if the audio is the user intentionally interrupting, stopping, correcting, or giving a new command/question to Friday. Return low probability (<0.35) if it is a cough, sneeze, sigh, laughter, passive listening backchannel ("嗯/哦/哈哈/嗯哼"), TV/background noise, or side conversation with family/self.'
+    : 'The voice assistant "星期五 (Friday)" is in an active listening window (see mode and recentTurns). Return high probability (>=0.5) if the speaker is addressing Friday, issuing a command/question, or replying to Friday\'s recent turn (note: if Friday just asked a question in recentTurns, short confirmations like "好的/开吧/是的/嗯" ARE directed to Friday). Return low probability (<0.3) ONLY when the audio is clearly directed at another person in the room, a phone call, reading aloud, casual self-muttering, TV/background speech, or non-speech cough/noise.';
+
+  const questions: Record<string, DecisionQuestion> = {
+    directed_to_friday: {
+      type: 'noul',
+      instructions: directedInstructions,
+    },
+    speech_intent: {
+      type: 'choice',
+      instructions: 'Classify the primary acoustic and semantic intent of this audio segment.',
+      criteria: {
+        command_or_query: 'Actionable command, question, request, or substantive reply directed at the assistant Friday.',
+        barge_in_stop: 'Explicit interruption, stop, pause, cancel, or correction directed at Friday (e.g., "停", "闭嘴", "别说了", "等等", "不是这个").',
+        backchannel_or_noise: 'Cough, sigh, throat-clearing, laughter, ambient sound, or passive listening filler ("嗯", "哦", "哈哈") not intended to interrupt or trigger a new assistant turn.',
+        talking_to_others_or_self: 'Talking to another person in the room (family/colleagues), phone call, reading TV/phone aloud, or unrelated self-muttering.',
+        exit_conversation: 'Dismissing or ending the voice conversation with Friday ("没事了", "退下", "好了", "不用了", "拜拜", "挂了").',
+      },
+    },
+  };
+
+  if (input.stage === 'endpoint_probe') {
+    questions.utterance_complete = {
+      type: 'noul',
+      instructions: 'Determine whether the speaker has FINISHED their complete utterance before the current silence pause, considering both semantic completeness and prosody/intonation. Return high (>=0.72) if the command, question, or reply is complete and self-contained (even if brief, e.g. "关掉客厅灯", "明天天气怎么样", "退下"). Return low (<=0.38) if the speaker paused mid-sentence to think or hesitate — unfinished clause/object, trailing conjunction/preposition/filler ("帮我查一下……", "把卧室的那个……", "我想问……嗯……"), or suspended/rising hesitation prosody. Return ~0.5 if genuinely ambiguous.',
+    };
+  }
+
+  const timeoutMs = Math.max(150, input.timeoutMs ?? credentials.timeoutMs ?? defaultVoiceDecisionTimeoutMs(input.stage));
+
+  try {
+    const res = await requestGeminiDecisions(
+      { ...credentials, timeoutMs },
+      blocks,
+      questions,
+    );
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const dirAns = res.answers.directed_to_friday;
+    const rawDirected = typeof dirAns?.noul === 'number'
+      ? dirAns.noul
+      : typeof dirAns?.probabilities?.true === 'number'
+        ? dirAns.probabilities.true
+        : NaN;
+    if (!Number.isFinite(rawDirected)) {
+      return {
+        ...fallback,
+        latencyMs,
+        attempted: true,
+        usage: mergeDecisionUsage(res),
+        fallbackReason: 'Gemini Decision API returned non-numeric directed_to_friday probability',
+      };
+    }
+
+    const directedProbability = Number(Math.max(0, Math.min(1, rawDirected)).toFixed(3));
+    const directedConfidence = typeof dirAns?.confidence === 'number' && Number.isFinite(dirAns.confidence)
+      ? Number(Math.max(0, Math.min(1, dirAns.confidence)).toFixed(2))
+      : undefined;
+
+    const intentPick = resolveChoiceAnswer(
+      res.answers.speech_intent,
+      VALID_VOICE_SPEECH_INTENTS as Set<string>,
+    );
+    const speechIntent = (intentPick.key as VoiceSpeechIntent | undefined) ?? 'unknown';
+    const intentConfidence = typeof intentPick.confidence === 'number' && Number.isFinite(intentPick.confidence)
+      ? Number(Math.max(0, Math.min(1, intentPick.confidence)).toFixed(2))
+      : undefined;
+
+    let completeProbability: number | undefined;
+    let completeConfidence: number | undefined;
+    let utteranceComplete: boolean | undefined;
+    if (input.stage === 'endpoint_probe') {
+      const compAns = res.answers.utterance_complete;
+      const rawComplete = typeof compAns?.noul === 'number'
+        ? compAns.noul
+        : typeof compAns?.probabilities?.true === 'number'
+          ? compAns.probabilities.true
+          : NaN;
+      if (Number.isFinite(rawComplete)) {
+        completeProbability = Number(Math.max(0, Math.min(1, rawComplete)).toFixed(3));
+        utteranceComplete = completeProbability >= 0.5;
+        if (typeof compAns?.confidence === 'number' && Number.isFinite(compAns.confidence)) {
+          completeConfidence = Number(Math.max(0, Math.min(1, compAns.confidence)).toFixed(2));
+        }
+      }
+    }
+
+    return {
+      directedToAssistant: directedProbability >= 0.5,
+      directedProbability,
+      ...(directedConfidence !== undefined ? { directedConfidence } : {}),
+      ...(utteranceComplete !== undefined ? { utteranceComplete } : {}),
+      ...(completeProbability !== undefined ? { completeProbability } : {}),
+      ...(completeConfidence !== undefined ? { completeConfidence } : {}),
+      speechIntent,
+      ...(intentConfidence !== undefined ? { intentConfidence } : {}),
+      latencyMs,
+      source: GEMINI_DECISION_MODEL,
+      attempted: true,
+      usage: mergeDecisionUsage(res),
+    };
+  } catch (error) {
+    return {
+      ...fallback,
+      latencyMs: Math.max(0, Date.now() - startedAt),
       attempted: true,
       fallbackReason: error instanceof Error ? error.message : String(error),
     };

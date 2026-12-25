@@ -1,3 +1,4 @@
+import type { VoiceTurnContextItem } from '../decision.js';
 import { sanitizeImError } from '../im/types.js';
 import { resolveEnv } from '../paths.js';
 import type { XiaoaiMatchedSpeaker } from '../im/types.js';
@@ -8,6 +9,13 @@ import {
   StreamingPcmEncoder,
   type LiveAsrWebSocketLike,
 } from './asr-engine.js';
+import {
+  DEFAULT_ENDPOINT_EXTEND_SILENCE_MS,
+  DEFAULT_ENDPOINT_PROBE_SILENCE_MS,
+  DEFAULT_IDLE_AUDIO_GATE_VERIFY_MS,
+  MAX_ENDPOINT_PROBES_PER_UTTERANCE,
+  type XiaoaiAudioDecisionGate,
+} from './audio-decision.js';
 import { circularAzimuthDiffDeg, computeRms, type MultiChannelAudioChunk } from './audio-frontend.js';
 import type { XiaoaiLivePcmPlayerLike } from './live-player.js';
 import type { XiaoaiSshTarget } from './ssh.js';
@@ -528,6 +536,7 @@ export interface XiaoaiLiveCallControllerOptions {
   session: XiaoaiLiveCallSessionLike;
   player: XiaoaiLivePcmPlayerLike;
   speakerGate?: LiveCallSpeakerGateLike;
+  audioDecisionGate?: XiaoaiAudioDecisionGate;
   denoiserManager?: LiveCallDenoiserLike;
   vad?: LiveCallVadLike;
   speechRmsThreshold?: number;
@@ -542,12 +551,16 @@ export interface XiaoaiLiveCallControllerOptions {
   maxCallDurationMs?: number;
   maxNoOwnerActivityMs?: number;
   verifyBufferMs?: number;
+  idleVerifyBufferMs?: number;
   endSilenceMs?: number;
+  endpointProbeSilenceMs?: number;
+  endpointExtendSilenceMs?: number;
   maxUtteranceMs?: number;
   responseTimeoutMs?: number;
   bargeInMinThreshold?: number;
   lockedAzimuthToleranceDeg?: number;
   midStreamCheckIntervalMs?: number;
+  getRecentTurns?: () => VoiceTurnContextItem[];
   onRunCommand: (command: string) => Promise<{
     ok: boolean;
     result: string;
@@ -591,6 +604,21 @@ function concatTrailing(chunks: readonly Float32Array[], maxSamples: number): Fl
   return merged.length > maxSamples ? merged.subarray(merged.length - maxSamples) : merged;
 }
 
+function concatSpeechWindowForProbe(
+  chunks: readonly Float32Array[],
+  trailingSilenceSamples: number,
+  keepTailSilenceSamples: number,
+  maxSamples: number,
+): Float32Array {
+  const trimSamples = Math.max(0, trailingSilenceSamples - keepTailSilenceSamples);
+  const merged = concatTrailing(chunks, maxSamples + trimSamples);
+  if (trimSamples <= 0 || merged.length <= trimSamples) {
+    return merged.length > maxSamples ? merged.subarray(merged.length - maxSamples) : merged;
+  }
+  const trimmed = merged.subarray(0, merged.length - trimSamples);
+  return trimmed.length > maxSamples ? trimmed.subarray(trimmed.length - maxSamples) : trimmed;
+}
+
 function resolveEnvMs(name: string, fallbackMs: number, minMs: number, maxMs: number): number {
   const raw = Number(resolveEnv(name));
   if (Number.isFinite(raw) && raw >= minMs && raw <= maxMs) {
@@ -610,6 +638,7 @@ export class XiaoaiLiveCallController {
   private readonly session: XiaoaiLiveCallSessionLike;
   private readonly player: XiaoaiLivePcmPlayerLike;
   private readonly speakerGate?: LiveCallSpeakerGateLike;
+  private readonly audioDecisionGate?: XiaoaiAudioDecisionGate;
   private readonly denoiserManager?: LiveCallDenoiserLike;
   private readonly vad?: LiveCallVadLike;
   private readonly speechRmsThreshold: number;
@@ -622,8 +651,12 @@ export class XiaoaiLiveCallController {
   private readonly maxCallDurationMs: number;
   private readonly maxNoOwnerActivityMs: number;
   private readonly verifyBufferSamples: number;
+  private readonly idleVerifyBufferSamples: number;
   private readonly verifyExtendedSamples: number;
   private readonly endSilenceSamples: number;
+  private readonly endpointProbeSilenceSamples: number;
+  private readonly endpointExtendSilenceSamples: number;
+  private readonly endpointProbeGraceSamples: number;
   private readonly maxUtteranceSamples: number;
   private readonly preRollSamplesLimit: number;
   private readonly responseTimeoutMs: number;
@@ -631,6 +664,7 @@ export class XiaoaiLiveCallController {
   private readonly lockedAzimuthToleranceDeg: number;
   private readonly midStreamCheckIntervalSamples: number;
   private readonly midStreamWindowSamples: number;
+  private readonly getRecentTurns?: () => VoiceTurnContextItem[];
   private readonly onRunCommand: XiaoaiLiveCallControllerOptions['onRunCommand'];
   private readonly onTurnTranscript?: XiaoaiLiveCallControllerOptions['onTurnTranscript'];
   private readonly onPhaseChange?: XiaoaiLiveCallControllerOptions['onPhaseChange'];
@@ -661,11 +695,18 @@ export class XiaoaiLiveCallController {
   private streamingSamples = 0;
   private lastSentAudioSamples = 0;
   private streamingSilenceSamples = 0;
+  private streamingTurnEpoch = 0;
+  private streamingPauseEpoch = 0;
+  private endpointProbeInFlight = false;
+  private endpointProbesUsed = 0;
+  private endpointProbedThisPause = false;
+  private dynamicEndSilenceSamples = 0;
   private lastMidCheckSamples = 0;
   private midCheckFailStreak = 0;
   private midCheckInFlight = false;
   private noGateBargeInSamples = 0;
   private noGateBargeInChunks: Float32Array[] = [];
+  private readonly liveTurnHistory: VoiceTurnContextItem[] = [];
 
   private consecutiveRejects = 0;
   private pendingEndCall = false;
@@ -692,6 +733,7 @@ export class XiaoaiLiveCallController {
     this.session = options.session;
     this.player = options.player;
     this.speakerGate = options.speakerGate;
+    this.audioDecisionGate = options.audioDecisionGate;
     this.denoiserManager = options.denoiserManager;
     this.vad = options.vad;
     this.speechRmsThreshold = options.speechRmsThreshold ?? 0.008;
@@ -709,9 +751,19 @@ export class XiaoaiLiveCallController {
     this.maxCallDurationMs = options.maxCallDurationMs
       ?? resolveEnvMs('FRIDAY_XIAOAI_LIVE_MAX_DURATION_MS', 180_000, 15_000, 900_000);
     this.maxNoOwnerActivityMs = options.maxNoOwnerActivityMs ?? 60_000;
-    this.verifyBufferSamples = msToSamples(options.verifyBufferMs ?? 500);
-    this.verifyExtendedSamples = Math.round(this.verifyBufferSamples * 1.9);
+    const baseVerifyMs = options.verifyBufferMs ?? 500;
+    const resolvedIdleVerifyMs = options.idleVerifyBufferMs
+      ?? (options.verifyBufferMs !== undefined
+        ? options.verifyBufferMs
+        : (options.audioDecisionGate?.isEnabled() ? DEFAULT_IDLE_AUDIO_GATE_VERIFY_MS : baseVerifyMs));
+    this.verifyBufferSamples = msToSamples(baseVerifyMs);
+    this.idleVerifyBufferSamples = msToSamples(resolvedIdleVerifyMs);
+    this.verifyExtendedSamples = Math.round(Math.max(this.verifyBufferSamples, this.idleVerifyBufferSamples) * 1.9);
     this.endSilenceSamples = msToSamples(options.endSilenceMs ?? 700);
+    this.dynamicEndSilenceSamples = this.endSilenceSamples;
+    this.endpointProbeSilenceSamples = msToSamples(options.endpointProbeSilenceMs ?? DEFAULT_ENDPOINT_PROBE_SILENCE_MS);
+    this.endpointExtendSilenceSamples = msToSamples(options.endpointExtendSilenceMs ?? DEFAULT_ENDPOINT_EXTEND_SILENCE_MS);
+    this.endpointProbeGraceSamples = msToSamples(200);
     this.maxUtteranceSamples = msToSamples(options.maxUtteranceMs ?? 12_000);
     this.preRollSamplesLimit = msToSamples(200);
     this.responseTimeoutMs = options.responseTimeoutMs ?? 12_000;
@@ -719,6 +771,7 @@ export class XiaoaiLiveCallController {
     this.lockedAzimuthToleranceDeg = options.lockedAzimuthToleranceDeg ?? 60;
     this.midStreamCheckIntervalSamples = msToSamples(options.midStreamCheckIntervalMs ?? 1_200);
     this.midStreamWindowSamples = msToSamples(1_000);
+    this.getRecentTurns = options.getRecentTurns;
 
     this.onRunCommand = options.onRunCommand;
     this.onTurnTranscript = options.onTurnTranscript;
@@ -971,6 +1024,15 @@ export class XiaoaiLiveCallController {
     if (hadSilenceMarker && !assistantText) return;
     if (!assistantText && (!producedAudio || opts?.allowAudioOnlyFallback === false)) return;
     if (!userText && !assistantText) return;
+    if (userText) {
+      this.liveTurnHistory.push({ role: 'user', text: userText.slice(0, 140) });
+    }
+    if (assistantText) {
+      this.liveTurnHistory.push({ role: 'assistant', text: assistantText.slice(0, 140) });
+    }
+    while (this.liveTurnHistory.length > 4) {
+      this.liveTurnHistory.shift();
+    }
     void Promise.resolve(
       this.onTurnTranscript?.({
         userText,
@@ -1168,6 +1230,12 @@ export class XiaoaiLiveCallController {
         this.streamingSamples += c.length;
       }
       this.streamingSilenceSamples = 0;
+      this.streamingTurnEpoch++;
+      this.streamingPauseEpoch++;
+      this.endpointProbeInFlight = false;
+      this.endpointProbesUsed = 0;
+      this.endpointProbedThisPause = false;
+      this.dynamicEndSilenceSamples = this.endSilenceSamples;
       this.lastMidCheckSamples = 0;
       this.midCheckFailStreak = 0;
       this.midCheckInFlight = false;
@@ -1239,6 +1307,12 @@ export class XiaoaiLiveCallController {
       this.streamingSamples += c.length;
     }
     this.streamingSilenceSamples = 0;
+    this.streamingTurnEpoch++;
+    this.streamingPauseEpoch++;
+    this.endpointProbeInFlight = false;
+    this.endpointProbesUsed = 0;
+    this.endpointProbedThisPause = false;
+    this.dynamicEndSilenceSamples = this.endSilenceSamples;
     this.lastMidCheckSamples = 0;
     this.midCheckFailStreak = 0;
     this.midCheckInFlight = false;
@@ -1252,6 +1326,12 @@ export class XiaoaiLiveCallController {
   private finishUserStreaming(reason: string): void {
     if (this.closed || this.state !== 'streaming_user') return;
     this.verifyEpoch++;
+    this.streamingTurnEpoch++;
+    this.streamingPauseEpoch++;
+    this.endpointProbeInFlight = false;
+    this.endpointProbesUsed = 0;
+    this.endpointProbedThisPause = false;
+    this.dynamicEndSilenceSamples = this.endSilenceSamples;
     this.clearVerifyBuffers();
     const rem = this.encoder.flushRemaining();
     if (rem && rem.length > 0) {
@@ -1315,6 +1395,68 @@ export class XiaoaiLiveCallController {
     }
   }
 
+  private collectRecentTurns(): VoiceTurnContextItem[] {
+    const out: VoiceTurnContextItem[] = [];
+    try {
+      const external = this.getRecentTurns?.() ?? [];
+      for (const item of external.slice(-2)) {
+        if (item?.text?.trim()) out.push(item);
+      }
+    } catch {
+      // Ignore context lookup errors
+    }
+    for (const item of this.liveTurnHistory) {
+      out.push(item);
+    }
+    return out.slice(-4);
+  }
+
+  private async runEndpointProbe(
+    turnEpoch: number,
+    pauseEpoch: number,
+    probeAudio: Float32Array,
+    silenceSoFarMs: number,
+  ): Promise<void> {
+    const gate = this.audioDecisionGate;
+    if (!gate?.isEnabled()) {
+      this.endpointProbeInFlight = false;
+      return;
+    }
+    try {
+      const verdict = await gate.evaluate({
+        stage: 'endpoint_probe',
+        mode: 'live_call',
+        samples: probeAudio,
+        sampleRate: this.sampleRate,
+        silenceSoFarMs,
+        recentTurns: this.collectRecentTurns(),
+        speaker: this.activeSpeaker,
+      });
+      if (
+        this.closed
+        || this.state !== 'streaming_user'
+        || this.streamingTurnEpoch !== turnEpoch
+        || this.streamingPauseEpoch !== pauseEpoch
+      ) {
+        return;
+      }
+      this.log(`[audio-decision] ${verdict.summary}`);
+      if (verdict.endpointAction === 'early_end') {
+        this.finishUserStreaming('audio_decision_early_end');
+        return;
+      }
+      if (verdict.endpointAction === 'extend') {
+        this.dynamicEndSilenceSamples = Math.max(this.endSilenceSamples, this.endpointExtendSilenceSamples);
+      }
+    } catch (err) {
+      this.log(`[audio-decision] endpoint_probe 异常: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (this.streamingTurnEpoch === turnEpoch) {
+        this.endpointProbeInFlight = false;
+      }
+    }
+  }
+
   private async runSpeechVerification(
     epoch: number,
     origin: 'idle' | 'barge_in',
@@ -1322,100 +1464,132 @@ export class XiaoaiLiveCallController {
   ): Promise<void> {
     try {
       const candidate = concatSamples([...this.verifyPreRoll, ...this.verifyChunks]);
-      const useWakeRelief = origin !== 'barge_in' && Boolean(this.activeSpeaker);
-      let verdict = await this.evaluateSpeaker(candidate, { wakeVerified: useWakeRelief });
-      if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
-        return;
-      }
+      const gateEnforced = this.isSpeakerGateEnforced();
+      let matchedSpeaker: XiaoaiMatchedSpeaker | undefined = this.activeSpeaker;
 
-      const requiredThreshold = origin === 'barge_in'
-        ? Math.max(verdict.threshold, this.bargeInMinThreshold)
-        : (verdict.threshold > 0 ? Math.max(verdict.threshold, 0.28) : verdict.threshold);
-      let passed = verdict.matched && verdict.score >= requiredThreshold;
-
-      if (
-        !passed
-        && verdict.reason !== 'too_short'
-        && verdict.reason !== 'extract_failed'
-        && this.denoiserManager?.isModelReady()
-        && (
-          (origin === 'barge_in' && refRmsAtTrigger >= 0.0005 && verdict.score >= 0.16)
-          || (origin === 'idle' && verdict.score >= 0.14)
-        )
-      ) {
-        const denoised = await this.denoiserManager.denoiseAsync(candidate, this.sampleRate).catch(() => undefined);
+      if (gateEnforced) {
+        const useWakeRelief = origin !== 'barge_in' && Boolean(this.activeSpeaker);
+        let verdict = await this.evaluateSpeaker(candidate, { wakeVerified: useWakeRelief });
         if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
           return;
         }
-        if (denoised && denoised.length > 0) {
-          const denVerdict = await this.evaluateSpeaker(denoised, { wakeVerified: useWakeRelief });
+
+        const requiredThreshold = origin === 'barge_in'
+          ? Math.max(verdict.threshold, this.bargeInMinThreshold)
+          : (verdict.threshold > 0 ? Math.max(verdict.threshold, 0.28) : verdict.threshold);
+        let passed = verdict.matched && verdict.score >= requiredThreshold;
+
+        if (
+          !passed
+          && verdict.reason !== 'too_short'
+          && verdict.reason !== 'extract_failed'
+          && this.denoiserManager?.isModelReady()
+          && (
+            (origin === 'barge_in' && refRmsAtTrigger >= 0.0005 && verdict.score >= 0.16)
+            || (origin === 'idle' && verdict.score >= 0.14)
+          )
+        ) {
+          const denoised = await this.denoiserManager.denoiseAsync(candidate, this.sampleRate).catch(() => undefined);
           if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
             return;
           }
-          const denRequired = origin === 'barge_in'
-            ? Math.max(denVerdict.threshold, this.bargeInMinThreshold)
-            : (denVerdict.threshold > 0 ? Math.max(denVerdict.threshold, 0.28) : denVerdict.threshold);
-          if (denVerdict.matched && denVerdict.score >= denRequired) {
-            verdict = denVerdict;
-            passed = true;
+          if (denoised && denoised.length > 0) {
+            const denVerdict = await this.evaluateSpeaker(denoised, { wakeVerified: useWakeRelief });
+            if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
+              return;
+            }
+            const denRequired = origin === 'barge_in'
+              ? Math.max(denVerdict.threshold, this.bargeInMinThreshold)
+              : (denVerdict.threshold > 0 ? Math.max(denVerdict.threshold, 0.28) : denVerdict.threshold);
+            if (denVerdict.matched && denVerdict.score >= denRequired) {
+              verdict = denVerdict;
+              passed = true;
+            }
           }
         }
-      }
 
-      if (!passed) {
-        const minExtendableSamples = Math.round(this.sampleRate * 0.25);
-        if (
-          origin === 'idle'
-          && !this.verifyExtended
-          && verdict.reason !== 'too_short'
-          && verdict.reason !== 'extract_failed'
-          && verdict.score >= 0.18
-          && this.verifyBufferSamples >= minExtendableSamples
-        ) {
-          this.verifyExtended = true;
-          if (this.verifySamples >= this.verifyExtendedSamples) {
-            const nextEpoch = ++this.verifyEpoch;
-            void this.runSpeechVerification(nextEpoch, origin, refRmsAtTrigger);
+        if (!passed) {
+          const minExtendableSamples = Math.round(this.sampleRate * 0.25);
+          if (
+            origin === 'idle'
+            && !this.verifyExtended
+            && verdict.reason !== 'too_short'
+            && verdict.reason !== 'extract_failed'
+            && verdict.score >= 0.18
+            && this.verifyBufferSamples >= minExtendableSamples
+          ) {
+            this.verifyExtended = true;
+            if (this.verifySamples >= this.verifyExtendedSamples) {
+              const nextEpoch = ++this.verifyEpoch;
+              void this.runSpeechVerification(nextEpoch, origin, refRmsAtTrigger);
+              return;
+            }
+            this.verifyInFlight = false;
             return;
           }
-          this.verifyInFlight = false;
+
+          const candRms = computeRms(candidate);
+          const lastDoa = this.verifyLastDoa;
+          this.clearVerifyBuffers();
+
+          if (verdict.reason === 'too_short' || verdict.reason === 'extract_failed') {
+            this.log(
+              `${origin === 'barge_in' ? '插话' : '闲时'}音频过短/提取失败，跳过本轮判拒 (reason=${verdict.reason}, samples=${candidate.length}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
+            );
+            this.restoreAfterVerifyFailure(origin);
+            return;
+          }
+
+          if (origin === 'barge_in') {
+            this.log(
+              `插话声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
+            );
+            this.restoreAfterVerifyFailure('barge_in');
+            return;
+          }
+
+          this.consecutiveRejects++;
+          this.log(
+            `闲时声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
+          );
+
+          this.state = 'listening_idle';
+          if (this.consecutiveRejects >= this.noisyRoomRejectLimit) {
+            this.clampIdleTimerForNoisyRoom();
+          }
           return;
         }
 
-        const candRms = computeRms(candidate);
-        const lastDoa = this.verifyLastDoa;
-        this.clearVerifyBuffers();
+        if (verdict.speaker) {
+          matchedSpeaker = verdict.speaker;
+        }
+      }
 
-        if (verdict.reason === 'too_short' || verdict.reason === 'extract_failed') {
-          this.log(
-            `${origin === 'barge_in' ? '插话' : '闲时'}音频过短/提取失败，跳过本轮判拒 (reason=${verdict.reason}, samples=${candidate.length}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
-          );
+      if (this.audioDecisionGate?.isEnabled()) {
+        const decisionAudio = concatSamples([...this.verifyPreRoll, ...this.verifyChunks]);
+        const decisionVerdict = await this.audioDecisionGate.evaluate({
+          stage: origin === 'barge_in' ? 'live_barge_in' : 'live_idle_gate',
+          mode: 'live_call',
+          samples: decisionAudio,
+          sampleRate: this.sampleRate,
+          assistantSpeaking: origin === 'barge_in',
+          assistantSpeakingSnippet: origin === 'barge_in' ? this.currentTurnAssistantText : undefined,
+          recentTurns: this.collectRecentTurns(),
+          speaker: matchedSpeaker,
+        });
+        if (this.closed || this.verifyEpoch !== epoch || this.state !== 'verifying_speech') {
+          return;
+        }
+        this.log(`[audio-decision] ${decisionVerdict.summary}`);
+        if (decisionVerdict.shouldReject) {
+          this.clearVerifyBuffers();
           this.restoreAfterVerifyFailure(origin);
           return;
         }
-
-        if (origin === 'barge_in') {
-          this.log(
-            `插话声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
-          );
-          this.restoreAfterVerifyFailure('barge_in');
-          return;
-        }
-
-        this.consecutiveRejects++;
-        this.log(
-          `闲时声纹拒识 (score=${verdict.score.toFixed(3)} < ${requiredThreshold.toFixed(3)}, rejects=${this.consecutiveRejects}, rms=${candRms.toFixed(4)}, doa=${lastDoa ?? '-'})`,
-        );
-
-        this.state = 'listening_idle';
-        if (this.consecutiveRejects >= this.noisyRoomRejectLimit) {
-          this.clampIdleTimerForNoisyRoom();
-        }
-        return;
       }
 
-      if (verdict.speaker) {
-        this.activeSpeaker = verdict.speaker;
+      if (matchedSpeaker) {
+        this.activeSpeaker = matchedSpeaker;
       }
       const chunksToSend = [...this.verifyPreRoll, ...this.verifyChunks];
       this.clearVerifyBuffers();
@@ -1480,6 +1654,8 @@ export class XiaoaiLiveCallController {
     }
 
     const gateEnforced = this.isSpeakerGateEnforced();
+    const audioGateEnabled = Boolean(this.audioDecisionGate?.isEnabled());
+    const needsVerify = gateEnforced || audioGateEnabled;
 
     if (this.state === 'verifying_speech') {
       if (meta?.dominantAzimuthDeg !== undefined) {
@@ -1493,14 +1669,20 @@ export class XiaoaiLiveCallController {
       if (!this.verifyInFlight) {
         this.verifyChunks.push(samples);
         this.verifySamples += samples.length;
-        const targetSamples = this.verifyExtended ? this.verifyExtendedSamples : this.verifyBufferSamples;
-        const silenceCutoff = this.verifyExtended && this.verifySilenceSamples >= Math.round(this.sampleRate * 0.25);
+        const baseTarget = this.verifyOrigin === 'idle' ? this.idleVerifyBufferSamples : this.verifyBufferSamples;
+        const targetSamples = this.verifyExtended ? this.verifyExtendedSamples : baseTarget;
+        const shortIdleCutoff = this.verifyOrigin === 'idle'
+          && this.idleVerifyBufferSamples > this.verifyBufferSamples
+          && this.verifySamples >= Math.round(this.sampleRate * 0.25)
+          && this.verifySilenceSamples >= Math.round(this.sampleRate * 0.25);
+        const silenceCutoff = (this.verifyExtended && this.verifySilenceSamples >= Math.round(this.sampleRate * 0.25))
+          || shortIdleCutoff;
         if (this.verifySamples >= targetSamples || silenceCutoff) {
           this.verifyInFlight = true;
           const epoch = ++this.verifyEpoch;
           void this.runSpeechVerification(epoch, this.verifyOrigin, this.verifyTriggeredRefRms);
         }
-      } else if (this.verifySamples < Math.round(this.sampleRate * 1.2)) {
+      } else if (this.verifySamples < Math.round(this.sampleRate * 1.8)) {
         this.verifyChunks.push(samples);
         this.verifySamples += samples.length;
       }
@@ -1512,6 +1694,15 @@ export class XiaoaiLiveCallController {
       this.streamingSamples += samples.length;
       this.pushToEncoderAndSend([samples]);
       if (isSpeech) {
+        if (
+          this.streamingSilenceSamples > 0
+          || this.endpointProbedThisPause
+          || this.dynamicEndSilenceSamples !== this.endSilenceSamples
+        ) {
+          this.streamingPauseEpoch++;
+          this.endpointProbedThisPause = false;
+          this.dynamicEndSilenceSamples = this.endSilenceSamples;
+        }
         this.streamingSilenceSamples = 0;
       } else {
         this.streamingSilenceSamples += samples.length;
@@ -1532,7 +1723,36 @@ export class XiaoaiLiveCallController {
         }
       }
 
-      if (this.streamingSilenceSamples >= this.endSilenceSamples) {
+      const activeSpeechSamples = Math.max(0, this.streamingSamples - this.streamingSilenceSamples);
+      if (
+        audioGateEnabled
+        && !isSpeech
+        && !this.endpointProbeInFlight
+        && !this.endpointProbedThisPause
+        && this.endpointProbesUsed < MAX_ENDPOINT_PROBES_PER_UTTERANCE
+        && this.endSilenceSamples > Math.round(this.sampleRate * 0.35)
+        && activeSpeechSamples >= Math.round(this.sampleRate * 0.25)
+        && this.streamingSilenceSamples >= this.endpointProbeSilenceSamples
+      ) {
+        this.endpointProbeInFlight = true;
+        this.endpointProbedThisPause = true;
+        this.endpointProbesUsed++;
+        const turnEpoch = this.streamingTurnEpoch;
+        const pauseEpoch = this.streamingPauseEpoch;
+        const probeAudio = concatSpeechWindowForProbe(
+          this.streamingChunks,
+          this.streamingSilenceSamples,
+          Math.round(this.sampleRate * 0.12),
+          Math.round(this.sampleRate * 5),
+        );
+        const silenceSoFarMs = Math.round((this.streamingSilenceSamples / this.sampleRate) * 1000);
+        void this.runEndpointProbe(turnEpoch, pauseEpoch, probeAudio, silenceSoFarMs);
+      }
+
+      const effectiveEndSilenceSamples = this.endpointProbeInFlight
+        ? Math.max(this.dynamicEndSilenceSamples, this.endSilenceSamples + this.endpointProbeGraceSamples)
+        : this.dynamicEndSilenceSamples;
+      if (this.streamingSilenceSamples >= effectiveEndSilenceSamples) {
         this.finishUserStreaming('silence');
         return;
       }
@@ -1561,7 +1781,7 @@ export class XiaoaiLiveCallController {
         return;
       }
 
-      if (!gateEnforced) {
+      if (!needsVerify) {
         const noGateEchoFloor = Math.max(this.ambientRms * 3.0, refRms * 0.12);
         if (refRms >= 0.0005 && rms < noGateEchoFloor) {
           this.noGateBargeInSamples = 0;
@@ -1608,7 +1828,7 @@ export class XiaoaiLiveCallController {
       return;
     }
 
-    if (!gateEnforced) {
+    if (!needsVerify) {
       const chunks = [...this.preRollChunks, samples];
       this.preRollChunks = [];
       this.preRollSamples = 0;
@@ -1628,7 +1848,7 @@ export class XiaoaiLiveCallController {
     this.verifyInFlight = false;
     this.preRollChunks = [];
     this.preRollSamples = 0;
-    if (this.verifySamples >= this.verifyBufferSamples) {
+    if (this.verifySamples >= this.idleVerifyBufferSamples) {
       this.verifyInFlight = true;
       const epoch = ++this.verifyEpoch;
       void this.runSpeechVerification(epoch, 'idle', refRms);
@@ -1640,6 +1860,9 @@ export class XiaoaiLiveCallController {
     this.closed = true;
     this.state = 'closing';
     this.verifyEpoch++;
+    this.streamingTurnEpoch++;
+    this.streamingPauseEpoch++;
+    this.endpointProbeInFlight = false;
     this.clearIdleTimer();
     this.clearResponseTimer();
     if (this.maxCallTimer) {

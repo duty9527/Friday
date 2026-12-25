@@ -8,6 +8,7 @@ import {
   decideWorkerRoute,
   DEFAULT_GEMINI_DECISION_BASE_URL,
   evaluateSessionContinuity,
+  evaluateVoiceTurnDecision,
   evaluateWeiboInterest,
   evaluateWorkCompletion,
   GEMINI_DECISION_MODEL,
@@ -20,6 +21,8 @@ import {
   type SessionContinuityInput,
   type SessionContinuityResult,
   type ThinkingLevel,
+  type VoiceTurnDecisionInput,
+  type VoiceTurnDecisionResult,
   type WeiboInterestInput,
   type WeiboInterestResult,
 } from './decision.js';
@@ -1473,6 +1476,14 @@ export class ModelHub {
     const runtime = await this.ensureRuntime();
     const { credentials } = await this.resolveDecisionInfo(runtime);
     const res = await evaluateWeiboInterest(input, credentials, minProbability);
+    this.emitDecisionUsage(res.usage);
+    return res;
+  }
+
+  async evaluateVoiceTurnDecision(input: VoiceTurnDecisionInput): Promise<VoiceTurnDecisionResult> {
+    const runtime = await this.ensureRuntime();
+    const { credentials } = await this.resolveDecisionInfo(runtime);
+    const res = await evaluateVoiceTurnDecision(input, credentials);
     this.emitDecisionUsage(res.usage);
     return res;
   }

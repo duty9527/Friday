@@ -4,9 +4,17 @@ import { createRequire } from 'node:module';
 import { cpus } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
+import type { VoiceTurnContextItem } from '../decision.js';
 import { resolveEnv } from '../paths.js';
 import type { ImChannelConfig } from '../store.js';
 import type { XiaoaiMatchedSpeaker } from '../im/types.js';
+import {
+  DEFAULT_ENDPOINT_EXTEND_SILENCE_MS,
+  DEFAULT_ENDPOINT_PROBE_SILENCE_MS,
+  MAX_ENDPOINT_PROBES_PER_UTTERANCE,
+  type VoiceAudioGateVerdict,
+  type XiaoaiAudioDecisionGate,
+} from './audio-decision.js';
 import {
   escapeShellSingleQuote,
   isValidSshUserHost,
@@ -310,6 +318,10 @@ export interface XiaoaiKwsMonitorOptions {
   idleEnergyGate?: boolean;
   sshRunner?: XiaoaiSshRunner;
   speakerGate?: XiaoaiKwsSpeakerGate;
+  audioDecisionGate?: XiaoaiAudioDecisionGate;
+  endpointProbeSilenceMs?: number;
+  endpointExtendSilenceMs?: number;
+  getRecentTurns?: () => VoiceTurnContextItem[];
   resolveGoogleCredentials?: () => Promise<GoogleApiCredentials | undefined>;
   asrFetchImpl?: typeof fetch;
   preferFastLocalForTarget?: (channelId: string, targetId: string) => boolean;
@@ -319,7 +331,7 @@ export interface XiaoaiKwsMonitorOptions {
     channel: ImChannelConfig;
     target: XiaoaiSshTarget;
     keyword: string;
-    reason: 'timeout' | 'empty' | 'cancel' | 'error' | 'speaker_rejected';
+    reason: 'timeout' | 'empty' | 'cancel' | 'error' | 'speaker_rejected' | 'audio_gate_rejected';
     text?: string;
     explicitWake?: boolean;
   }) => Promise<void> | void;
@@ -503,6 +515,13 @@ interface ActiveWorker {
   liveNonOwnerStreak: number;
   lastLiveCheckSamples: number;
   liveCheckInFlight: boolean;
+  capturePauseEpoch: number;
+  endpointProbeInFlight: boolean;
+  endpointProbesUsed: number;
+  endpointProbedThisPause: boolean;
+  dynamicEndSilenceMs?: number;
+  lastAudioDecisionVerdict?: VoiceAudioGateVerdict;
+  lastAudioDecisionSpeechSamples: number;
   probeChunks: Float32Array[];
   probeMultiMics: Float32Array[][];
   probeMultiRef: Float32Array[];
@@ -553,6 +572,9 @@ interface CaptureMeta {
   noiseRearmCount?: number;
   wakeSpeaker?: XiaoaiMatchedSpeaker;
   wakeDoa?: number;
+  audioDecisionVerdict?: VoiceAudioGateVerdict;
+  audioDecisionSpeechSamples?: number;
+  speechOnlySamples?: number;
 }
 
 export function decodePcm16leToFloat32(
@@ -1122,6 +1144,8 @@ export class XiaoaiKwsMonitor {
   private readonly chimeDiscardMs: number;
   private readonly maxWaitSpeechMs: number;
   private readonly endSilenceMs: number;
+  private readonly endpointProbeSilenceMs: number;
+  private readonly endpointExtendSilenceMs: number;
   private readonly maxUtteranceMs: number;
   private readonly speechRmsThreshold: number;
   private readonly minWakeDurationMs: number;
@@ -1154,6 +1178,8 @@ export class XiaoaiKwsMonitor {
     this.chimeDiscardMs = options.chimeDiscardMs ?? DEFAULT_CHIME_DISCARD_MS;
     this.maxWaitSpeechMs = options.maxWaitSpeechMs ?? DEFAULT_MAX_WAIT_SPEECH_MS;
     this.endSilenceMs = options.endSilenceMs ?? DEFAULT_END_SILENCE_MS;
+    this.endpointProbeSilenceMs = options.endpointProbeSilenceMs ?? DEFAULT_ENDPOINT_PROBE_SILENCE_MS;
+    this.endpointExtendSilenceMs = options.endpointExtendSilenceMs ?? DEFAULT_ENDPOINT_EXTEND_SILENCE_MS;
     this.maxUtteranceMs = options.maxUtteranceMs ?? DEFAULT_MAX_UTTERANCE_MS;
     this.speechRmsThreshold = options.speechRmsThreshold ?? DEFAULT_SPEECH_RMS_THRESHOLD;
     this.minWakeDurationMs = options.minWakeDurationMs ?? (options.spotterFactory ? 0 : 240);
@@ -1446,6 +1472,13 @@ export class XiaoaiKwsMonitor {
         liveNonOwnerStreak: 0,
         lastLiveCheckSamples: 0,
         liveCheckInFlight: false,
+        capturePauseEpoch: 0,
+        endpointProbeInFlight: false,
+        endpointProbesUsed: 0,
+        endpointProbedThisPause: false,
+        dynamicEndSilenceMs: undefined,
+        lastAudioDecisionVerdict: undefined,
+        lastAudioDecisionSpeechSamples: 0,
         probeChunks: [],
         probeMultiMics: createEmptyMicArrays(),
         probeMultiRef: [],
@@ -1597,6 +1630,7 @@ export class XiaoaiKwsMonitor {
     worker.sawOwnerInLiveCapture = false;
     worker.liveNonOwnerStreak = 0;
     worker.lastLiveCheckSamples = 0;
+    this.resetAudioDecisionCaptureState(worker);
     worker.silenceSamples = 0;
     worker.utteranceSamples = 0;
     worker.captureMaxRms = 0;
@@ -1647,6 +1681,7 @@ export class XiaoaiKwsMonitor {
     worker.liveNonOwnerStreak = 0;
     worker.lastLiveCheckSamples = 0;
     worker.liveCheckInFlight = false;
+    this.resetAudioDecisionCaptureState(worker);
     worker.probeChunks = [];
     worker.probeMultiMics = createEmptyMicArrays();
     worker.probeMultiRef = [];
@@ -3549,6 +3584,16 @@ export class XiaoaiKwsMonitor {
     }
   }
 
+  private resetAudioDecisionCaptureState(worker: ActiveWorker): void {
+    worker.capturePauseEpoch++;
+    worker.endpointProbeInFlight = false;
+    worker.endpointProbesUsed = 0;
+    worker.endpointProbedThisPause = false;
+    worker.dynamicEndSilenceMs = undefined;
+    worker.lastAudioDecisionVerdict = undefined;
+    worker.lastAudioDecisionSpeechSamples = 0;
+  }
+
   private resetLiveCaptureTracking(worker: ActiveWorker, isFollowUp: boolean): void {
     worker.isFollowUpCapture = isFollowUp;
     worker.captureDeadlineAt = Date.now() + worker.currentMaxWaitMs;
@@ -3556,6 +3601,7 @@ export class XiaoaiKwsMonitor {
     worker.liveNonOwnerStreak = 0;
     worker.lastLiveCheckSamples = 0;
     worker.liveCheckInFlight = false;
+    this.resetAudioDecisionCaptureState(worker);
   }
 
   private invokeWake(
@@ -3595,7 +3641,7 @@ export class XiaoaiKwsMonitor {
   private cancelSpeakerLed(
     worker: ActiveWorker,
     keyword: string,
-    reason: 'timeout' | 'empty' | 'cancel' | 'error' | 'speaker_rejected' = 'cancel',
+    reason: 'timeout' | 'empty' | 'cancel' | 'error' | 'speaker_rejected' | 'audio_gate_rejected' = 'cancel',
     text?: string,
     explicitWake?: boolean,
   ): void {
@@ -4028,6 +4074,15 @@ export class XiaoaiKwsMonitor {
       this.pushChunksToLiveAsr(worker, [samples]);
       worker.utteranceSamples += samples.length;
       if (speech) {
+        if (
+          worker.silenceSamples > 0
+          || worker.endpointProbedThisPause
+          || worker.dynamicEndSilenceMs !== undefined
+        ) {
+          worker.capturePauseEpoch++;
+          worker.endpointProbedThisPause = false;
+          worker.dynamicEndSilenceMs = undefined;
+        }
         worker.silenceSamples = 0;
       } else {
         worker.silenceSamples += samples.length;
@@ -4055,16 +4110,176 @@ export class XiaoaiKwsMonitor {
     }
 
     const activeSpeechSamples = Math.max(0, worker.utteranceSamples - worker.silenceSamples);
-    const effectiveEndSilenceMs =
+    const audioGate = this.options.audioDecisionGate;
+    const preferFastLocal = this.options.preferFastLocalForTarget?.(worker.channel.id, worker.target.id) ?? false;
+    const gateBypassed = gate?.isBypassed?.(worker.channel.id, worker.target.id) ?? false;
+    if (
+      worker.speechStarted
+      && !speech
+      && audioGate?.isEnabled()
+      && !preferFastLocal
+      && !gateBypassed
+      && !worker.endpointProbeInFlight
+      && !worker.endpointProbedThisPause
+      && worker.endpointProbesUsed < MAX_ENDPOINT_PROBES_PER_UTTERANCE
+      && worker.currentEndSilenceMs > 350
+      && activeSpeechSamples >= msToSamples(250)
+      && worker.silenceSamples >= msToSamples(this.endpointProbeSilenceMs)
+    ) {
+      worker.endpointProbeInFlight = true;
+      worker.endpointProbedThisPause = true;
+      worker.endpointProbesUsed++;
+      const checkEpoch = worker.captureEpoch;
+      const pauseEpoch = worker.capturePauseEpoch;
+      const trimSilence = Math.max(0, worker.silenceSamples - msToSamples(120));
+      const rawTail = concatTrailingSamples(worker.audioChunks, msToSamples(5_000) + trimSilence);
+      const probeAudio = trimSilence > 0 && rawTail.length > trimSilence
+        ? rawTail.subarray(0, rawTail.length - trimSilence)
+        : rawTail;
+      const silenceSoFarMs = Math.round((worker.silenceSamples / SAMPLE_RATE) * 1000);
+      void this.runCaptureEndpointProbe(
+        worker,
+        spotter,
+        checkEpoch,
+        pauseEpoch,
+        probeAudio,
+        activeSpeechSamples,
+        silenceSoFarMs,
+      );
+    }
+
+    const baseEndSilenceMs =
       worker.currentEndSilenceMs >= DEFAULT_END_SILENCE_MS && activeSpeechSamples < msToSamples(SHORT_UTTERANCE_SPEECH_MS)
         ? Math.max(worker.currentEndSilenceMs, DEFAULT_SHORT_UTTERANCE_END_SILENCE_MS)
         : worker.currentEndSilenceMs;
+    const resolvedEndSilenceMs = worker.dynamicEndSilenceMs ?? baseEndSilenceMs;
+    const effectiveEndSilenceMs = worker.endpointProbeInFlight
+      ? Math.max(resolvedEndSilenceMs, this.endpointProbeSilenceMs + 500)
+      : resolvedEndSilenceMs;
 
     if (
       worker.silenceSamples >= msToSamples(effectiveEndSilenceMs)
       || worker.utteranceSamples >= msToSamples(worker.currentMaxUtteranceMs)
     ) {
       this.finishCaptureAndTranscribe(worker, spotter, false);
+    }
+  }
+
+  private async runCaptureEndpointProbe(
+    worker: ActiveWorker,
+    spotter: XiaoaiKwsSpotter,
+    checkEpoch: number,
+    pauseEpoch: number,
+    probeAudio: Float32Array,
+    speechOnlySamples: number,
+    silenceSoFarMs: number,
+  ): Promise<void> {
+    const audioGate = this.options.audioDecisionGate;
+    if (!audioGate?.isEnabled()) {
+      worker.endpointProbeInFlight = false;
+      return;
+    }
+    try {
+      const spkGate = this.options.speakerGate;
+      let probeSpeaker = worker.activeWakeSpeaker;
+      if (
+        worker.isFollowUpCapture
+        && spkGate
+        && spkGate.isActive(worker.channel, worker.target)
+        && !spkGate.isBypassed?.(worker.channel.id, worker.target.id)
+        && !worker.sawOwnerInLiveCapture
+      ) {
+        if (probeAudio.length < msToSamples(350)) {
+          return;
+        }
+        const spkParams = {
+          channel: worker.channel,
+          target: worker.target,
+          keyword: worker.activeKeyword,
+          samples: probeAudio,
+          sampleRate: SAMPLE_RATE,
+        };
+        const spkCheck = await (spkGate.verifyUtteranceAsync
+          ? spkGate.verifyUtteranceAsync(spkParams)
+          : Promise.resolve().then(() => spkGate.verifyUtterance(spkParams)));
+        if (
+          this.closed
+          || worker.stopped
+          || worker.mode !== 'capturing'
+          || worker.captureEpoch !== checkEpoch
+          || worker.capturePauseEpoch !== pauseEpoch
+        ) {
+          return;
+        }
+        if (!spkCheck.matched) {
+          return;
+        }
+        worker.sawOwnerInLiveCapture = true;
+        probeSpeaker = spkCheck.speaker ?? probeSpeaker;
+      }
+
+      const recentTurns = (() => {
+        try {
+          return this.options.getRecentTurns?.();
+        } catch {
+          return undefined;
+        }
+      })();
+      const verdict = await audioGate.evaluate({
+        stage: 'endpoint_probe',
+        mode: worker.isFollowUpCapture ? 'follow_up' : 'explicit_wake',
+        samples: probeAudio,
+        sampleRate: SAMPLE_RATE,
+        silenceSoFarMs,
+        recentTurns,
+        speaker: probeSpeaker,
+      });
+      if (
+        this.closed
+        || worker.stopped
+        || worker.mode !== 'capturing'
+        || worker.captureEpoch !== checkEpoch
+        || worker.capturePauseEpoch !== pauseEpoch
+      ) {
+        return;
+      }
+      console.log(`[xiaoai-audio-decision] ${worker.channel.id}/${worker.target.id}: ${verdict.summary}`);
+      worker.lastAudioDecisionVerdict = verdict;
+      worker.lastAudioDecisionSpeechSamples = speechOnlySamples;
+
+      if (worker.isFollowUpCapture && verdict.shouldReject) {
+        const remaining = worker.captureDeadlineAt - Date.now();
+        const savedMeta: CaptureMeta = {
+          keyword: worker.activeKeyword,
+          isFollowUp: true,
+          deadlineAt: worker.captureDeadlineAt,
+          endSilenceMs: worker.currentEndSilenceMs,
+          maxUtteranceMs: worker.currentMaxUtteranceMs,
+        };
+        if (this.rearmRemainingCaptureWindow(worker, spotter, remaining, savedMeta)) {
+          return;
+        }
+        const keyword = worker.activeKeyword;
+        worker.captureEpoch++;
+        this.resetWorkerCapture(worker, spotter);
+        this.cancelSpeakerLed(worker, keyword, 'audio_gate_rejected', undefined, false);
+        return;
+      }
+
+      if (verdict.endpointAction === 'early_end') {
+        this.finishCaptureAndTranscribe(worker, spotter, false);
+        return;
+      }
+
+      if (verdict.endpointAction === 'extend') {
+        worker.dynamicEndSilenceMs = Math.max(worker.currentEndSilenceMs, this.endpointExtendSilenceMs);
+      }
+    } catch (error) {
+      this.options.onError?.(worker.channel.id, error);
+    } finally {
+      if (worker.captureEpoch === checkEpoch) {
+        worker.endpointProbeInFlight = false;
+      }
     }
   }
 
@@ -4155,6 +4370,13 @@ export class XiaoaiKwsMonitor {
       noiseRearmCount: worker.noiseRearmCount,
       ...(worker.activeWakeSpeaker ? { wakeSpeaker: worker.activeWakeSpeaker } : {}),
       ...(worker.activeWakeDoa !== undefined ? { wakeDoa: worker.activeWakeDoa } : {}),
+      ...(worker.lastAudioDecisionVerdict
+        ? {
+            audioDecisionVerdict: worker.lastAudioDecisionVerdict,
+            audioDecisionSpeechSamples: worker.lastAudioDecisionSpeechSamples,
+          }
+        : {}),
+      speechOnlySamples: Math.max(0, worker.utteranceSamples - worker.silenceSamples),
     };
     const rawCaptured = concatFloat32Arrays(worker.audioChunks);
     const excessSilence = forceEndCapture ? 0 : Math.max(0, worker.silenceSamples - msToSamples(180));
@@ -4395,6 +4617,38 @@ export class XiaoaiKwsMonitor {
       this.notifySpeakerTranscribing(worker, keyword);
       try {
         const preferFastLocal = this.options.preferFastLocalForTarget?.(worker.channel.id, worker.target.id) ?? false;
+        const audioGate = this.options.audioDecisionGate;
+        let cachedFollowUpVerdict: VoiceAudioGateVerdict | undefined;
+        let followUpGatePromise: Promise<VoiceAudioGateVerdict | undefined> | undefined;
+        if (
+          captureMeta?.isFollowUp
+          && !preferFastLocal
+          && !gateBypassed
+          && audioGate?.isEnabled()
+        ) {
+          const cached = captureMeta.audioDecisionVerdict;
+          const speechLen = captureMeta.speechOnlySamples ?? audioForAsr.length;
+          const cachedLen = captureMeta.audioDecisionSpeechSamples ?? 0;
+          if (cached && Math.abs(speechLen - cachedLen) <= msToSamples(350)) {
+            cachedFollowUpVerdict = cached;
+          } else {
+            const recentTurns = (() => {
+              try {
+                return this.options.getRecentTurns?.();
+              } catch {
+                return undefined;
+              }
+            })();
+            followUpGatePromise = audioGate.evaluate({
+              stage: 'followup_gate',
+              mode: 'follow_up',
+              samples: audioForAsr,
+              sampleRate: SAMPLE_RATE,
+              recentTurns,
+              speaker: matchedSpeaker,
+            }).catch(() => undefined);
+          }
+        }
         let rawText = '';
         if (liveResultPromise && !speakerTrimmed && !usedSpatialRescue && !preferFastLocal) {
           const liveRes = await liveResultPromise;
@@ -4477,6 +4731,28 @@ export class XiaoaiKwsMonitor {
           );
           this.cancelSpeakerLed(worker, keyword, 'cancel', cleanText);
           return;
+        }
+        if (
+          captureMeta?.isFollowUp
+          && !explicitWake
+          && !isXiaoaiSilenceCommand(cleanText)
+          && (cachedFollowUpVerdict || followUpGatePromise)
+        ) {
+          const gateVerdict = cachedFollowUpVerdict ?? (await followUpGatePromise);
+          if (this.closed || worker.stopped) return;
+          if (gateVerdict && !cachedFollowUpVerdict) {
+            console.log(`[xiaoai-audio-decision] ${worker.channel.id}/${worker.target.id}: ${gateVerdict.summary}`);
+          }
+          if (gateVerdict?.shouldReject) {
+            if (worker.mode === 'kws' && worker.kwsStream) {
+              const remaining = captureMeta.deadlineAt - Date.now();
+              if (this.rearmRemainingCaptureWindow(worker, this.spotter, remaining, captureMeta)) {
+                return;
+              }
+            }
+            this.cancelSpeakerLed(worker, keyword, 'audio_gate_rejected', cleanText, false);
+            return;
+          }
         }
         if (this.options.onUtterance) {
           await this.options.onUtterance({
