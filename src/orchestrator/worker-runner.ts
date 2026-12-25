@@ -39,6 +39,8 @@ export interface Run {
   replyDeliveryAborted?: boolean;
   attachments?: AttachmentView[];
   pendingFollowupAttachments?: AttachmentView[];
+  approvedCommandHashes?: Set<string>;
+  inboxEventId?: string;
 }
 
 export interface ChatWork {
@@ -304,7 +306,15 @@ function extractStandaloneOuterJson(trimmed: string): string | undefined {
   return inner;
 }
 
-export function parseWorkerQuestion(raw: string): { question: string; options?: string[] } | undefined {
+export interface ParsedWorkerQuestion {
+  question: string;
+  options?: string[];
+  targetPaths?: string[];
+  command?: string;
+  recipient?: string;
+}
+
+export function parseWorkerQuestion(raw: string): ParsedWorkerQuestion | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   const tagMatch = /^\s*\[\[?ASK_BOSS\]?\]\s*[:：]?\s*([\s\S]+)$/i.exec(trimmed);
@@ -322,7 +332,22 @@ export function parseWorkerQuestion(raw: string): { question: string; options?: 
     const options = Array.isArray(parsed.options)
       ? parsed.options.filter((o): o is string => typeof o === 'string' && Boolean(o.trim())).map(o => o.trim().slice(0, 200)).slice(0, 6)
       : undefined;
-    return { question: question.slice(0, 1200), ...(options?.length ? { options } : {}) };
+    const targetPaths = Array.isArray(parsed.targetPaths)
+      ? parsed.targetPaths.filter((p): p is string => typeof p === 'string' && Boolean(p.trim())).map(p => p.trim().slice(0, 400)).slice(0, 16)
+      : undefined;
+    const command = typeof parsed.command === 'string' && parsed.command.trim()
+      ? parsed.command.trim().slice(0, 1200)
+      : undefined;
+    const recipient = typeof parsed.recipient === 'string' && parsed.recipient.trim()
+      ? parsed.recipient.trim().slice(0, 200)
+      : undefined;
+    return {
+      question: question.slice(0, 1200),
+      ...(options?.length ? { options } : {}),
+      ...(targetPaths?.length ? { targetPaths } : {}),
+      ...(command ? { command } : {}),
+      ...(recipient ? { recipient } : {}),
+    };
   } catch {
     return undefined;
   }

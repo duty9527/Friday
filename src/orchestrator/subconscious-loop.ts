@@ -10,6 +10,8 @@ import type { SemanticEmbedder } from '../semantic.js';
 import { formatDiaryLogicalDate, formatLocalDate, type DreamMaterial, type Store, type Task } from '../store.js';
 import type { ChatMessage, ModelTier, SubconsciousStatusView, ThinkingLevel } from '../view.js';
 import { parseStringArray, toolInput } from './router-tools.js';
+import { evaluateBackgroundBudget } from './budget-guard.js';
+import { mineRecurringWorkflowCandidates } from './workflow-miner.js';
 
 export interface SleepDriveInput {
   undigestedMessages: number;
@@ -470,6 +472,7 @@ export class SubconsciousController {
       return;
     }
     if (now - this.lastChatActivityAt < this.distillIdleMs()) return;
+    if (!evaluateBackgroundBudget(this.host.store, 'distiller', { now }).allowed) return;
 
     const state = this.host.store.distillerState();
     const pendingMsgs = this.host.store.conversation.allMessages(60)
@@ -522,6 +525,7 @@ export class SubconsciousController {
     });
     if (!drive.eligible) return;
     if (this.rand() >= drive.enterSleepProb) return;
+    if (!evaluateBackgroundBudget(this.host.store, 'dream', { now }).allowed) return;
 
     const enterRem = this.rand() < drive.remProb;
     const controller = new AbortController();
@@ -588,6 +592,11 @@ export class SubconsciousController {
       const lastHomeostasis = Math.max(this.lastHomeostasisAt, persistedHomeostasis);
       if (startWall - lastHomeostasis >= HOMEOSTASIS_MIN_INTERVAL_MS) {
         this.host.store.homeostaticSleepPass(startWall);
+        try {
+          mineRecurringWorkflowCandidates(this.host.store, startWall);
+        } catch {
+          // Zero-token workflow mining must never disrupt NREM homeostasis.
+        }
         this.lastHomeostasisAt = startWall;
         this.host.store.conversation.setMeta(HOMEOSTASIS_LAST_AT_META_KEY, { at: startWall });
       }
@@ -798,6 +807,7 @@ export class SubconsciousController {
       this.host.store.conversation.setMeta(EVENING_DIARY_STATE_META_KEY, decision.nextState);
     }
     if (decision.action !== 'run' || !decision.logicalDate) return;
+    if (!evaluateBackgroundBudget(this.host.store, 'evening_diary', { now }).allowed) return;
 
     const logicalDate = decision.logicalDate;
     const baseState = decision.nextState ?? savedState;

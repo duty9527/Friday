@@ -1176,6 +1176,13 @@ export class ImGateway {
     msg: ChatMessage,
     priorAttempts = 0,
   ): Promise<'delivered' | 'skipped' | 'retry'> {
+    // Hard Outbox tier gate: L0 (silent) and L1 (local/desktop aware only) never push to external IM channels.
+    if (msg.deliveryTier === 'L0' || msg.deliveryTier === 'L1') {
+      this.seenMessageVersions.set(msg.id, msg.version);
+      this.outboundRetryQueue.delete(msg.id);
+      return 'skipped';
+    }
+
     if (msg.origin?.channel === 'xiaoai' && msg.status === 'interrupted' && msg.source !== 'system') {
       this.seenMessageVersions.set(msg.id, msg.version);
       this.outboundRetryQueue.delete(msg.id);

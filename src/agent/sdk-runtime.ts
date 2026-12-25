@@ -38,6 +38,7 @@ import type { ModelTier, ModelTierConfig, WorkerProfile } from '../view.js';
 import { ANTIGRAVITY_PROVIDER_ID, AgyAgentPort } from './agy-runtime.js';
 import { buildAgentSystemPrompts, resourceLoader, type Role } from './prompts.js';
 import { isHostEventUserMessage, transformAgentContextMessages } from './router-diet.js';
+import { assessHighRiskBashCommand } from '../orchestrator/safety-guard.js';
 
 export interface AgentTool {
   name: string;
@@ -63,6 +64,8 @@ export interface AgentOptions {
   tier?: ModelTier;
   thinkingLevel?: ThinkingLevel;
   nativeTool?: (event: { id: string; name: string; phase: 'start' | 'end'; error?: boolean; interrupted?: boolean }) => void;
+  approvedCommandHashes?: ReadonlySet<string>;
+  segmentHandoffProvider?: () => string | undefined;
 }
 export interface AgentPort {
   sessionFile?: string;
@@ -82,7 +85,7 @@ export interface AgentFactory {
   resolveWorkerModel?: (input: WorkerModelResolutionInput) => { model: string; tier: ModelTier };
   updateModelConfig?: (tiers: ModelTierConfig, nextRouterProvider: string, nextRouterModelId: string, disabledProviders?: string[]) => void;
   onModelUsage?: (entry: {
-    actor: Exclude<Role, 'blogger' | 'observer'> | 'compaction';
+    actor: Exclude<Role, 'blogger' | 'observer' | 'verifier'> | 'compaction';
     sessionId: string;
     provider: string;
     model: string;
@@ -286,6 +289,23 @@ export function nativeDefinitions(cwd: string, options?: AgentOptions): ToolDefi
     execute: async (id, args, signal, update, context) => {
       signal?.throwIfAborted();
       options?.nativeTool?.({ id, name: definition.name, phase: 'start' });
+      if (definition.name === 'bash') {
+        const rawCmd = args && typeof args === 'object' && 'command' in (args as Record<string, unknown>)
+          ? String((args as Record<string, unknown>).command ?? '')
+          : '';
+        const risk = assessHighRiskBashCommand(rawCmd, { approvedCommandHashes: options?.approvedCommandHashes });
+        if (risk.blocked) {
+          options?.nativeTool?.({ id, name: definition.name, phase: 'end', error: true, interrupted: false });
+          return {
+            content: [{
+              type: 'text',
+              text: `[SAFETY_GUARD_BLOCKED] ${risk.reason}。请勿直接执行该高危不可逆命令；如确需执行，请立即输出 {"kind":"ASK_BOSS","question":${JSON.stringify(risk.suggestedQuestion)},"options":["批准执行","取消操作"],"command":${JSON.stringify(rawCmd.slice(0, 600))}} 等待老板拍板。`,
+            }],
+            details: { safetyRuleId: risk.ruleId, severity: risk.severity },
+            isError: true,
+          };
+        }
+      }
       try {
         const result = await definition.execute(id, args, signal, update, context);
         options?.nativeTool?.({ id, name: definition.name, phase: 'end', error: 'isError' in result && result.isError === true, interrupted: signal?.aborted });
@@ -414,12 +434,13 @@ export class SdkAgent implements AgentPort {
     private readonly role: Role = 'worker',
     private readonly primaryModel?: () => NonNullable<AgentSession['model']> | undefined,
     private readonly onModelUsage?: (entry: {
-      actor: Exclude<Role, 'blogger' | 'observer'> | 'compaction';
+      actor: Exclude<Role, 'blogger' | 'observer' | 'verifier'> | 'compaction';
       provider: string;
       model: string;
       status: 'completed' | 'failed' | 'interrupted';
       usage: unknown;
     }) => void,
+    private readonly segmentHandoffProvider?: () => string | undefined,
   ) {
     this.configuredModel = session.model;
     let turn: string | undefined;
@@ -427,7 +448,8 @@ export class SdkAgent implements AgentPort {
     const transform = session.agent.transformContext;
     session.agent.transformContext = async (messages, signal) => {
       const context = transform ? await transform(messages, signal) : messages;
-      const prepared = transformAgentContextMessages(context, this.role);
+      const handoff = this.role === 'router' ? this.segmentHandoffProvider?.() : undefined;
+      const prepared = transformAgentContextMessages(context, this.role, handoff ? { segmentHandoff: handoff } : undefined);
       if (turn && onEvent) {
         const roles: Record<string, number> = Object.create(null);
         for (const message of prepared) roles[message.role] = (roles[message.role] ?? 0) + 1;
@@ -448,7 +470,11 @@ export class SdkAgent implements AgentPort {
               : 'completed';
           try {
             this.onModelUsage?.({
-              actor: (this.role === 'blogger' || this.role === 'observer') ? 'dreamer' : this.role,
+              actor: (this.role === 'blogger' || this.role === 'observer')
+                ? 'dreamer'
+                : this.role === 'verifier'
+                  ? 'worker'
+                  : this.role,
               provider: event.message.provider || this.session.model?.provider || this.configuredModel?.provider || 'unknown',
               model: event.message.model || this.session.model?.id || this.configuredModel?.id || 'unknown',
               status: usageStatus,
@@ -1019,7 +1045,7 @@ export async function realFactory(home: string, config: {
       let selectedModel = role === 'router' ? activeRouterModel : activeWorkerModel;
       let effectiveProvider = role === 'router' ? routerProvider : activeProvider;
       let cliModelId: string | undefined;
-      const isEphemeralRole = role === 'dreamer' || role === 'distiller' || role === 'blogger' || role === 'observer';
+      const isEphemeralRole = role === 'dreamer' || role === 'distiller' || role === 'blogger' || role === 'observer' || role === 'verifier';
       const requestedWorkerModel = (role === 'worker' || isEphemeralRole)
         ? (options?.model || options?.tier
             ? resolveWorkerModelFromTiers(currentModelTiers, { model: options.model, tier: options.tier, profile: options.profile }).model
@@ -1131,7 +1157,7 @@ export async function realFactory(home: string, config: {
       }
       if (!isEphemeralRole) await mkdir(sessionDir, { recursive: true, mode: 0o700 });
       const native = role === 'worker' && options?.execution === 'native';
-      const dreamerReadonly = role === 'dreamer' && options?.execution === 'native';
+      const readonlyTools = (role === 'dreamer' || role === 'verifier') && options?.execution === 'native';
       const cwd = (native || isEphemeralRole) ? options?.cwd ?? process.cwd() : sessionDir;
       const customTools: ToolDefinition[] = tools.map(tool => ({
         name: tool.name,
@@ -1145,7 +1171,7 @@ export async function realFactory(home: string, config: {
         },
       }));
       if (native) customTools.push(...nativeDefinitions(cwd, options));
-      if (dreamerReadonly) customTools.push(...readonlyDefinitions(cwd));
+      if (readonlyTools) customTools.push(...readonlyDefinitions(cwd));
       const { systemPrompt, promptSuffix } = buildAgentSystemPrompts({ home, role, native, profile: options?.profile });
       if (options?.restore && !hasPersistedRestore && !isEphemeralRole) {
         console.warn('[sdk-runtime] ignoring unpersisted checkpoint session file; starting fresh session');
@@ -1193,7 +1219,7 @@ export async function realFactory(home: string, config: {
             baseDelayMs: config.retry?.baseDelayMs ?? 2000,
             maxAgentDelayMs: config.retry?.maxAgentDelayMs ?? 30000,
           },
-          compaction: { enabled: role !== 'router' && role !== 'distiller' },
+          compaction: { enabled: role !== 'router' && role !== 'distiller' && role !== 'verifier' },
         }),
       });
       const active = session.getActiveToolNames().sort();
@@ -1217,6 +1243,7 @@ export async function realFactory(home: string, config: {
             sessionId: id,
           });
         },
+        options?.segmentHandoffProvider,
       );
     },
   };

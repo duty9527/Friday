@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Conversation } from '../conversation.js';
 import type { InputFile } from '../files.js';
-import type { DecisionSource, ModelTier, PendingQuestion, QualityGateAssessment, RunInitiator, ThinkingLevel, MessageOrigin, WorkerProfile } from '../view.js';
+import type { DecisionSource, DeliveryVerifierResult, MachineCheckResult, ModelTier, PendingQuestion, QualityGateAssessment, RunInitiator, ThinkingLevel, MessageOrigin, WorkerProfile } from '../view.js';
 
 export type TaskStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
@@ -39,6 +39,8 @@ export interface Task {
   decisionConfidence?: number;
   skipQualityGate?: boolean;
   qualityGate?: QualityGateAssessment;
+  machineCheck?: MachineCheckResult;
+  verifierResult?: DeliveryVerifierResult;
   pendingQuestion?: PendingQuestion;
   initiator?: RunInitiator;
   timerId?: string;
@@ -462,6 +464,18 @@ export class TaskStore {
       for (const row of this.db.prepare("SELECT body FROM tasks WHERE (CASE WHEN json_valid(body) THEN json_extract(body,'$.status') END) IN ('running','queued') ORDER BY rowid").all()) {
         const task = parseJsonSafe<Task>(row.body);
         if (!task) continue;
+        // If a Worker already persisted a full report and has a pending durable WORKER_REPORT inbox entry,
+        // keep it eligible for automatic report delivery after restart instead of blindly marking paused.
+        const hasPendingReport = Boolean(
+          task.report
+          && this.db
+            .prepare("SELECT 1 FROM inbox_events WHERE task_id=? AND kind='WORKER_REPORT' AND status IN ('pending','processing') LIMIT 1")
+            .get(task.id),
+        );
+        if (hasPendingReport) {
+          this.notice(task.id, 'report_recovery_queued', '服务已重启：检测到已完成报告待 Router 验收交付，将通过持久化收件箱继续审核。');
+          continue;
+        }
         const priorQuestion = task.pendingQuestion?.question;
         delete task.pendingQuestion;
         task.revision++;

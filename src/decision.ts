@@ -96,6 +96,14 @@ export interface CompletionEvaluationInput {
   succeededOps: number;
   failedOps: number;
   skipRemote?: boolean;
+  machineCheck?: {
+    passed: boolean;
+    warnings: string[];
+    unverifiedCodeEdits?: boolean;
+    missingReferencedFiles?: string[];
+    placeholderHits?: string[];
+    gitChangedFiles?: string[];
+  };
 }
 
 export interface CompletionEvaluationResult {
@@ -780,6 +788,32 @@ function heuristicCompletionAssessment(input: CompletionEvaluationInput): Qualit
       evaluatedAt: now,
     };
   }
+  if (input.machineCheck && !input.machineCheck.passed) {
+    if ((input.machineCheck.missingReferencedFiles?.length ?? 0) > 0 || (input.machineCheck.placeholderHits?.length ?? 0) > 0) {
+      return {
+        score: 1.2,
+        maxScore: 3,
+        confidence: 0.78,
+        supplementProbability: 0.78,
+        shouldSupplement: true,
+        missingAspect: 'incomplete_requirements',
+        source: 'heuristic',
+        evaluatedAt: now,
+      };
+    }
+    if (input.machineCheck.unverifiedCodeEdits && input.profile === 'coding') {
+      return {
+        score: 1.4,
+        maxScore: 3,
+        confidence: 0.74,
+        supplementProbability: 0.72,
+        shouldSupplement: true,
+        missingAspect: 'missing_verification',
+        source: 'heuristic',
+        evaluatedAt: now,
+      };
+    }
+  }
   const hasEvidence = input.succeededOps > 0 || report.length >= 40;
   return {
     score: hasEvidence ? 2.5 : 2.0,
@@ -826,6 +860,7 @@ export async function evaluateWorkCompletion(
     profile: input.profile ?? 'general',
     ...(input.followups?.length ? { followups: input.followups.slice(-6).map(f => f.slice(0, 400)) } : {}),
     toolStats: { succeededOps: input.succeededOps, failedOps: input.failedOps },
+    ...(input.machineCheck ? { machineCheck: input.machineCheck } : {}),
     report: input.report.slice(0, 3500),
   });
 

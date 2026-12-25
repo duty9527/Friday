@@ -123,7 +123,7 @@ export class Conversation {
       return this.get(body.id);
     });
   }
-  update(id: string, patch: Partial<Pick<ChatMessage, 'text' | 'status' | 'reason' | 'routing' | 'origin' | 'paths' | 'attachments' | 'sessionId' | 'sessionLink' | 'suppressXiaoaiSpeech'>>) {
+  update(id: string, patch: Partial<Pick<ChatMessage, 'text' | 'status' | 'reason' | 'routing' | 'origin' | 'paths' | 'attachments' | 'sessionId' | 'sessionLink' | 'suppressXiaoaiSpeech' | 'deliveryTier'>>) {
     return this.atomic(() => {
       if ('text' in patch && patch.text !== undefined && patch.text.length > MAX_MESSAGE_TEXT_LENGTH) {
         throw new Error('Message exceeds 65536 character limit');

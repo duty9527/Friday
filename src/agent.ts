@@ -1,14 +1,19 @@
 export type { Role } from './agent/prompts.js';
 export { buildAgentSystemPrompts, buildPluginCapabilitiesPrompt, resourceLoader } from './agent/prompts.js';
 export {
+  buildRuleBasedSegmentHandoff,
   compactHostEventText,
+  estimateRouterContextTokens,
   pruneRouterContextMessages,
   ROUTER_CONTEXT_KEEP_MAX,
   ROUTER_CONTEXT_PRUNE_STEP,
   ROUTER_HISTORICAL_ASSISTANT_TEXT_MAX_CHARS,
   ROUTER_HISTORICAL_TOOL_ARG_MAX_CHARS,
   ROUTER_HISTORICAL_TOOL_RESULT_MAX_CHARS,
+  ROUTER_SOFT_COMPACT_RATIO,
+  shouldTriggerSoftHandoff,
   transformAgentContextMessages,
+  type RouterContextTransformOptions,
 } from './agent/router-diet.js';
 export {
   extractCurrentTurnAssistantText,

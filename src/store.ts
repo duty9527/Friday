@@ -13,6 +13,14 @@ import type {
 } from './store/consolidation-store.js';
 import { ConsolidationStore } from './store/consolidation-store.js';
 import {
+  extractExplicitConstraints,
+  HarnessStore,
+  type InboxEventKind,
+  type InboxEventRecord,
+  type InboxEventStatus,
+  type RouterSegmentHandoff,
+} from './store/harness-store.js';
+import {
   memoryDocumentText,
   MemoryStore,
   type SaveMemoryInput,
@@ -114,8 +122,12 @@ export type {
   UsageStatus,
   UsageTodaySummary,
   UsageTotalsView,
+  InboxEventKind,
+  InboxEventRecord,
+  InboxEventStatus,
+  RouterSegmentHandoff,
 };
-export { formatDiaryLogicalDate, formatLocalDate, memoryDocumentText, normalizeDiaryMood, NoteConflictError, TaskConflictError, validateDateString };
+export { extractExplicitConstraints, formatDiaryLogicalDate, formatLocalDate, memoryDocumentText, normalizeDiaryMood, NoteConflictError, TaskConflictError, validateDateString };
 
 /**
  * Unified persistence facade delegating to specialized SQLite sub-stores while
@@ -129,6 +141,7 @@ export class Store {
   private readonly notebook: NotebookStore;
   private readonly consolidation: ConsolidationStore;
   private readonly usage: UsageStore;
+  readonly harness: HarnessStore;
   readonly conversation: Conversation;
 
   constructor(readonly home: string) {
@@ -147,6 +160,7 @@ export class Store {
       this.conversation,
     );
     this.usage = new UsageStore(this.sqlite.db, atomic);
+    this.harness = new HarnessStore(this.sqlite.db, atomic);
   }
 
   attachSemanticEngine(engine?: SemanticEmbedder): void {
@@ -537,7 +551,7 @@ export class Store {
     return this.usage.getUsagePrefs();
   }
 
-  setUsagePrefs(patch: { currency?: UsageCurrency; usdToCnyRate?: number }): UsagePreferences {
+  setUsagePrefs(patch: UsagePrefsPatch): UsagePreferences {
     return this.usage.setUsagePrefs(patch);
   }
 
@@ -548,6 +562,7 @@ export class Store {
   // --- Recovery & Lifecycle ---
   recover(): void {
     this.transaction(() => {
+      this.harness.releaseExpiredInboxLeases();
       this.tasks.recoverTasks();
       this.conversation.recover();
       this.usage.backfillFromJournalIfNeeded();

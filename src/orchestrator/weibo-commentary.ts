@@ -24,6 +24,7 @@ import {
   type WeiboGroupRelayBatch,
 } from '../weibo-observer.js';
 import { isRunningUnderNodeTest } from './subconscious-loop.js';
+import { evaluateBackgroundBudget } from './budget-guard.js';
 
 export const WEIBO_COMMENTARY_STATE_META_KEY = 'weibo_commentary_state';
 const MAX_SEEN_IDS = 600;
@@ -1360,6 +1361,7 @@ export class WeiboCommentaryController {
     if (!config.enabled) return;
     const intervalMs = this.overrideIntervalMs ?? Math.max(15_000, config.pollIntervalSec * 1000);
     if (this.lastTickAt > 0 && nowMs - this.lastTickAt < intervalMs) return;
+    if (!evaluateBackgroundBudget(this.host.store, 'weibo_commentary', { now: nowMs }).allowed) return;
 
     this.lastTickAt = nowMs;
     this.activeJob = this.runCycle()

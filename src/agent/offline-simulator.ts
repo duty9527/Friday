@@ -262,7 +262,7 @@ export function offlineFactory(delayMs = 100): AgentFactory {
                 instruction: `[已完成补查] 补充核查：${supplementDirective}`,
                 summary: `自动发起补查：${supplementDirective}`,
               }));
-              return respond('好的老板，任务已下发。');
+              return respond('收到，后台继续补充核查。');
             }
             if (/\[INFINITE_SUPPLEMENT\]/i.test(taskPrompt) && tools.some(t => t.name === 'start_work')) {
               try {
@@ -270,7 +270,7 @@ export function offlineFactory(delayMs = 100): AgentFactory {
                   instruction: '[INFINITE_SUPPLEMENT] 继续补查 round',
                   summary: '自动追派补查',
                 }));
-                return respond('好的老板，任务已下发。');
+                return respond('收到，后台继续补查。');
               } catch (err) {
                 return respond(`[OFFLINE SIMULATION] 已触发自动补查上限保护（${err instanceof Error ? err.message : String(err)}），现汇总已得结论：\n${(report || '（无报告正文）').slice(0, 300)}`);
               }

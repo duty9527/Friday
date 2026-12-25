@@ -4,9 +4,19 @@ import { existsSync } from 'node:fs';
 import { rm, stat, realpath } from 'node:fs/promises';
 import { isAbsolute, join, dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { inferModelTier, isRetryableModelError, type AgentFactory, type AgentPort } from './agent.js';
+import {
+  buildRuleBasedSegmentHandoff,
+  inferModelTier,
+  isRetryableModelError,
+  ROUTER_CONTEXT_KEEP_MAX,
+  ROUTER_CONTEXT_PRUNE_STEP,
+  type AgentFactory,
+  type AgentPort,
+} from './agent.js';
 import { publicData } from './conversation.js';
 import { GEMINI_DECISION_MODEL, isGeminiDecisionSource } from './decision.js';
+import { runPreDeliveryMachineCheck, runReadonlyDeliveryVerifier } from './orchestrator/delivery-check.js';
+import { computeApprovalBinding, verifyApprovalBinding } from './orchestrator/safety-guard.js';
 import { Executor } from './executor.js';
 import { readSnapshot, snapshot, type InputFile } from './files.js';
 import { classifyBashCommandCs80Scene, notifyCs80Scene, type Cs80SceneId } from './cs80-scene.js';
@@ -102,18 +112,22 @@ import {
   formatTaskSessionId,
   resolveRuntimeMessageSession,
 } from './session.js';
-import { Store, type Operation, type Task, type TaskStatus, type Timer, type UsageActor } from './store.js';
+import { extractExplicitConstraints, Store, type Operation, type Task, type TaskStatus, type Timer, type UsageActor } from './store.js';
 import { PromptTrace } from './trace.js';
 import type {
   AttachmentView,
   ChatMessage,
   DecisionSource,
+  DeliveryVerifierResult,
+  MachineCheckResult,
   MainView,
   MessageOrigin,
   ModelTier,
   ModelTierConfig,
+  QualityGateAssessment,
   RunInitiator,
   ThinkingLevel,
+  WorkflowCandidate,
   WorkerProfile,
 } from './view.js';
 
@@ -191,6 +205,23 @@ export class Coordinator {
   private readonly runs = new Map<string, Run>();
   private readonly activeWorkerSlots = new Set<string>();
   private readonly queuedWorkers: Array<{ run: Run; isChatWork: boolean; launchWork: () => Promise<void> }> = [];
+  private readonly slotWaiters: Array<{ run: Run; resolve: () => void; reject: (reason?: unknown) => void }> = [];
+  private readonly reportBatchBuckets = new Map<
+    string,
+    {
+      timer?: NodeJS.Timeout;
+      items: Array<{
+        run: Run;
+        task: Task;
+        report: string;
+        qualityGate: QualityGateAssessment;
+        machineCheck: MachineCheckResult;
+        verifierResult?: DeliveryVerifierResult;
+        inboxEventId?: string;
+        resolve: (result: { delivered?: string; silentHandoff: boolean; acceptedByRouter: boolean; savedMemory: boolean; stopped?: boolean; failed?: boolean }) => void;
+      }>;
+    }
+  >();
   private readonly jobs = new Set<Promise<void>>();
   private readonly submissions = new Set<Promise<Task>>();
   private readonly closingAbort = new AbortController();
@@ -233,6 +264,8 @@ export class Coordinator {
       cameraStorageWatchdogEnabled?: boolean;
       cameraStorageCheckIntervalMs?: number;
       cameraStorageInitialDelayMs?: number;
+      reportCoalesceMs?: number;
+      enableReadonlyVerifier?: boolean;
     },
   ) {
     this.store = new Store(home);
@@ -389,6 +422,14 @@ export class Coordinator {
 
   checkCameraStorageNow(options?: { force?: boolean }) {
     return this.cameraStorageWatchdog.runCheckOnce(options);
+  }
+
+  listWorkflowCandidates(status?: WorkflowCandidate['status']): WorkflowCandidate[] {
+    return this.store.harness.listWorkflowCandidates(status ? { status } : undefined);
+  }
+
+  respondWorkflowCandidate(id: string, status: 'accepted' | 'snoozed' | 'dismissed'): WorkflowCandidate {
+    return this.store.harness.setWorkflowCandidateStatus(id, status);
   }
 
   subscribeOutbound(listener: () => void): () => void {
@@ -573,8 +614,123 @@ export class Coordinator {
     this.router = await this.createRouter(true);
     this.im.start();
     this.startSemanticWarmup();
+    this.recoverPendingInboxReports();
     if (!this.closing && !this.timer) {
       this.timer = setInterval(() => this.tick(), 200);
+    }
+  }
+
+  private resolveReportCoalesceMs(): number {
+    if (this.subconsciousRuntime?.reportCoalesceMs !== undefined) {
+      return Math.max(0, Math.trunc(this.subconsciousRuntime.reportCoalesceMs));
+    }
+    const raw = resolveEnv('FRIDAY_REPORT_COALESCE_MS');
+    if (raw !== undefined) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) return Math.trunc(parsed);
+    }
+    return this.factory.mode === 'real' && !isRunningUnderNodeTest() ? 2_000 : 0;
+  }
+
+  private recoverPendingInboxReports(): void {
+    const pending = this.store.harness.listPendingInbox('WORKER_REPORT', 20);
+    for (const item of pending) {
+      if (!item.taskId) {
+        this.store.harness.settleInbox(item.id, 'failed');
+        continue;
+      }
+      let task: Task;
+      try {
+        task = this.store.get(item.taskId);
+      } catch {
+        this.store.harness.settleInbox(item.id, 'failed');
+        continue;
+      }
+      if (!task.report || !['queued', 'running'].includes(task.status)) {
+        this.store.harness.settleInbox(item.id, 'done');
+        continue;
+      }
+      const run: Run = {
+        id: task.id,
+        revision: task.revision,
+        controller: new AbortController(),
+        jobs: 0,
+        activeCalls: 0,
+        clockUncertain: false,
+        reads: new Map(),
+        completions: [],
+        deliveringReport: true,
+        lastTick: performance.now(),
+        lastWall: Date.now(),
+        inboxEventId: item.id,
+      };
+      this.runs.set(task.id, run);
+      this.activeWorkerSlots.add(task.id);
+      this.launch(run, async () => {
+        const current = this.store.get(task.id);
+        const report = current.report ?? '';
+        const machineCheck: MachineCheckResult = current.machineCheck ?? {
+          checkedAt: Date.now(),
+          passed: true,
+          warnings: [],
+          failedOpCount: 0,
+          needsReadonlyVerify: false,
+        };
+        const qualityGate: QualityGateAssessment = current.qualityGate ?? {
+          score: 2.5,
+          maxScore: 3,
+          confidence: 0.7,
+          supplementProbability: 0.1,
+          shouldSupplement: false,
+          missingAspect: 'none',
+          source: 'heuristic',
+          evaluatedAt: Date.now(),
+        };
+        const outcome = await this.deliverSingleWorkerReport({
+          run,
+          task: current,
+          report,
+          qualityGate,
+          machineCheck,
+          verifierResult: current.verifierResult,
+          inboxEventId: item.id,
+        });
+        if (!this.valid(run)) return;
+        if (outcome.stopped) {
+          this.finish(run, 'completed', '汇报播报已停止；完整报告已保留', report);
+          return;
+        }
+        if (outcome.failed) {
+          this.finish(run, 'completed', undefined, report, report);
+          return;
+        }
+        this.finish(run, 'completed', undefined, report, outcome.silentHandoff ? report : outcome.delivered);
+      });
+    }
+  }
+
+  private refreshSegmentHandoffIfNeeded(): void {
+    try {
+      const recent = this.store.conversation.allMessages(160).reverse();
+      if (recent.length <= ROUTER_CONTEXT_KEEP_MAX + ROUTER_CONTEXT_PRUNE_STEP) return;
+      const existing = this.store.harness.getSegmentHandoff();
+      const targetCovered = Math.floor((recent.length - ROUTER_CONTEXT_KEEP_MAX) / ROUTER_CONTEXT_PRUNE_STEP) * ROUTER_CONTEXT_PRUNE_STEP;
+      if (targetCovered <= 0 || (existing && existing.coveredCount >= targetCovered)) return;
+      const dropped = recent.slice(0, targetCovered).map(m => ({ role: m.role, content: m.text }));
+      const summary = buildRuleBasedSegmentHandoff(dropped, existing?.summary);
+      if (!summary.trim()) return;
+      this.store.harness.saveSegmentHandoff({
+        segmentIndex: (existing?.segmentIndex ?? 0) + 1,
+        coveredCount: targetCovered,
+        coveredUpToSeq: recent[targetCovered - 1]?.seq,
+        summary,
+        keyPaths: [],
+        activeDecisions: [],
+        generatedAt: Date.now(),
+        source: 'rule_fallback',
+      });
+    } catch {
+      // Never allow background handoff refresh to disturb interactive turns.
     }
   }
 
@@ -650,6 +806,7 @@ export class Coordinator {
     const router = await this.factory.create('router', 'router', tools, {
       restore: validRestore,
       onEvent: event => this.currentTurn?.routerTrace?.observe(event),
+      segmentHandoffProvider: () => this.store.harness.getSegmentHandoff()?.summary,
     });
     this.lastRouterChatSeq = checkpoint
       ? (typeof checkpoint.lastChatSeq === 'number' ? checkpoint.lastChatSeq : (this.store.conversation.allMessages(1)[0]?.seq ?? 0))
@@ -854,7 +1011,7 @@ export class Coordinator {
           },
         };
       })(),
-      works: recent.map(({ id, prompt, status, mode, createdAt, activeMs, limitMs, reason, sessionId, originMessageId, parentTaskId, cwd, execution, profile, workerModel, modelTier, thinkingLevel, decisionSource, skipQualityGate, qualityGate, pendingQuestion, initiator, timerId }) => {
+      works: recent.map(({ id, prompt, status, mode, createdAt, activeMs, limitMs, reason, sessionId, originMessageId, parentTaskId, cwd, execution, profile, workerModel, modelTier, thinkingLevel, decisionSource, skipQualityGate, qualityGate, machineCheck, verifierResult, pendingQuestion, initiator, timerId }) => {
         const concurrentTaskIds = execution === 'native' && ['queued', 'running'].includes(status) ? this.concurrentTasksInCwd(cwd, id) : undefined;
         return {
           id,
@@ -875,6 +1032,8 @@ export class Coordinator {
           ...(decisionSource ? { decisionSource } : {}),
           ...(skipQualityGate ? { skipQualityGate: true } : {}),
           ...(qualityGate ? { qualityGate } : {}),
+          ...(machineCheck ? { machineCheck } : {}),
+          ...(verifierResult ? { verifierResult } : {}),
           ...(workerModel ? { workerModel } : {}),
           ...(pendingQuestion ? { pendingQuestion } : {}),
           ...(concurrentTaskIds?.length ? { concurrentTaskIds } : {}),
@@ -1271,6 +1430,9 @@ export class Coordinator {
                   }
                 }
                 const promptWorks = compactRouterChatWorks(knownWorks, deliveryChannel === 'xiaoai' ? 2 : 3);
+                const workingLedger = deliveryChannel === 'xiaoai'
+                  ? undefined
+                  : this.store.harness.buildWorkingLedgerDigest(1000);
                 payload = JSON.stringify({
                   kind: 'CHAT',
                   localTime: formatRouterLocalTime(),
@@ -1282,6 +1444,7 @@ export class Coordinator {
                   execution: this.factory.nativeTools ? 'native' : 'snapshot',
                   cwd: process.cwd(),
                   memoryDirectory: promptMemoryDirectory,
+                  ...(workingLedger ? { workingLedger } : {}),
                   ...(imChannels.length ? { imChannels } : {}),
                   ...(promptAutoRecalled.length ? { autoRecalled: promptAutoRecalled } : {}),
                   ...(subconscious ? { subconscious } : {}),
@@ -1322,6 +1485,9 @@ export class Coordinator {
                   this.checkpoint();
                 }
               });
+              if (!isMemberSpeaker) {
+                this.refreshSegmentHandoffIfNeeded();
+              }
               this.notifyOutbound();
               return;
             } catch (error) {
@@ -1458,8 +1624,52 @@ export class Coordinator {
     }
   }
 
+  private releaseWorkerSlot(taskId: string): void {
+    this.activeWorkerSlots.delete(taskId);
+    this.pumpWorkerQueue();
+  }
+
+  private acquireWorkerSlot(run: Run): Promise<void> {
+    const limit = resolveMaxConcurrentWorkers();
+    if (this.activeWorkerSlots.has(run.id)) return Promise.resolve();
+    if (this.activeWorkerSlots.size < limit && this.slotWaiters.length === 0) {
+      this.activeWorkerSlots.add(run.id);
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      const entry = {
+        run,
+        resolve: () => {
+          run.controller.signal.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        reject: (err?: unknown) => {
+          run.controller.signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      };
+      const onAbort = () => {
+        const idx = this.slotWaiters.indexOf(entry);
+        if (idx >= 0) this.slotWaiters.splice(idx, 1);
+        reject(run.controller.signal.reason ?? new Error('Task stopped while waiting for worker concurrency slot'));
+      };
+      if (run.controller.signal.aborted || this.closing) {
+        onAbort();
+        return;
+      }
+      run.controller.signal.addEventListener('abort', onAbort, { once: true });
+      this.slotWaiters.push(entry);
+    });
+  }
+
   private pumpWorkerQueue(): void {
     const limit = resolveMaxConcurrentWorkers();
+    while (this.activeWorkerSlots.size < limit && this.slotWaiters.length > 0 && !this.closing) {
+      const waiter = this.slotWaiters.shift()!;
+      if (!this.runs.has(waiter.run.id) || waiter.run.stopping || waiter.run.controller.signal.aborted) continue;
+      this.activeWorkerSlots.add(waiter.run.id);
+      waiter.resolve();
+    }
     while (this.activeWorkerSlots.size < limit && this.queuedWorkers.length > 0 && !this.closing) {
       const next = this.queuedWorkers.shift()!;
       if (!this.runs.has(next.run.id) || next.run.stopping || next.run.controller.signal.aborted) continue;
@@ -1559,14 +1769,15 @@ export class Coordinator {
           turnSentFile = scope.reportTurnSentFile;
         });
         if (!this.valid(run)) return false;
-        const isHandoffText = /^(?:\[OFFLINE SIMULATION\]\s*)?(?:好的老板[，,、\s]*)?任务已下发[。！!.\s]*$/i.test(text.trim());
         if (run.replyId) {
-          if (turnDispatched && !turnSentFile && isHandoffText) {
+          // Structured L0 silence: any internal retry dispatch without sending a file stays silent regardless of Router wording.
+          if (turnDispatched && !turnSentFile) {
             this.store.conversation.delete(run.replyId);
           } else {
             this.store.conversation.update(run.replyId, {
               text,
               status: 'completed',
+              deliveryTier: 'L2',
               ...(run.deliveryOrigin ? { origin: run.deliveryOrigin } : {}),
             });
           }
@@ -1813,6 +2024,17 @@ export class Coordinator {
         }
         this.store.create(task);
         if (chatWork?.originMessageId) this.store.conversation.link(chatWork.originMessageId, task.id);
+        if (originMessage?.text?.trim()) {
+          const explicitConstraints = extractExplicitConstraints(originMessage.text);
+          const matterKey = cwd ? `cwd:${cwd}` : `task:${task.id}`;
+          this.store.harness.upsertMatter({
+            key: matterKey,
+            title: prompt.slice(0, 120),
+            cwd,
+            taskId: task.id,
+            ...(explicitConstraints.length ? { addConstraints: explicitConstraints } : {}),
+          });
+        }
       });
     } catch (error) {
       await rm(join(this.home, 'tasks', id), { recursive: true, force: true });
@@ -1957,6 +2179,7 @@ export class Coordinator {
       }
       return '';
     };
+    const approvedCommandHashes = run.approvedCommandHashes ?? (run.approvedCommandHashes = new Set<string>());
     const worker = await this.factory.create(
       'worker',
       run.id,
@@ -2003,6 +2226,7 @@ export class Coordinator {
         tier: task.modelTier,
         thinkingLevel: task.thinkingLevel,
         model: task.workerModel,
+        approvedCommandHashes,
         ...(restoreCheckpoint ? { restore: restoreCheckpoint } : {}),
         nativeTool: event => {
           recordRunProgress(run);
@@ -2072,13 +2296,34 @@ export class Coordinator {
       limit: 8,
     });
     const initialPeers = task.execution === 'native' ? this.activePeersInCwd(task.cwd, task.id) : [];
-    const compiledContext = (task.contextBrief || recalledMemories.length || initialPeers.length || task.profile || task.workerModel || task.modelTier || task.thinkingLevel)
+    const activeMatter = this.store.harness.getMatterForCwd(task.cwd);
+    const activeConstraints = activeMatter?.decidedConstraints?.slice(-8) ?? [];
+    const originMessage = task.originMessageId
+      ? (() => { try { return this.store.conversation.get(task.originMessageId!); } catch { return undefined; } })()
+      : undefined;
+    const recentSessionUserTurns = originMessage?.sessionId
+      ? this.store.conversation.recentHumanUserMessages(originMessage.seq, 4)
+          .filter(m => m.sessionId === originMessage.sessionId && m.id !== originMessage.id)
+          .slice(-2)
+          .map(m => ({ seq: m.seq, text: m.text.slice(0, 600) }))
+      : [];
+    const userVerbatim = originMessage?.text?.trim()
+      ? {
+          originalMessageId: originMessage.id,
+          originalText: originMessage.text.slice(0, 4000),
+          ...(recentSessionUserTurns.length ? { recentUserTurns: recentSessionUserTurns } : {}),
+          note: 'Host-injected Boss verbatim request. Honor every explicit constraint or prohibition verbatim even if prompt paraphrased it.',
+        }
+      : undefined;
+
+    const compiledContext = (task.contextBrief || recalledMemories.length || initialPeers.length || activeConstraints.length || task.profile || task.workerModel || task.modelTier || task.thinkingLevel)
       ? {
           profile: task.profile ?? 'general',
           ...(task.modelTier ? { modelTier: task.modelTier } : {}),
           ...(task.thinkingLevel ? { thinkingLevel: task.thinkingLevel } : {}),
           ...(task.workerModel ? { workerModel: task.workerModel } : {}),
           ...(task.contextBrief ? { contextBrief: task.contextBrief } : {}),
+          ...(activeConstraints.length ? { activeConstraints } : {}),
           ...(initialPeers.length ? { concurrentPeers: initialPeers } : {}),
           recalledMemories: recalledMemories.map(card => ({
             id: card.id, topic: card.topic, content: card.content, tags: card.tags, cwd: card.cwd, updatedAt: card.updatedAt,
@@ -2099,6 +2344,7 @@ export class Coordinator {
       kind: 'TASK',
       taskId: task.id,
       prompt: task.prompt,
+      ...(userVerbatim ? { userVerbatim } : {}),
       files: task.files,
       ...(taskAttachments.length ? { attachments: taskAttachments } : {}),
       execution: task.execution ?? 'snapshot',
@@ -2166,10 +2412,6 @@ export class Coordinator {
           this.store.abandonEvents(events, '工作已停止，未确认送达');
           return;
         }
-        if (report.length > 65_536) {
-          this.store.abandonEvents(events, 'Worker 报告超过交付上限，未确认送达');
-          throw new Error('Worker report exceeds delivery limit');
-        }
         if (run.reads.size) await Promise.all([...run.reads.values()]);
         if (!this.valid(run)) {
           this.store.abandonEvents(events, '工作已停止，未确认送达');
@@ -2209,19 +2451,50 @@ export class Coordinator {
         if (asked) {
           let yieldedToPendingFollowup = false;
           let preQuestionIds = new Set<string>();
+          const approvalBinding = (asked.targetPaths?.length || asked.command || asked.recipient)
+            ? (() => {
+                const full = computeApprovalBinding({
+                  scope: asked.command ? 'high_risk_command' : asked.recipient ? 'external_delivery' : 'artifact_approval',
+                  cwd: task.cwd,
+                  targetPaths: asked.targetPaths,
+                  command: asked.command,
+                  recipient: asked.recipient,
+                  summary: asked.question.slice(0, 180),
+                });
+                if (asked.command && asked.targetPaths?.length) {
+                  full.fileSnapshotHash = computeApprovalBinding({
+                    scope: full.scope,
+                    cwd: task.cwd,
+                    targetPaths: asked.targetPaths,
+                    recipient: asked.recipient,
+                  }).targetHash;
+                }
+                return full;
+              })()
+            : undefined;
+          const matterKey = task.cwd ? `cwd:${task.cwd}` : `task:${task.id}`;
           try {
             yieldedToPendingFollowup = await this.serialRouter(run, async () => {
               if (this.store.hasPending(task.id)) {
                 return true;
               }
               const waitingTask = this.store.get(task.id);
+              const askedAt = Date.now();
               waitingTask.pendingQuestion = {
                 question: asked.question,
                 ...(asked.options?.length ? { options: asked.options } : {}),
-                askedAt: Date.now(),
+                ...(approvalBinding ? { approvalBinding } : {}),
+                askedAt,
               };
               waitingTask.reason = `等待老板拍板：${asked.question.slice(0, 160)}`;
               this.store.save(waitingTask);
+              this.store.harness.upsertMatter({
+                key: matterKey,
+                title: task.prompt.slice(0, 120),
+                cwd: task.cwd,
+                taskId: task.id,
+                addOpenQuestion: { taskId: task.id, question: asked.question, askedAt },
+              });
               this.store.notice(task.id, 'waiting_decision', waitingTask.reason);
               const qDeliveryOrigin = run.deliveryOrigin ?? waitingTask.origin;
               preQuestionIds = new Set(this.store.events(task.id).map(ev => ev.id));
@@ -2231,6 +2504,7 @@ export class Coordinator {
                 prompt: task.prompt,
                 question: asked.question,
                 ...(asked.options?.length ? { options: asked.options } : {}),
+                ...(approvalBinding ? { approvalBinding: { scope: approvalBinding.scope, targetHash: approvalBinding.targetHash, targetPaths: approvalBinding.targetPaths, recipient: approvalBinding.recipient } } : {}),
                 deliveryChannel: qDeliveryOrigin?.channel ?? 'local',
                 ...buildVoiceTurnHint(this.home, qDeliveryOrigin?.channel ?? 'local'),
               }));
@@ -2238,8 +2512,9 @@ export class Coordinator {
                 this.store.conversation.update(run.replyId, {
                   text: questionText,
                   status: 'completed',
+                  deliveryTier: 'L2',
                   ...(run.deliveryOrigin ? { origin: run.deliveryOrigin } : {}),
-                  reason: '等待老板拍板：后台工作已原地挂起（不消耗时限预算），回复后将在同一会话继续推进。',
+                  reason: '等待老板拍板：后台工作已原地挂起（不消耗时限预算与并发槽位），回复后将在同一会话继续推进。',
                 });
                 run.replyId = undefined;
                 this.notifyOutbound();
@@ -2274,17 +2549,43 @@ export class Coordinator {
             input = { kind: 'FOLLOWUP', ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}) };
             continue;
           }
+          // Release concurrency slot while suspended waiting for Boss decision so other tasks are never starved.
+          this.releaseWorkerSlot(run.id);
           await this.waitForFollowupOrStop(run, preQuestionIds);
           if (!this.valid(run)) return;
+          try {
+            await this.acquireWorkerSlot(run);
+          } catch {
+            return;
+          }
+          if (!this.valid(run)) return;
           const resumedTask = this.store.get(task.id);
+          const storedBinding = resumedTask.pendingQuestion?.approvalBinding ?? approvalBinding;
+          const bindingCheck = verifyApprovalBinding(storedBinding, task.cwd);
+          if (bindingCheck.intact && storedBinding?.commandHash) {
+            approvedCommandHashes.add(storedBinding.commandHash);
+          }
+          const latestFollowups = this.store.events(task.id)
+            .filter(ev => ev.state === 'pending' && !preQuestionIds.has(ev.id))
+            .map(ev => ev.text.trim())
+            .filter(Boolean);
           delete resumedTask.pendingQuestion;
           resumedTask.reason = '已收到老板拍板，继续推进';
           this.store.save(resumedTask);
+          this.store.harness.upsertMatter({
+            key: matterKey,
+            title: task.prompt.slice(0, 120),
+            cwd: task.cwd,
+            taskId: task.id,
+            resolveOpenQuestionTaskId: task.id,
+            ...(latestFollowups.length ? { addConstraints: [`拍板(${asked.question.slice(0, 60)}): ${latestFollowups.join(' / ').slice(0, 100)}`] } : {}),
+          });
           this.store.notice(task.id, 'decision_received', resumedTask.reason);
           const pendingAttachments = run.pendingFollowupAttachments?.splice(0) ?? [];
           input = {
             kind: 'BOSS_DECISION',
             question: asked.question,
+            ...(!bindingCheck.intact ? { bindingDriftWarning: bindingCheck.reason, originalTargetHash: storedBinding?.targetHash, currentTargetHash: bindingCheck.currentHash } : {}),
             ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}),
           };
           continue;
@@ -2292,6 +2593,15 @@ export class Coordinator {
 
         run.deliveringReport = true;
         const taskOps = this.store.operations(task.id);
+        const { effectiveReport, check: machineCheck } = await runPreDeliveryMachineCheck({
+          home: this.home,
+          task: this.store.get(task.id),
+          report,
+          operations: taskOps,
+        });
+        if (!this.valid(run)) return;
+        report = effectiveReport;
+
         const succeededOps = taskOps.filter(op => op.status === 'succeeded').length;
         const failedOps = taskOps.filter(op => op.status === 'failed' || op.status === 'unknown').length;
         const qualityEval = await this.modelHub.evaluateCompletion({
@@ -2303,11 +2613,43 @@ export class Coordinator {
           succeededOps,
           failedOps,
           skipRemote: Boolean(task.skipQualityGate),
+          machineCheck: {
+            passed: machineCheck.passed,
+            warnings: machineCheck.warnings,
+            unverifiedCodeEdits: machineCheck.unverifiedCodeEdits,
+            missingReferencedFiles: machineCheck.missingReferencedFiles,
+            placeholderHits: machineCheck.placeholderHits,
+            gitChangedFiles: machineCheck.gitChangedFiles,
+          },
         });
         if (!this.valid(run)) return;
+
+        // Step 2 of two-step delivery verification: invoke independent read-only Verifier on disk when warranted.
+        const shouldInvokeReadonlyVerifier =
+          (this.subconsciousRuntime?.enableReadonlyVerifier ?? (this.factory.mode === 'real' && !isRunningUnderNodeTest()))
+          && task.execution === 'native'
+          && Boolean(task.cwd)
+          && (
+            machineCheck.needsReadonlyVerify
+            || ((task.profile === 'coding' || task.profile === 'review') && qualityEval.assessment.shouldSupplement)
+          );
+        const verifierResult = shouldInvokeReadonlyVerifier
+          ? await runReadonlyDeliveryVerifier({
+              factory: this.factory,
+              task: this.store.get(task.id),
+              report,
+              machineCheck,
+              userVerbatimText: originMessage?.text,
+              signal: run.controller.signal,
+            })
+          : undefined;
+        if (!this.valid(run)) return;
+
         const preEvalTask = this.store.get(task.id);
         preEvalTask.report = report;
         preEvalTask.qualityGate = qualityEval.assessment;
+        preEvalTask.machineCheck = machineCheck;
+        if (verifierResult) preEvalTask.verifierResult = verifierResult;
         this.store.save(preEvalTask);
         if (qualityEval.attempted) {
           this.store.conversation.span(
@@ -2331,6 +2673,7 @@ export class Coordinator {
                 followupCount: followupTexts.length,
                 reportLength: report.length,
                 skipRemote: Boolean(task.skipQualityGate),
+                machineCheckPassed: machineCheck.passed,
               },
               ...qualityEval.assessment,
               ...(qualityEval.usage ? { usage: qualityEval.usage } : {}),
@@ -2339,140 +2682,48 @@ export class Coordinator {
           );
         }
 
-        let silentHandoff = false;
-        let acceptedByRouter = false;
-        let savedMemoryInReportTurn = false;
-        let reportDeliveryFailed = false;
-        let reportDeliveryStopped = false;
-        let delivered: string | undefined;
-        try {
-          delivered = await this.serialRouter(run, async () => {
-            const preReport = this.store.get(task.id);
-            preReport.report = report;
-            preReport.qualityGate = qualityEval.assessment;
-            this.store.save(preReport);
-            const chainKey = resolveReportChainKey(this.store, preReport);
-            const autoDispatchesRemaining = Math.max(0, 2 - this.reportAutoDispatches.get(chainKey));
-            const imChannels = this.store.listImChannelViews()
-              .filter(c => c.enabled)
-              .map(({ id, platform, name, loginStatus, defaultTarget }) => ({ id, platform, name, loginStatus, defaultTarget }));
-            const reportTruncSuffix = `\n…[已截断，完整共${report.length}字，详情调 inspect_work]`;
-            const reportForRouter = report.length > 800
-              ? `${report.slice(0, Math.max(0, 800 - reportTruncSuffix.length))}${reportTruncSuffix}`
-              : report;
-            const rDeliveryOrigin = run.deliveryOrigin ?? preReport.origin;
-            const turnState: { dispatched: boolean; sentFile: boolean; savedMemory: boolean } = {
-              dispatched: false,
-              sentFile: false,
-              savedMemory: false,
-            };
-            const timerId = task.timerId ?? parseTimerIdFromRequestId(task.requestId);
-            const linkedTimer = timerId ? this.store.listTimers().find(t => t.id === timerId) : undefined;
-            const text = await this.prompt(
-              run,
-              this.router!,
-              JSON.stringify({
-                kind: 'WORKER_REPORT',
-                taskId: task.id,
-                prompt: task.prompt,
-                cwd: task.cwd,
-                report: reportForRouter,
-                qualityGate: qualityEval.assessment,
-                deliveryChannel: rDeliveryOrigin?.channel ?? 'local',
-                ...buildVoiceTurnHint(this.home, rDeliveryOrigin?.channel ?? 'local'),
-                ...(imChannels.length ? { imChannels } : {}),
-                ...(linkedTimer?.goalCondition && linkedTimer.enabled
-                  ? {
-                      timerGoal: {
-                        timerId: linkedTimer.id,
-                        timerName: linkedTimer.name,
-                        goalCondition: linkedTimer.goalCondition,
-                        hint: '若确认该终态目标已达成，可在总结末尾附加 [[GOAL_MET: 一句话说明达成情况]] 或调用 manage_timer{action:"complete"}。',
-                      },
-                    }
-                  : {}),
-                autoDispatchesRemaining,
-                memoryDirectory: compactRouterChatMemoryDirectory(this.store.memoryDirectory(10,true)),
-              }),
-              undefined,
-              scope => {
-                turnState.dispatched = scope.reportTurnDispatched;
-                turnState.sentFile = scope.reportTurnSentFile;
-                turnState.savedMemory = scope.reportTurnSavedMemory;
-              },
-            );
-            savedMemoryInReportTurn = turnState.savedMemory;
-            const isHandoffText = /^(?:\[OFFLINE SIMULATION\]\s*)?(?:好的老板[，,、\s]*)?任务已下发[。！!.\s]*$/i.test(text.trim());
-            if (this.store.hasPending(task.id)) {
-              if (run.replyId) {
-                if (!turnState.sentFile && isHandoffText) {
-                  this.store.conversation.delete(run.replyId);
-                } else {
-                  this.store.conversation.update(run.replyId, {
-                    text,
-                    status: 'completed',
-                    ...(run.deliveryOrigin ? { origin: run.deliveryOrigin } : {}),
-                    reason: '阶段回复：工作仍在继续，将处理新补充要求。',
-                  });
-                }
-                this.notifyOutbound();
-              }
-              run.replyId = undefined;
-              return undefined;
-            }
-            if (turnState.dispatched && !turnState.sentFile && isHandoffText) {
-              if (run.replyId) {
-                this.store.conversation.delete(run.replyId);
-                run.replyId = undefined;
-                this.notifyOutbound();
-              }
-              silentHandoff = true;
-            }
-            acceptedByRouter = !turnState.dispatched;
-            run.acceptedByRouter = acceptedByRouter;
-            if (text.length > 65_536) throw new Error('Router report exceeds delivery limit');
-            return text;
-          });
-        } catch (reportErr) {
-          if (!this.valid(run)) return;
-          if (run.replyDeliveryAborted) {
-            reportDeliveryStopped = true;
-            if (run.replyId) {
-              this.store.conversation.update(run.replyId, { status: 'interrupted', reason: '已停止汇总播报；后台任务完整报告已保留。' });
-              run.replyId = undefined;
-              this.notifyOutbound();
-            }
-          } else {
-            reportDeliveryFailed = true;
-            const errMsg = reportErr instanceof Error ? reportErr.message : String(reportErr);
-            this.store.notice(task.id, 'router_report_fallback', `Router 汇总播报失败，已保留完整报告直接交付：${errMsg.slice(0, 200)}`);
-          }
-        }
+        const inboxEntry = this.store.harness.enqueueInbox({
+          kind: 'WORKER_REPORT',
+          dedupKey: `report:${task.id}:${preEvalTask.revision}`,
+          taskId: task.id,
+          payload: { taskId: task.id, originMessageId: task.originMessageId },
+        });
+        run.inboxEventId = inboxEntry.event.id;
+
+        const deliveryOutcome = await this.enqueueCoalescedReportDelivery({
+          run,
+          task: preEvalTask,
+          report,
+          qualityGate: qualityEval.assessment,
+          machineCheck,
+          verifierResult,
+          inboxEventId: inboxEntry.event.id,
+        });
 
         if (!this.valid(run)) return;
-        if (reportDeliveryStopped) {
+        if (deliveryOutcome.stopped) {
           this.finish(run, 'completed', '汇报播报已停止；完整报告已保留', report);
           return;
         }
-        if (reportDeliveryFailed) {
+        if (deliveryOutcome.failed) {
           const fallbackText = report.length > 65_536 ? `${report.slice(0, 65_400)}\n…[完整报告已保存至任务记录]` : report;
           this.finish(run, 'completed', undefined, report, fallbackText);
           const settledTask = this.store.get(task.id);
-          if (this.subconscious.isDistillerEnabled() && task.originMessageId && !savedMemoryInReportTurn && settledTask.status === 'completed') {
+          if (this.subconscious.isDistillerEnabled() && task.originMessageId && !deliveryOutcome.savedMemory && settledTask.status === 'completed') {
             this.subconscious.enqueueTaskDistillation(settledTask.id);
           }
           return;
         }
-        if (delivered === undefined) {
+        if (deliveryOutcome.delivered === undefined) {
           run.deliveringReport = false;
           persistPartialReport(report);
           const pendingAttachments = run.pendingFollowupAttachments?.splice(0) ?? [];
           input = { kind: 'FOLLOWUP', ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}) };
           continue;
         }
-        this.finish(run, 'completed', undefined, report, silentHandoff ? report : delivered);
+        this.finish(run, 'completed', undefined, report, deliveryOutcome.silentHandoff ? report : deliveryOutcome.delivered);
         const settledTask = this.store.get(task.id);
-        if (this.subconscious.isDistillerEnabled() && acceptedByRouter && task.originMessageId && !savedMemoryInReportTurn && settledTask.status === 'completed') {
+        if (this.subconscious.isDistillerEnabled() && deliveryOutcome.acceptedByRouter && task.originMessageId && !deliveryOutcome.savedMemory && settledTask.status === 'completed') {
           this.subconscious.enqueueTaskDistillation(settledTask.id);
         }
         return;
@@ -2483,6 +2734,287 @@ export class Coordinator {
       }
       worker.close();
     }
+  }
+
+  private async enqueueCoalescedReportDelivery(input: {
+    run: Run;
+    task: Task;
+    report: string;
+    qualityGate: QualityGateAssessment;
+    machineCheck: MachineCheckResult;
+    verifierResult?: DeliveryVerifierResult;
+    inboxEventId?: string;
+  }): Promise<{ delivered?: string; silentHandoff: boolean; acceptedByRouter: boolean; savedMemory: boolean; stopped?: boolean; failed?: boolean }> {
+    const coalesceMs = this.resolveReportCoalesceMs();
+    if (coalesceMs <= 0 || this.closing) {
+      return this.deliverSingleWorkerReport(input);
+    }
+    const origin = input.run.deliveryOrigin ?? input.task.origin;
+    const bucketKey = imSessionKey(origin) ?? 'local';
+    return new Promise(resolve => {
+      let bucket = this.reportBatchBuckets.get(bucketKey);
+      if (!bucket) {
+        bucket = { items: [] };
+        this.reportBatchBuckets.set(bucketKey, bucket);
+      }
+      bucket.items.push({ ...input, resolve });
+      if (!bucket.timer) {
+        bucket.timer = setTimeout(() => {
+          const activeBucket = this.reportBatchBuckets.get(bucketKey);
+          this.reportBatchBuckets.delete(bucketKey);
+          if (!activeBucket?.items.length) return;
+          void this.flushReportBatchBucket(activeBucket.items);
+        }, coalesceMs);
+        bucket.timer.unref?.();
+      }
+    });
+  }
+
+  private async flushReportBatchBucket(
+    items: Array<{
+      run: Run;
+      task: Task;
+      report: string;
+      qualityGate: QualityGateAssessment;
+      machineCheck: MachineCheckResult;
+      verifierResult?: DeliveryVerifierResult;
+      inboxEventId?: string;
+      resolve: (result: { delivered?: string; silentHandoff: boolean; acceptedByRouter: boolean; savedMemory: boolean; stopped?: boolean; failed?: boolean }) => void;
+    }>,
+  ): Promise<void> {
+    const live = items.filter(item => this.valid(item.run));
+    for (const stale of items) {
+      if (!this.valid(stale.run)) {
+        stale.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false, stopped: true });
+      }
+    }
+    if (!live.length) return;
+    if (live.length === 1) {
+      const only = live[0]!;
+      only.resolve(await this.deliverSingleWorkerReport(only));
+      return;
+    }
+
+    // Coalesce >=2 dense completions into a single Router turn (WORKER_REPORTS_BATCH) so Boss gets one unified summary.
+    const primary = live[0]!;
+    try {
+      const batchResult = await this.serialRouter(primary.run, async () => {
+        const imChannels = this.store.listImChannelViews()
+          .filter(c => c.enabled)
+          .map(({ id, platform, name, loginStatus, defaultTarget }) => ({ id, platform, name, loginStatus, defaultTarget }));
+        const rDeliveryOrigin = primary.run.deliveryOrigin ?? primary.task.origin;
+        const turnState = { dispatched: false, sentFile: false, savedMemory: false };
+        const reports = live.map(item => {
+          const truncSuffix = `\n…[已截断，完整共${item.report.length}字，详情调 inspect_work]`;
+          const preview = item.report.length > 600
+            ? `${item.report.slice(0, Math.max(0, 600 - truncSuffix.length))}${truncSuffix}`
+            : item.report;
+          return {
+            taskId: item.task.id,
+            prompt: item.task.prompt.slice(0, 300),
+            cwd: item.task.cwd,
+            report: preview,
+            qualityGate: item.qualityGate,
+            machineCheck: item.machineCheck,
+            ...(item.verifierResult ? { verifierResult: item.verifierResult } : {}),
+          };
+        });
+        const text = await this.prompt(
+          primary.run,
+          this.router!,
+          JSON.stringify({
+            kind: 'WORKER_REPORTS_BATCH',
+            batchCount: reports.length,
+            reports,
+            deliveryChannel: rDeliveryOrigin?.channel ?? 'local',
+            ...buildVoiceTurnHint(this.home, rDeliveryOrigin?.channel ?? 'local'),
+            ...(imChannels.length ? { imChannels } : {}),
+            memoryDirectory: compactRouterChatMemoryDirectory(this.store.memoryDirectory(10, true)),
+          }),
+          undefined,
+          scope => {
+            turnState.dispatched = scope.reportTurnDispatched;
+            turnState.sentFile = scope.reportTurnSentFile;
+            turnState.savedMemory = scope.reportTurnSavedMemory;
+          },
+        );
+        if (primary.run.replyId) {
+          for (const extra of live.slice(1)) {
+            this.store.conversation.link(primary.run.replyId, extra.task.id);
+          }
+          if (turnState.dispatched && !turnState.sentFile) {
+            this.store.conversation.delete(primary.run.replyId);
+            primary.run.replyId = undefined;
+            this.notifyOutbound();
+          }
+        }
+        return {
+          text,
+          silentHandoff: turnState.dispatched && !turnState.sentFile,
+          acceptedByRouter: !turnState.dispatched,
+          savedMemory: turnState.savedMemory,
+        };
+      });
+
+      for (let i = 0; i < live.length; i++) {
+        const item = live[i]!;
+        if (item.inboxEventId) this.store.harness.settleInbox(item.inboxEventId, 'done');
+        item.run.acceptedByRouter = batchResult.acceptedByRouter;
+        item.resolve({
+          delivered: i === 0 ? batchResult.text : item.report,
+          silentHandoff: i === 0 ? batchResult.silentHandoff : true,
+          acceptedByRouter: batchResult.acceptedByRouter,
+          savedMemory: batchResult.savedMemory,
+        });
+      }
+    } catch {
+      // Fallback: deliver individually if batched Router turn failed.
+      for (const item of live) {
+        item.resolve(await this.deliverSingleWorkerReport(item));
+      }
+    }
+  }
+
+  private async deliverSingleWorkerReport(input: {
+    run: Run;
+    task: Task;
+    report: string;
+    qualityGate: QualityGateAssessment;
+    machineCheck: MachineCheckResult;
+    verifierResult?: DeliveryVerifierResult;
+    inboxEventId?: string;
+  }): Promise<{ delivered?: string; silentHandoff: boolean; acceptedByRouter: boolean; savedMemory: boolean; stopped?: boolean; failed?: boolean }> {
+    const { run, task, report, qualityGate, machineCheck, verifierResult, inboxEventId } = input;
+    let silentHandoff = false;
+    let acceptedByRouter = false;
+    let savedMemoryInReportTurn = false;
+    let reportDeliveryFailed = false;
+    let reportDeliveryStopped = false;
+    let delivered: string | undefined;
+    try {
+      delivered = await this.serialRouter(run, async () => {
+        const preReport = this.store.get(task.id);
+        preReport.report = report;
+        preReport.qualityGate = qualityGate;
+        preReport.machineCheck = machineCheck;
+        if (verifierResult) preReport.verifierResult = verifierResult;
+        this.store.save(preReport);
+        const chainKey = resolveReportChainKey(this.store, preReport);
+        const autoDispatchesRemaining = Math.max(0, 2 - this.reportAutoDispatches.get(chainKey));
+        const imChannels = this.store.listImChannelViews()
+          .filter(c => c.enabled)
+          .map(({ id, platform, name, loginStatus, defaultTarget }) => ({ id, platform, name, loginStatus, defaultTarget }));
+        const reportTruncSuffix = `\n…[已截断，完整共${report.length}字，详情调 inspect_work]`;
+        const reportForRouter = report.length > 800
+          ? `${report.slice(0, Math.max(0, 800 - reportTruncSuffix.length))}${reportTruncSuffix}`
+          : report;
+        const rDeliveryOrigin = run.deliveryOrigin ?? preReport.origin;
+        const turnState: { dispatched: boolean; sentFile: boolean; savedMemory: boolean } = {
+          dispatched: false,
+          sentFile: false,
+          savedMemory: false,
+        };
+        const timerId = task.timerId ?? parseTimerIdFromRequestId(task.requestId);
+        const linkedTimer = timerId ? this.store.listTimers().find(t => t.id === timerId) : undefined;
+        const text = await this.prompt(
+          run,
+          this.router!,
+          JSON.stringify({
+            kind: 'WORKER_REPORT',
+            taskId: task.id,
+            prompt: task.prompt,
+            cwd: task.cwd,
+            report: reportForRouter,
+            qualityGate,
+            machineCheck,
+            ...(verifierResult ? { verifierResult } : {}),
+            deliveryChannel: rDeliveryOrigin?.channel ?? 'local',
+            ...buildVoiceTurnHint(this.home, rDeliveryOrigin?.channel ?? 'local'),
+            ...(imChannels.length ? { imChannels } : {}),
+            ...(linkedTimer?.goalCondition && linkedTimer.enabled
+              ? {
+                  timerGoal: {
+                    timerId: linkedTimer.id,
+                    timerName: linkedTimer.name,
+                    goalCondition: linkedTimer.goalCondition,
+                    hint: '若确认该终态目标已达成，可在总结末尾附加 [[GOAL_MET: 一句话说明达成情况]] 或调用 manage_timer{action:"complete"}。',
+                  },
+                }
+              : {}),
+            autoDispatchesRemaining,
+            memoryDirectory: compactRouterChatMemoryDirectory(this.store.memoryDirectory(10, true)),
+          }),
+          undefined,
+          scope => {
+            turnState.dispatched = scope.reportTurnDispatched;
+            turnState.sentFile = scope.reportTurnSentFile;
+            turnState.savedMemory = scope.reportTurnSavedMemory;
+          },
+        );
+        savedMemoryInReportTurn = turnState.savedMemory;
+        if (this.store.hasPending(task.id)) {
+          if (run.replyId) {
+            if (turnState.dispatched && !turnState.sentFile) {
+              this.store.conversation.delete(run.replyId);
+            } else {
+              this.store.conversation.update(run.replyId, {
+                text,
+                status: 'completed',
+                ...(run.deliveryOrigin ? { origin: run.deliveryOrigin } : {}),
+                reason: '阶段回复：工作仍在继续，将处理新补充要求。',
+              });
+            }
+            this.notifyOutbound();
+          }
+          run.replyId = undefined;
+          return undefined;
+        }
+        // Structured L0 silent rework gate: dispatching follow-up/retry work without sending a file stays silent regardless of Router text.
+        if (turnState.dispatched && !turnState.sentFile) {
+          if (run.replyId) {
+            this.store.conversation.delete(run.replyId);
+            run.replyId = undefined;
+            this.notifyOutbound();
+          }
+          silentHandoff = true;
+        }
+        acceptedByRouter = !turnState.dispatched;
+        run.acceptedByRouter = acceptedByRouter;
+        if (text.length > 65_536) throw new Error('Router report exceeds delivery limit');
+        return text;
+      });
+      if (inboxEventId) {
+        if (delivered === undefined) this.store.harness.requeueInbox(inboxEventId);
+        else this.store.harness.settleInbox(inboxEventId, 'done');
+      }
+    } catch (reportErr) {
+      if (!this.valid(run)) {
+        if (inboxEventId) this.store.harness.requeueInbox(inboxEventId);
+        return { delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false, stopped: true };
+      }
+      if (run.replyDeliveryAborted) {
+        reportDeliveryStopped = true;
+        if (inboxEventId) this.store.harness.settleInbox(inboxEventId, 'done');
+        if (run.replyId) {
+          this.store.conversation.update(run.replyId, { status: 'interrupted', reason: '已停止汇总播报；后台任务完整报告已保留。' });
+          run.replyId = undefined;
+          this.notifyOutbound();
+        }
+      } else {
+        reportDeliveryFailed = true;
+        if (inboxEventId) this.store.harness.settleInbox(inboxEventId, 'failed');
+        const errMsg = reportErr instanceof Error ? reportErr.message : String(reportErr);
+        this.store.notice(task.id, 'router_report_fallback', `Router 汇总播报失败，已保留完整报告直接交付：${errMsg.slice(0, 200)}`);
+      }
+    }
+    return {
+      delivered,
+      silentHandoff,
+      acceptedByRouter,
+      savedMemory: savedMemoryInReportTurn,
+      stopped: reportDeliveryStopped,
+      failed: reportDeliveryFailed,
+    };
   }
 
   private waitForFollowupOrStop(run: Run, preQuestionIds?: Set<string>): Promise<void> {
@@ -2667,6 +3199,11 @@ export class Coordinator {
       if (['completed', 'failed', 'cancelled'].includes(status)) {
         this.store.failPendingEvents(run.id, status === 'cancelled' ? '工作已取消' : '工作已结束');
         this.store.conversation.setMeta(`worker_checkpoint:${run.id}`, null);
+        this.store.harness.removeActiveTaskFromMatters(run.id);
+        if (run.inboxEventId) {
+          this.store.harness.settleInbox(run.inboxEventId, status === 'completed' ? 'done' : 'failed');
+          run.inboxEventId = undefined;
+        }
       }
       if (status === 'completed' || status === 'failed') {
         const calibratedScore = isGeminiDecisionSource(current.qualityGate?.source)
@@ -2753,7 +3290,7 @@ export class Coordinator {
       run.activeCalls++;
     }
     const event = JSON.parse(input) as { kind?: string; report?: string };
-    const routerTaskReply = event.kind === 'WORKER_REPORT' || event.kind === 'WORKER_QUESTION' || event.kind === 'WORKER_FAILED';
+    const routerTaskReply = event.kind === 'WORKER_REPORT' || event.kind === 'WORKER_REPORTS_BATCH' || event.kind === 'WORKER_QUESTION' || event.kind === 'WORKER_FAILED';
     const replyOrigin = run.deliveryOrigin ?? task.origin;
     if (router && task.originMessageId && routerTaskReply && !run.replyId) {
       const reply = this.store.conversation.create({
@@ -2917,6 +3454,17 @@ export class Coordinator {
       }
       for (const run of this.runs.values()) {
         this.stop(run.id, '服务关闭；工作暂停，不会自动重放', 'paused');
+      }
+      for (const bucket of this.reportBatchBuckets.values()) {
+        if (bucket.timer) clearTimeout(bucket.timer);
+        for (const item of bucket.items) {
+          if (item.inboxEventId) this.store.harness.requeueInbox(item.inboxEventId);
+          item.resolve({ delivered: undefined, silentHandoff: false, acceptedByRouter: false, savedMemory: false, stopped: true });
+        }
+      }
+      this.reportBatchBuckets.clear();
+      while (this.slotWaiters.length) {
+        this.slotWaiters.shift()!.reject(new Error('Service is shutting down'));
       }
       this.queuedWorkers.length = 0;
       this.drainRouterQueues(new Error('Service is shutting down'));

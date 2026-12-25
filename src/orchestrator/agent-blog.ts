@@ -35,6 +35,7 @@ import type { Store } from '../store.js';
 import type { MessageOrigin, ModelProviderView } from '../view.js';
 import { imSessionKey, parseStringArray, toolInput } from './router-tools.js';
 import { isRunningUnderNodeTest } from './subconscious-loop.js';
+import { evaluateBackgroundBudget } from './budget-guard.js';
 import { resolveStoreChannelOrigin } from './timer-scheduler.js';
 
 export const AGENT_BLOG_STATE_META_KEY = 'agent_blog_state';
@@ -658,6 +659,7 @@ export class AgentBlogController {
       this.writeState(decision.nextState);
     }
     if (decision.action !== 'run' || !decision.logicalDate) return;
+    if (!evaluateBackgroundBudget(this.host.store, 'agent_blog', { now }).allowed) return;
 
     const controller = new AbortController();
     const promise = this.executeAutonomous(controller, {

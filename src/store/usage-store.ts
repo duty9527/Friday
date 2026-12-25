@@ -23,6 +23,8 @@ export type { UsageCostSource };
 export interface UsagePreferences {
   currency: UsageCurrency;
   usdToCnyRate: number;
+  bgDailyBudgetUsd?: number;
+  bgReserveRatio?: number;
 }
 
 export interface UsageTotalsView {
@@ -148,6 +150,8 @@ export interface UsageQueryOptions {
 export interface UsagePrefsPatch {
   currency?: UsageCurrency;
   usdToCnyRate?: number;
+  bgDailyBudgetUsd?: number | null;
+  bgReserveRatio?: number | null;
 }
 
 interface UsageBackfillMeta {
@@ -543,13 +547,31 @@ export class UsageStore {
       && saved.usdToCnyRate <= 100
       ? saved.usdToCnyRate
       : DEFAULT_USD_TO_CNY_RATE;
-    return { currency, usdToCnyRate: rate };
+    const bgDailyBudgetUsd = typeof saved?.bgDailyBudgetUsd === 'number'
+      && Number.isFinite(saved.bgDailyBudgetUsd)
+      && saved.bgDailyBudgetUsd > 0
+      ? saved.bgDailyBudgetUsd
+      : undefined;
+    const bgReserveRatio = typeof saved?.bgReserveRatio === 'number'
+      && Number.isFinite(saved.bgReserveRatio)
+      && saved.bgReserveRatio >= 0.05
+      && saved.bgReserveRatio <= 0.95
+      ? saved.bgReserveRatio
+      : undefined;
+    return {
+      currency,
+      usdToCnyRate: rate,
+      ...(bgDailyBudgetUsd !== undefined ? { bgDailyBudgetUsd } : {}),
+      ...(bgReserveRatio !== undefined ? { bgReserveRatio } : {}),
+    };
   }
 
   setUsagePrefs(patch: UsagePrefsPatch): UsagePreferences {
     const current = this.getUsagePrefs();
     let currency = current.currency;
     let usdToCnyRate = current.usdToCnyRate;
+    let bgDailyBudgetUsd = current.bgDailyBudgetUsd;
+    let bgReserveRatio = current.bgReserveRatio;
 
     if (patch.currency !== undefined) {
       if (patch.currency !== 'CNY' && patch.currency !== 'USD') {
@@ -568,8 +590,31 @@ export class UsageStore {
       }
       usdToCnyRate = Number(patch.usdToCnyRate.toFixed(6));
     }
+    if (patch.bgDailyBudgetUsd !== undefined) {
+      if (patch.bgDailyBudgetUsd === null) {
+        bgDailyBudgetUsd = undefined;
+      } else if (typeof patch.bgDailyBudgetUsd !== 'number' || !Number.isFinite(patch.bgDailyBudgetUsd) || patch.bgDailyBudgetUsd <= 0) {
+        throw new Error('bgDailyBudgetUsd 必须为正数或 null');
+      } else {
+        bgDailyBudgetUsd = Number(patch.bgDailyBudgetUsd.toFixed(4));
+      }
+    }
+    if (patch.bgReserveRatio !== undefined) {
+      if (patch.bgReserveRatio === null) {
+        bgReserveRatio = undefined;
+      } else if (typeof patch.bgReserveRatio !== 'number' || !Number.isFinite(patch.bgReserveRatio) || patch.bgReserveRatio < 0.05 || patch.bgReserveRatio > 0.95) {
+        throw new Error('bgReserveRatio 必须在 [0.05, 0.95] 范围内或 null');
+      } else {
+        bgReserveRatio = Number(patch.bgReserveRatio.toFixed(4));
+      }
+    }
 
-    const next: UsagePreferences = { currency, usdToCnyRate };
+    const next: UsagePreferences = {
+      currency,
+      usdToCnyRate,
+      ...(bgDailyBudgetUsd !== undefined ? { bgDailyBudgetUsd } : {}),
+      ...(bgReserveRatio !== undefined ? { bgReserveRatio } : {}),
+    };
     this.writeMeta(PREFS_META_KEY, next);
     return next;
   }

@@ -75,9 +75,106 @@ export function compactHostEventText(text: string, isHistorical: boolean): strin
 
 export const ROUTER_CONTEXT_KEEP_MAX = 24;
 export const ROUTER_CONTEXT_PRUNE_STEP = 24;
+export const ROUTER_SOFT_COMPACT_RATIO = 0.6;
 export const ROUTER_HISTORICAL_TOOL_RESULT_MAX_CHARS = 480;
 export const ROUTER_HISTORICAL_ASSISTANT_TEXT_MAX_CHARS = 600;
 export const ROUTER_HISTORICAL_TOOL_ARG_MAX_CHARS = 360;
+
+export interface RouterContextTransformOptions {
+  /** Immutable segment-head handoff checkpoint injected right after leading system messages when older turns were pruned. */
+  segmentHandoff?: string;
+  /** When true and older messages were pruned without a stored handoff, derive a zero-token deterministic rule handoff. */
+  autoRuleHandoff?: boolean;
+}
+
+export function estimateRouterContextTokens(messages: ReadonlyArray<{ content?: unknown }>): number {
+  let chars = 0;
+  for (const m of messages) {
+    if (typeof m.content === 'string') {
+      chars += m.content.length;
+    } else if (Array.isArray(m.content)) {
+      for (const block of m.content as Array<{ text?: string; arguments?: unknown }>) {
+        if (typeof block?.text === 'string') chars += block.text.length;
+        else if (block?.arguments !== undefined) chars += JSON.stringify(block.arguments).length;
+      }
+    }
+  }
+  return Math.ceil(chars / 3.2);
+}
+
+export function shouldTriggerSoftHandoff(
+  messages: ReadonlyArray<{ content?: unknown }>,
+  effectiveContextTokens = 100_000,
+): boolean {
+  if (messages.length >= ROUTER_CONTEXT_KEEP_MAX + Math.floor(ROUTER_CONTEXT_PRUNE_STEP * 0.75)) {
+    return true;
+  }
+  return estimateRouterContextTokens(messages) >= Math.floor(effectiveContextTokens * ROUTER_SOFT_COMPACT_RATIO);
+}
+
+/**
+ * Deterministic zero-token fallback segment handoff builder:
+ * extracts key file paths, task dispatches, and Boss constraint sentences from messages
+ * rolling out of the active Router window so segment transitions never drop hard boundaries.
+ */
+export function buildRuleBasedSegmentHandoff(
+  droppedMessages: ReadonlyArray<{ role?: string; content?: unknown }>,
+  priorHandoff?: string,
+): string {
+  const paths = new Set<string>();
+  const decisions: string[] = [];
+  const pathRe = /(?:\/[A-Za-z0-9._-]{2,}){2,}|(?:src|test|web|plugins|docs|scripts)\/[A-Za-z0-9._/-]+/g;
+  const constraintRe = /(?:不要|别|禁止|严禁|不得|必须|务必|仅限|优先|默认|拍板|决定|确认)/;
+
+  for (const msg of droppedMessages) {
+    const texts: string[] = [];
+    if (typeof msg.content === 'string') texts.push(msg.content);
+    else if (Array.isArray(msg.content)) {
+      for (const b of msg.content as Array<{ type?: string; text?: string }>) {
+        if (b?.type === 'text' && typeof b.text === 'string') texts.push(b.text);
+      }
+    }
+    for (const raw of texts) {
+      let body = raw;
+      if (raw.startsWith('HOST_EVENT\n')) {
+        try {
+          const parsed = JSON.parse(raw.slice('HOST_EVENT\n'.length)) as {
+            kind?: string;
+            message?: { text?: string };
+            prompt?: string;
+          };
+          body = parsed.message?.text ?? parsed.prompt ?? '';
+        } catch {
+          body = '';
+        }
+      }
+      if (!body) continue;
+      for (const m of body.matchAll(pathRe)) {
+        paths.add(m[0]!.slice(0, 140));
+        if (paths.size >= 10) break;
+      }
+      if (msg.role === 'user' && constraintRe.test(body)) {
+        const snippet = body.replace(/\s+/g, ' ').trim().slice(0, 140);
+        if (snippet && !decisions.includes(snippet)) {
+          decisions.push(snippet);
+        }
+      }
+    }
+  }
+
+  const parts: string[] = ['[SEGMENT_HANDOFF]'];
+  if (priorHandoff?.trim()) {
+    const cleanPrior = priorHandoff.replace(/^\[SEGMENT_HANDOFF\]\s*/i, '').trim().slice(0, 500);
+    if (cleanPrior) parts.push(`前段要点: ${cleanPrior}`);
+  }
+  if (decisions.length) {
+    parts.push(`用户约束/拍板: ${decisions.slice(-6).join('；')}`);
+  }
+  if (paths.size) {
+    parts.push(`涉及路径: ${[...paths].slice(0, 8).join(', ')}`);
+  }
+  return parts.join('\n').slice(0, 1600);
+}
 
 const TOOL_RESULT_COMPACT_SUFFIX = '…[historical tool output compacted]';
 const ASSISTANT_TEXT_COMPACT_SUFFIX = '…[historical reply compacted]';
@@ -317,10 +414,12 @@ const ZERO_HISTORICAL_USAGE = {
 export function transformAgentContextMessages<T extends { role?: string; content?: unknown }>(
   messages: T[],
   role: Role = 'worker',
+  options?: RouterContextTransformOptions,
 ): T[] {
   const working = role === 'router' ? pruneRouterContextMessages(messages) : messages;
+  const wasPruned = role === 'router' && working.length < messages.length;
   const lastUser = working.findLastIndex(message => message.role === 'user');
-  return working.map((message, index): T => {
+  const transformed = working.map((message, index): T => {
     const isHistorical = index < lastUser;
 
     if (message.role === 'user') {
@@ -455,4 +554,24 @@ export function transformAgentContextMessages<T extends { role?: string; content
 
     return message;
   });
+
+  if (role === 'router' && (options?.segmentHandoff?.trim() || (wasPruned && options?.autoRuleHandoff))) {
+    const handoffText = options?.segmentHandoff?.trim()
+      || buildRuleBasedSegmentHandoff(messages.slice(0, Math.max(0, messages.length - working.length)));
+    if (handoffText && !transformed.some(m => typeof m.content === 'string' && m.content.startsWith('[SEGMENT_HANDOFF]'))) {
+      const systemEnd = transformed.findIndex(m => m.role !== 'system');
+      const insertAt = systemEnd < 0 ? transformed.length : systemEnd;
+      const handoffMessage = {
+        role: 'user',
+        content: [{ type: 'text', text: handoffText.startsWith('[SEGMENT_HANDOFF]') ? handoffText : `[SEGMENT_HANDOFF]\n${handoffText}` }],
+      } as unknown as T;
+      return [
+        ...transformed.slice(0, insertAt),
+        handoffMessage,
+        ...transformed.slice(insertAt),
+      ];
+    }
+  }
+
+  return transformed;
 }

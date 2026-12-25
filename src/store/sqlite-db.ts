@@ -119,6 +119,35 @@ export class SqliteDb {
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS diary_entries_date ON diary_entries(entry_date DESC, created_at DESC, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS inbox_events(
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        dedup_key TEXT NOT NULL UNIQUE,
+        task_id TEXT,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        lease_until INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS inbox_events_pending ON inbox_events(kind, status, created_at);
+      CREATE TABLE IF NOT EXISTS router_matters(
+        id TEXT PRIMARY KEY,
+        cwd TEXT,
+        status TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        body TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS router_matters_active ON router_matters(status, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS workflow_candidates(
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        body TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS workflow_candidates_status ON workflow_candidates(status, updated_at DESC);
     `);
     this.runSchemaMigrations();
   }

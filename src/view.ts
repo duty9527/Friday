@@ -33,6 +33,7 @@ export type {
 } from './mindmap-types.js';
 
 export type MessageState = 'queued' | 'processing' | 'streaming' | 'completed' | 'interrupted' | 'failed';
+export type DeliveryTier = 'L0' | 'L1' | 'L2';
 export type RouteKind = 'new_work' | 'followup' | 'related_work' | 'inspect' | 'stop' | 'resume' | 'recall' | 'search_memory' | 'save_memory' | 'note' | 'diary' | 'blog' | 'weibo' | 'timer' | 'plugin' | 'send_file' | 'switch_channel' | 'reply';
 export type SessionLinkKind =
   | 'task_link'
@@ -253,6 +254,8 @@ export interface OutboundMediaItem {
 }
 export interface ChatMessage {
   attachments?: AttachmentView[];
+  /** Explicit Outbox interruption tier: L0 silent, L1 local/desktop aware only (no external IM push), L2 active IM push. */
+  deliveryTier?: DeliveryTier;
   /** Keep this reply in history without interrupting playback on the XiaoAI speaker. */
   suppressXiaoaiSpeech?: boolean;
   /** Optional Telegram HTML formatted body (e.g. `<blockquote expandable>`) used only for Telegram Bot API delivery; `text` stays plain for UI & LLM history. */
@@ -272,10 +275,66 @@ export interface TraceEvent extends TraceContext {
   actor: 'user' | 'router' | 'worker' | 'executor' | 'system';
   label: string; status: string; at: number; data?: unknown;
 }
+export interface ApprovalBinding {
+  scope: string;
+  targetHash: string;
+  targetPaths?: string[];
+  commandHash?: string;
+  fileSnapshotHash?: string;
+  recipient?: string;
+  summary?: string;
+  capturedAt: number;
+}
 export interface PendingQuestion {
   question: string;
   options?: string[];
   askedAt: number;
+  approvalBinding?: ApprovalBinding;
+}
+export interface MachineCheckResult {
+  checkedAt: number;
+  passed: boolean;
+  warnings: string[];
+  gitChangedFiles?: string[];
+  gitDiffStat?: string;
+  missingReferencedFiles?: string[];
+  placeholderHits?: string[];
+  unverifiedCodeEdits?: boolean;
+  oversizedSpillPath?: string;
+  failedOpCount: number;
+  needsReadonlyVerify: boolean;
+}
+export interface DeliveryVerifierResult {
+  verified: boolean;
+  gaps: string[];
+  evidence: string;
+  checkedAt: number;
+}
+export interface RouterMatter {
+  id: string;
+  title: string;
+  cwd?: string;
+  status: 'active' | 'resolved';
+  decidedConstraints: string[];
+  openQuestions: Array<{ taskId: string; question: string; askedAt: number }>;
+  discussedNotes: string[];
+  activeTaskIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+export interface WorkflowCandidate {
+  id: string;
+  fingerprint: string;
+  kind: 'timer' | 'plugin';
+  title: string;
+  suggestion: string;
+  samplePrompt: string;
+  occurrences: number;
+  status: 'pending' | 'accepted' | 'snoozed' | 'dismissed';
+  cooldownUntil?: number;
+  createdAt: number;
+  updatedAt: number;
+  lastSeenAt: number;
 }
 export interface MessagePage { items: ChatMessage[]; hasMore: boolean; before?: number }
 export type InitiatorKind = 'person' | 'timer' | 'voice' | 'dream' | 'system';
@@ -293,6 +352,8 @@ export interface WorkView {
   activeMs: number; limitMs: number; reason?: string; sessionId?: string; originMessageId?: string; parentTaskId?: string;
   cwd?: string; concurrentTaskIds?: string[]; profile?: WorkerProfile; workerModel?: string; modelTier?: ModelTier;
   thinkingLevel?: ThinkingLevel; decisionSource?: DecisionSource; skipQualityGate?: boolean; qualityGate?: QualityGateAssessment;
+  machineCheck?: MachineCheckResult;
+  verifierResult?: DeliveryVerifierResult;
   pendingQuestion?: PendingQuestion;
   initiator?: RunInitiator; timerId?: string;
 }

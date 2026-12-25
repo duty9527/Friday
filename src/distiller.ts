@@ -220,7 +220,8 @@ export async function collectRelatedMemoriesForDistill(
   return [...byId.values()].slice(0, limit);
 }
 
-const DISPATCH_ACK_RE = /^(?:\[OFFLINE SIMULATION\]\s*)?(?:好的老板[，,、\s]*)?任务已下发[。！!.\s]*$/i;
+const LEGACY_DISPATCH_ACK_RE = /^(?:\[OFFLINE SIMULATION\]\s*)?(?:好的老板[，,、\s]*)?任务已下发[。！!.\s]*$/i;
+const DISPATCH_ACTION_KINDS = new Set(['new_work', 'followup', 'related_work']);
 
 export function shouldSkipTrivialChatBatch(messages: ChatMessage[]): boolean {
   const nonSystem = messages.filter(m => m.source !== 'system' && m.text.trim().length > 0);
@@ -231,8 +232,17 @@ export function shouldSkipTrivialChatBatch(messages: ChatMessage[]): boolean {
     return true;
   }
 
+  // Structurally skip pure background-dispatch acknowledgment turns (without relying on a rigid reply phrase),
+  // as long as the user turns were only dispatched to Workers (which distill via DISTILL_TASK) and replies are short acks.
   const assistantMsgs = nonSystem.filter(m => m.role === 'assistant');
-  if (assistantMsgs.length > 0 && assistantMsgs.every(m => DISPATCH_ACK_RE.test(m.text.trim()))) {
+  if (assistantMsgs.length > 0 && assistantMsgs.every(m => LEGACY_DISPATCH_ACK_RE.test(m.text.trim()))) {
+    return true;
+  }
+  const allPureDispatch = userMsgs.every(m => {
+    const actions = m.routing?.actions ?? [];
+    return actions.length > 0 && actions.every(a => DISPATCH_ACTION_KINDS.has(a.kind));
+  });
+  if (allPureDispatch && assistantMsgs.length > 0 && assistantMsgs.every(m => m.text.trim().length <= 80)) {
     return true;
   }
   return false;
