@@ -905,6 +905,9 @@ export class OnlineHexBeamformer {
   private activeBeam = 0;
   private preferredAzimuthDeg: number | undefined;
   private preferredToleranceDeg = 45;
+  private depressedAzimuthDeg: number | undefined;
+  private depressedToleranceDeg = 45;
+  private depressedFactor = 0.55;
 
   private paddedMics: Float32Array[] = [];
   private beamOutputs: Float32Array[] = [];
@@ -964,6 +967,7 @@ export class OnlineHexBeamformer {
     this.beamSnrBuf.fill(0);
     this.activeBeam = 0;
     this.preferredAzimuthDeg = undefined;
+    this.depressedAzimuthDeg = undefined;
   }
 
   /** Lock beam selection to an azimuth sector (e.g. waking speaker DOA ±45°) or clear with `undefined`. */
@@ -977,8 +981,31 @@ export class OnlineHexBeamformer {
     this.preferredToleranceDeg = Math.max(15, Math.min(180, toleranceDeg));
   }
 
+  /**
+   * Depress an active interference sector (e.g. a TV azimuth learned from repeated non-owner rejects)
+   * during beam selection without muting strong close-talk breakthroughs; pass `undefined` to clear.
+   */
+  setDepressedAzimuth(azimuthDeg?: number, toleranceDeg = 45, depressionFactor = 0.55): void {
+    if (azimuthDeg === undefined || !Number.isFinite(azimuthDeg)) {
+      this.depressedAzimuthDeg = undefined;
+      return;
+    }
+    const normalized = ((azimuthDeg % 360) + 360) % 360;
+    this.depressedAzimuthDeg = normalized;
+    this.depressedToleranceDeg = Math.max(15, Math.min(120, toleranceDeg));
+    this.depressedFactor = Math.max(0.15, Math.min(1, depressionFactor));
+  }
+
+  getDepressedAzimuth(): number | undefined {
+    return this.depressedAzimuthDeg;
+  }
+
   getActiveBeam(): number {
     return this.activeBeam;
+  }
+
+  getActiveAzimuthDeg(): number {
+    return ONLINE_BEAM_ANGLES_DEG[this.activeBeam] ?? 0;
   }
 
   private findHealthyMicIndices(mics: readonly Float32Array[], activeMics: number): number[] {
@@ -1190,6 +1217,15 @@ export class OnlineHexBeamformer {
     let bestBeam = dominantBeam;
     let bestSnr = dominantSnr;
     let allowedBeamSet: Set<number> | undefined;
+    const scoreBeamForSelection = (b: number): number => {
+      const raw = this.beamSnrBuf[b] ?? 0;
+      if (this.depressedAzimuthDeg === undefined) return raw;
+      const diff = circularAzimuthDiffDeg(ONLINE_BEAM_ANGLES_DEG[b]!, this.depressedAzimuthDeg);
+      if (diff <= this.depressedToleranceDeg + 1e-6) {
+        return raw * this.depressedFactor;
+      }
+      return raw;
+    };
     if (this.preferredAzimuthDeg !== undefined) {
       allowedBeamSet = new Set<number>();
       let closestBeam = 0;
@@ -1210,7 +1246,7 @@ export class OnlineHexBeamformer {
       bestBeam = -1;
       bestSnr = -1;
       for (const b of allowedBeamSet) {
-        const snr = this.beamSnrBuf[b]!;
+        const snr = scoreBeamForSelection(b);
         if (snr > bestSnr) {
           bestSnr = snr;
           bestBeam = b;
@@ -1218,16 +1254,28 @@ export class OnlineHexBeamformer {
       }
       if (bestBeam < 0) {
         bestBeam = closestBeam;
-        bestSnr = this.beamSnrBuf[closestBeam] ?? 0;
+        bestSnr = scoreBeamForSelection(closestBeam);
+      }
+    } else if (this.depressedAzimuthDeg !== undefined) {
+      bestBeam = 0;
+      bestSnr = -1;
+      for (let b = 0; b < ONLINE_BEAM_ANGLES_DEG.length; b++) {
+        const snr = scoreBeamForSelection(b);
+        if (snr > bestSnr) {
+          bestSnr = snr;
+          bestBeam = b;
+        }
       }
     }
 
     const prevBeam = this.activeBeam;
     const prevAllowed = !allowedBeamSet || allowedBeamSet.has(prevBeam);
-    const prevSnr = this.beamSnrBuf[prevBeam] ?? 0;
+    const prevSnr = scoreBeamForSelection(prevBeam);
+    const prevDepressed = this.depressedAzimuthDeg !== undefined
+      && circularAzimuthDiffDeg(ONLINE_BEAM_ANGLES_DEG[prevBeam]!, this.depressedAzimuthDeg) <= this.depressedToleranceDeg + 1e-6;
     if (
       bestBeam !== prevBeam
-      && (!prevAllowed || (bestSnr >= 1.25 && bestSnr > prevSnr * 1.08))
+      && (!prevAllowed || (prevDepressed && bestSnr > prevSnr * 1.02) || (bestSnr >= 1.25 && bestSnr > prevSnr * 1.08))
     ) {
       this.activeBeam = bestBeam;
       const prevArr = this.beamOutputs[prevBeam]!;

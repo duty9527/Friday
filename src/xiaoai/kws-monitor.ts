@@ -16,6 +16,10 @@ import {
   type XiaoaiAudioDecisionGate,
 } from './audio-decision.js';
 import {
+  XiaoaiTurnDetectorManager,
+  type XiaoaiTurnDetectorLike,
+} from './turn-detector.js';
+import {
   escapeShellSingleQuote,
   isValidSshUserHost,
   parseXiaoaiApiOptions,
@@ -319,8 +323,14 @@ export interface XiaoaiKwsMonitorOptions {
   sshRunner?: XiaoaiSshRunner;
   speakerGate?: XiaoaiKwsSpeakerGate;
   audioDecisionGate?: XiaoaiAudioDecisionGate;
+  turnDetector?: XiaoaiTurnDetectorLike;
+  turnModelsDir?: string;
+  /** Cloud endpoint_probe is off by default; local smart-turn-v3 + scene-adaptive endpointing handle pauses. */
+  enableCloudEndpointProbe?: boolean;
   endpointProbeSilenceMs?: number;
   endpointExtendSilenceMs?: number;
+  localTurnProbeSilenceMs?: number;
+  localTurnExtendSilenceMs?: number;
   getRecentTurns?: () => VoiceTurnContextItem[];
   resolveGoogleCredentials?: () => Promise<GoogleApiCredentials | undefined>;
   asrFetchImpl?: typeof fetch;
@@ -557,6 +567,9 @@ interface ActiveWorker {
   lastSpeechRms: number;
   lastOwnerDoa?: number;
   lastOwnerDoaAt: number;
+  interferenceRejects: Array<{ doa: number; at: number }>;
+  activeInterferenceDoa?: number;
+  activeInterferenceUntil: number;
   liveCall?: XiaoaiLiveCallController;
   pendingLiveController?: XiaoaiLiveCallController;
   liveCallEpoch: number;
@@ -1145,8 +1158,11 @@ export class XiaoaiKwsMonitor {
   private readonly chimeDiscardMs: number;
   private readonly maxWaitSpeechMs: number;
   private readonly endSilenceMs: number;
+  private readonly enableCloudEndpointProbe: boolean;
   private readonly endpointProbeSilenceMs: number;
   private readonly endpointExtendSilenceMs: number;
+  private readonly localTurnProbeSilenceMs: number;
+  private readonly localTurnExtendSilenceMs: number;
   private readonly maxUtteranceMs: number;
   private readonly speechRmsThreshold: number;
   private readonly minWakeDurationMs: number;
@@ -1162,6 +1178,7 @@ export class XiaoaiKwsMonitor {
   private denoiserManager?: XiaoaiSpeechDenoiserManager;
   private denoiserDownloadStarted = false;
   private denoiserAbort?: AbortController;
+  private turnDetector?: XiaoaiTurnDetectorLike;
   private closed = false;
   private warnedMissingModels = false;
   private warnedMissingAsr = false;
@@ -1179,8 +1196,11 @@ export class XiaoaiKwsMonitor {
     this.chimeDiscardMs = options.chimeDiscardMs ?? DEFAULT_CHIME_DISCARD_MS;
     this.maxWaitSpeechMs = options.maxWaitSpeechMs ?? DEFAULT_MAX_WAIT_SPEECH_MS;
     this.endSilenceMs = options.endSilenceMs ?? DEFAULT_END_SILENCE_MS;
+    this.enableCloudEndpointProbe = options.enableCloudEndpointProbe ?? false;
     this.endpointProbeSilenceMs = options.endpointProbeSilenceMs ?? DEFAULT_ENDPOINT_PROBE_SILENCE_MS;
     this.endpointExtendSilenceMs = options.endpointExtendSilenceMs ?? DEFAULT_ENDPOINT_EXTEND_SILENCE_MS;
+    this.localTurnProbeSilenceMs = options.localTurnProbeSilenceMs ?? 180;
+    this.localTurnExtendSilenceMs = options.localTurnExtendSilenceMs ?? 1_850;
     this.maxUtteranceMs = options.maxUtteranceMs ?? DEFAULT_MAX_UTTERANCE_MS;
     this.speechRmsThreshold = options.speechRmsThreshold ?? DEFAULT_SPEECH_RMS_THRESHOLD;
     this.minWakeDurationMs = options.minWakeDurationMs ?? (options.spotterFactory ? 0 : 240);
@@ -1193,6 +1213,14 @@ export class XiaoaiKwsMonitor {
       denoiserModelsDir: options.denoiserModelsDir,
       denoiserFactory: options.denoiserFactory,
     });
+    this.turnDetector = options.turnDetector
+      ?? (!options.spotterFactory
+        ? new XiaoaiTurnDetectorManager({
+            homeDir: options.homeDir,
+            modelsDir: options.turnModelsDir,
+            fetchImpl: options.asrFetchImpl,
+          })
+        : undefined);
   }
 
   getStatus(channelId?: string, targetId?: string): {
@@ -1514,6 +1542,9 @@ export class XiaoaiKwsMonitor {
         lastSpeechRms: 0,
         lastOwnerDoa: undefined,
         lastOwnerDoaAt: 0,
+        interferenceRejects: [],
+        activeInterferenceDoa: undefined,
+        activeInterferenceUntil: 0,
         liveCall: undefined,
         pendingLiveController: undefined,
         liveCallEpoch: 0,
@@ -1524,6 +1555,7 @@ export class XiaoaiKwsMonitor {
       if (this.asrWakeRescue && !this.options.recognizerFactory && !this.recognizer && !this.recognizerPromise) {
         void this.ensureRecognizer().catch(() => {});
       }
+      this.turnDetector?.prewarm();
     }
   }
 
@@ -2669,6 +2701,9 @@ export class XiaoaiKwsMonitor {
           console.log(
             `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by speaker gate (score=${gateRes.score.toFixed(3)} < ${gateRes.threshold.toFixed(3)}, dur=${(gateRes.wakeSlice.length / SAMPLE_RATE).toFixed(2)}s maxRms=${physics.effectiveWakeRms.toFixed(5)}${doaLog})`,
           );
+          if (gateRes.doa !== undefined && gateRes.score < Math.min(0.26, gateRes.threshold - 0.10)) {
+            this.recordInterferenceDoa(worker, gateRes.doa);
+          }
           this.clearKwsRingBuffers(worker, spotter);
           this.resetKwsBurst(worker, true);
           this.resetKwsIdleGate(worker);
@@ -2789,7 +2824,22 @@ export class XiaoaiKwsMonitor {
     }
 
     if (worker.kwsBurstSamples > msToSamples(3_800)) {
-      this.resetKwsBurst(worker);
+      // Keep a sliding trailing 1.2s window instead of wiping everything during continuous TV dialogue
+      // so an owner wake word spoken mid-monologue is not discarded before the next pause.
+      const keepSamples = msToSamples(1_200);
+      while (worker.kwsBurstChunks.length > 1 && worker.kwsBurstSamples > keepSamples) {
+        const removed = worker.kwsBurstChunks.shift()!;
+        worker.kwsBurstSamples = Math.max(0, worker.kwsBurstSamples - removed.length);
+        for (let m = 0; m < worker.kwsBurstMultiMics.length; m++) {
+          if (worker.kwsBurstMultiMics[m]!.length > 0) {
+            worker.kwsBurstMultiMics[m]!.shift();
+          }
+        }
+        if (worker.kwsBurstMultiRef.length > 0) {
+          worker.kwsBurstMultiRef.shift();
+        }
+      }
+      worker.kwsBurstSpeechSamples = Math.min(worker.kwsBurstSpeechSamples, worker.kwsBurstSamples);
       return;
     }
 
@@ -2887,6 +2937,15 @@ export class XiaoaiKwsMonitor {
     if (doa !== undefined && Number.isFinite(doa) && score >= 0.30) {
       worker.lastOwnerDoa = doa;
       worker.lastOwnerDoaAt = Date.now();
+      if (
+        worker.activeInterferenceDoa !== undefined
+        && score >= 0.34
+        && this.azimuthDiffDeg(doa, worker.activeInterferenceDoa) <= 35
+      ) {
+        worker.activeInterferenceDoa = undefined;
+        worker.activeInterferenceUntil = 0;
+        worker.onlineBeamformer?.setDepressedAzimuth(undefined);
+      }
     }
   }
 
@@ -2894,6 +2953,53 @@ export class XiaoaiKwsMonitor {
     return worker.lastOwnerDoa !== undefined && now - worker.lastOwnerDoaAt <= 120_000
       ? worker.lastOwnerDoa
       : undefined;
+  }
+
+  private recordInterferenceDoa(worker: ActiveWorker, doa: number | undefined, refRms = 0): void {
+    if (doa === undefined || !Number.isFinite(doa) || refRms >= 0.0005) return;
+    const now = Date.now();
+    const recentOwner = this.getRecentOwnerDoa(worker, now);
+    if (recentOwner !== undefined && this.azimuthDiffDeg(doa, recentOwner) < 40) {
+      return;
+    }
+    const normalized = ((doa % 360) + 360) % 360;
+    const WINDOW_MS = 5 * 60_000;
+    worker.interferenceRejects = worker.interferenceRejects.filter((item) => now - item.at <= WINDOW_MS);
+    worker.interferenceRejects.push({ doa: normalized, at: now });
+    if (worker.interferenceRejects.length > 12) {
+      worker.interferenceRejects.shift();
+    }
+    const cluster = worker.interferenceRejects.filter((item) => this.azimuthDiffDeg(item.doa, normalized) <= 35);
+    if (cluster.length < 3) return;
+
+    let sumSin = 0;
+    let sumCos = 0;
+    for (const item of cluster) {
+      const rad = (item.doa * Math.PI) / 180;
+      sumSin += Math.sin(rad);
+      sumCos += Math.cos(rad);
+    }
+    const meanDoa = ((Math.atan2(sumSin, sumCos) * 180) / Math.PI + 360) % 360;
+    const prevDoa = worker.activeInterferenceDoa;
+    worker.activeInterferenceDoa = meanDoa;
+    worker.activeInterferenceUntil = now + WINDOW_MS;
+    worker.onlineBeamformer?.setDepressedAzimuth(meanDoa, 45, 0.55);
+    if (prevDoa === undefined || this.azimuthDiffDeg(prevDoa, meanDoa) >= 25) {
+      console.log(
+        `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: adaptive interference suppression active (noiseDoa=${Math.round(meanDoa)}°, hits=${cluster.length})`,
+      );
+    }
+  }
+
+  private getActiveInterferenceDoa(worker: ActiveWorker, now = Date.now()): number | undefined {
+    if (worker.activeInterferenceDoa === undefined) return undefined;
+    if (now > worker.activeInterferenceUntil) {
+      worker.activeInterferenceDoa = undefined;
+      worker.activeInterferenceUntil = 0;
+      worker.onlineBeamformer?.setDepressedAzimuth(undefined);
+      return undefined;
+    }
+    return worker.activeInterferenceDoa;
   }
 
   private evaluateWakeSpeakerGate(
@@ -3244,6 +3350,14 @@ export class XiaoaiKwsMonitor {
       console.log(
         `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${keyword}" rejected by speaker gate (score=${gateRes.score.toFixed(3)}, denoised=${denoisedVerdict.score.toFixed(3)} < ${gateRes.threshold.toFixed(3)}, dur=${(gateRes.wakeSlice.length / SAMPLE_RATE).toFixed(2)}s maxRms=${computeRms(gateRes.wakeSlice).toFixed(5)}${doaLog})`,
       );
+      const clearlyNonOwnerCutoff = Math.min(0.26, gateRes.threshold - 0.10);
+      if (
+        gateRes.doa !== undefined
+        && gateRes.score < clearlyNonOwnerCutoff
+        && denoisedVerdict.score < clearlyNonOwnerCutoff
+      ) {
+        this.recordInterferenceDoa(worker, gateRes.doa);
+      }
       this.resetKwsBurst(worker, true);
       this.resetKwsIdleGate(worker);
     } catch (error) {
@@ -3283,24 +3397,59 @@ export class XiaoaiKwsMonitor {
       }
 
       let wakeGate = this.evaluateWakeSpeakerGate(worker, '星期五', rescueSamples, true, 'asr-rescue');
-      if (
-        !wakeGate.matched
-        && wakeGate.score >= 0.12
-        && burstMulti
+      const activeNoiseDoa = this.getActiveInterferenceDoa(worker);
+      const hasMultiBurst = Boolean(
+        burstMulti
         && burstMulti.mics.length >= 2
         && burstMulti.mics[0]?.length === burstSamples.length
+        && rescueDoa !== undefined,
+      );
+      if (
+        !wakeGate.matched
+        && hasMultiBurst
+        && burstMulti
         && rescueDoa !== undefined
+        && (
+          wakeGate.score >= 0.12
+          || (activeNoiseDoa !== undefined && this.azimuthDiffDeg(rescueDoa, activeNoiseDoa) <= 45)
+        )
       ) {
+        const recentOwner = this.getRecentOwnerDoa(worker);
+        const nullTarget = activeNoiseDoa !== undefined && this.azimuthDiffDeg(rescueDoa, activeNoiseDoa) <= 45
+          ? activeNoiseDoa
+          : rescueDoa;
         const sec = processMultiChannelUtterance(burstMulti.mics, burstMulti.ref, SAMPLE_RATE, {
-          excludeAzimuthDeg: rescueDoa,
-          excludeMinSepDeg: 60,
-          nullAzimuthDeg: rescueDoa,
+          ...(recentOwner !== undefined && this.azimuthDiffDeg(recentOwner, nullTarget) >= 45
+            ? { steerAzimuthDeg: recentOwner }
+            : { excludeAzimuthDeg: nullTarget, excludeMinSepDeg: 60 }),
+          nullAzimuthDeg: nullTarget,
         });
-        const secGate = this.evaluateWakeSpeakerGate(worker, '星期五', sec.samples, true, 'asr-rescue');
-        if (secGate.matched && secGate.score > wakeGate.score) {
+        const secGate = computeRms(sec.samples) >= 0.00025
+          ? this.evaluateWakeSpeakerGate(worker, '星期五', sec.samples, true, 'asr-rescue')
+          : undefined;
+        if (secGate && secGate.matched && secGate.score > wakeGate.score) {
           wakeGate = secGate;
           rescueSamples = sec.samples;
           rescueDoa = sec.azimuthDeg;
+        }
+      } else if (
+        wakeGate.matched
+        && hasMultiBurst
+        && burstMulti
+        && rescueDoa !== undefined
+        && activeNoiseDoa !== undefined
+        && wakeGate.score < 0.45
+        && this.azimuthDiffDeg(rescueDoa, activeNoiseDoa) >= 45
+      ) {
+        const nulled = processMultiChannelUtterance(burstMulti.mics, burstMulti.ref, SAMPLE_RATE, {
+          steerAzimuthDeg: rescueDoa,
+          nullAzimuthDeg: activeNoiseDoa,
+        });
+        const nulledGate = this.evaluateWakeSpeakerGate(worker, '星期五', nulled.samples, true, 'asr-rescue');
+        if (nulledGate.matched && nulledGate.score >= wakeGate.score + 0.02) {
+          wakeGate = nulledGate;
+          rescueSamples = nulled.samples;
+          rescueDoa = nulled.azimuthDeg;
         }
       }
       const doaLog = rescueDoa !== undefined ? ` doa=${rescueDoa}°` : '';
@@ -3321,6 +3470,11 @@ export class XiaoaiKwsMonitor {
         }
       }
       if (!wakeGate.matched) {
+        const burstRefRms = burstMulti?.ref?.length ? computeRms(burstMulti.ref) : 0;
+        const clearlyNonOwnerCutoff = Math.min(0.26, wakeGate.threshold - 0.10);
+        if (rescueDoa !== undefined && burstMaxRms >= 0.0004 && wakeGate.score < clearlyNonOwnerCutoff) {
+          this.recordInterferenceDoa(worker, rescueDoa, burstRefRms);
+        }
         if (wakeGate.score >= 0.18) {
           console.log(
             `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: asr-rescue skipped by speaker precheck (score=${wakeGate.score.toFixed(3)} < ${wakeGate.threshold.toFixed(3)}, dur=${(rescueSamples.length / SAMPLE_RATE).toFixed(2)}s maxRms=${burstMaxRms.toFixed(5)}${doaLog})`,
@@ -3355,8 +3509,7 @@ export class XiaoaiKwsMonitor {
           spkGate?.isActive(worker.channel, worker.target)
           && !spkGate.isBypassed?.(worker.channel.id, worker.target.id),
         );
-        const speakerQualified = !spkGateActive
-          || (Boolean(wakeGate.speaker) && wakeGate.score >= Math.max(0.32, wakeGate.threshold));
+        const speakerQualified = !spkGateActive || Boolean(wakeGate.speaker);
         const bareRaw = rawText.replace(/[。，,！!？?、：:；;\s."'`~—\-()（）【】《》]+/g, '');
         const durMs = Math.round((rescueSamples.length / SAMPLE_RATE) * 1000);
         const nowCheck = Date.now();
@@ -4161,20 +4314,63 @@ export class XiaoaiKwsMonitor {
     }
 
     const activeSpeechSamples = Math.max(0, worker.utteranceSamples - worker.silenceSamples);
+    const activeNoiseDoa = this.getActiveInterferenceDoa(worker);
+    const hasActiveInterference = activeNoiseDoa !== undefined;
     const audioGate = this.options.audioDecisionGate;
+    const localTurnReady = Boolean(this.turnDetector?.isEnabled() && this.turnDetector.isModelReady());
     const preferFastLocal = this.options.preferFastLocalForTarget?.(worker.channel.id, worker.target.id) ?? false;
     const gateBypassed = gate?.isBypassed?.(worker.channel.id, worker.target.id) ?? false;
-    if (
+    const canProbeTurn =
       worker.speechStarted
       && !speech
-      && audioGate?.isEnabled()
       && !preferFastLocal
       && !gateBypassed
       && !worker.endpointProbeInFlight
       && !worker.endpointProbedThisPause
       && worker.endpointProbesUsed < MAX_ENDPOINT_PROBES_PER_UTTERANCE
       && worker.currentEndSilenceMs > 350
-      && activeSpeechSamples >= msToSamples(250)
+      && activeSpeechSamples >= msToSamples(250);
+
+    if (canProbeTurn && localTurnReady && worker.silenceSamples >= msToSamples(this.localTurnProbeSilenceMs)) {
+      worker.endpointProbeInFlight = true;
+      worker.endpointProbedThisPause = true;
+      worker.endpointProbesUsed++;
+      const checkEpoch = worker.captureEpoch;
+      const pauseEpoch = worker.capturePauseEpoch;
+      const trimSilence = Math.max(0, worker.silenceSamples - msToSamples(120));
+      const rawTail = concatTrailingSamples(worker.audioChunks, msToSamples(8_000) + trimSilence);
+      let probeAudio = trimSilence > 0 && rawTail.length > trimSilence
+        ? rawTail.subarray(0, rawTail.length - trimSilence)
+        : rawTail;
+      if (hasActiveInterference && worker.captureMultiMics.length >= 2) {
+        const ownerDoa = worker.activeWakeDoa ?? this.getRecentOwnerDoa(worker);
+        if (ownerDoa !== undefined && this.azimuthDiffDeg(ownerDoa, activeNoiseDoa) >= 45) {
+          const multiTail = concatTrailingMultiArrays(
+            worker.captureMultiMics,
+            worker.captureMultiRef,
+            msToSamples(4_000) + trimSilence,
+          );
+          if (multiTail && multiTail.mics.length >= 2 && multiTail.mics[0]!.length > trimSilence) {
+            const endLen = multiTail.mics[0]!.length - trimSilence;
+            const slicedMics = multiTail.mics.map((m) => m.subarray(0, endLen));
+            const slicedRef = multiTail.ref && multiTail.ref.length >= endLen
+              ? multiTail.ref.subarray(0, endLen)
+              : undefined;
+            const nulled = processMultiChannelUtterance(slicedMics, slicedRef, SAMPLE_RATE, {
+              steerAzimuthDeg: ownerDoa,
+              nullAzimuthDeg: activeNoiseDoa,
+            });
+            if (nulled.samples.length >= msToSamples(250)) {
+              probeAudio = nulled.samples;
+            }
+          }
+        }
+      }
+      void this.runLocalTurnEndpointProbe(worker, spotter, checkEpoch, pauseEpoch, probeAudio, hasActiveInterference);
+    } else if (
+      canProbeTurn
+      && this.enableCloudEndpointProbe
+      && audioGate?.isEnabled()
       && worker.silenceSamples >= msToSamples(this.endpointProbeSilenceMs)
     ) {
       worker.endpointProbeInFlight = true;
@@ -4199,13 +4395,23 @@ export class XiaoaiKwsMonitor {
       );
     }
 
-    const baseEndSilenceMs =
-      worker.currentEndSilenceMs >= DEFAULT_END_SILENCE_MS && activeSpeechSamples < msToSamples(SHORT_UTTERANCE_SPEECH_MS)
-        ? Math.max(worker.currentEndSilenceMs, DEFAULT_SHORT_UTTERANCE_END_SILENCE_MS)
-        : worker.currentEndSilenceMs;
+    let baseEndSilenceMs: number;
+    if (worker.currentEndSilenceMs < DEFAULT_END_SILENCE_MS || preferFastLocal) {
+      baseEndSilenceMs = worker.currentEndSilenceMs;
+    } else if (hasActiveInterference) {
+      // TV interference active: keep silence window compact so TV dialogue cannot hijack the tail.
+      baseEndSilenceMs = Math.min(worker.currentEndSilenceMs, 750);
+    } else if (activeSpeechSamples < msToSamples(SHORT_UTTERANCE_SPEECH_MS)) {
+      baseEndSilenceMs = Math.max(worker.currentEndSilenceMs, DEFAULT_SHORT_UTTERANCE_END_SILENCE_MS);
+    } else {
+      baseEndSilenceMs = worker.currentEndSilenceMs;
+    }
     const resolvedEndSilenceMs = worker.dynamicEndSilenceMs ?? baseEndSilenceMs;
     const effectiveEndSilenceMs = worker.endpointProbeInFlight
-      ? Math.max(resolvedEndSilenceMs, this.endpointProbeSilenceMs + 700)
+      ? Math.max(
+          resolvedEndSilenceMs,
+          localTurnReady ? (hasActiveInterference ? 750 : this.localTurnProbeSilenceMs + 600) : this.endpointProbeSilenceMs + 700,
+        )
       : resolvedEndSilenceMs;
 
     if (
@@ -4213,6 +4419,59 @@ export class XiaoaiKwsMonitor {
       || worker.utteranceSamples >= msToSamples(worker.currentMaxUtteranceMs)
     ) {
       this.finishCaptureAndTranscribe(worker, spotter, false);
+    }
+  }
+
+  private async runLocalTurnEndpointProbe(
+    worker: ActiveWorker,
+    spotter: XiaoaiKwsSpotter,
+    checkEpoch: number,
+    pauseEpoch: number,
+    probeAudio: Float32Array,
+    hasActiveInterference: boolean,
+  ): Promise<void> {
+    const detector = this.turnDetector;
+    if (!detector?.isEnabled()) {
+      worker.endpointProbeInFlight = false;
+      return;
+    }
+    try {
+      const res = await detector.predict(probeAudio, SAMPLE_RATE);
+      if (
+        this.closed
+        || worker.stopped
+        || worker.mode !== 'capturing'
+        || worker.captureEpoch !== checkEpoch
+        || worker.capturePauseEpoch !== pauseEpoch
+      ) {
+        return;
+      }
+      if (res.source !== 'smart-turn-v3') {
+        return;
+      }
+      const completeThreshold = hasActiveInterference ? 0.68 : 0.65;
+      let action: 'early_end' | 'extend' | 'default' = 'default';
+      if (res.probability >= completeThreshold) {
+        action = 'early_end';
+      } else if (!hasActiveInterference && res.probability <= 0.35) {
+        action = 'extend';
+      }
+      console.log(
+        `[xiaoai-turn] ${worker.channel.id}/${worker.target.id}: prob=${res.probability.toFixed(2)} ms=${res.latencyMs} tv=${hasActiveInterference ? 1 : 0} action=${action}`,
+      );
+      if (action === 'early_end') {
+        this.finishCaptureAndTranscribe(worker, spotter, false);
+        return;
+      }
+      if (action === 'extend') {
+        worker.dynamicEndSilenceMs = Math.max(worker.currentEndSilenceMs, this.localTurnExtendSilenceMs);
+      }
+    } catch (error) {
+      this.options.onError?.(worker.channel.id, error);
+    } finally {
+      if (worker.captureEpoch === checkEpoch) {
+        worker.endpointProbeInFlight = false;
+      }
     }
   }
 
@@ -4390,7 +4649,8 @@ export class XiaoaiKwsMonitor {
       if (activeTailSpeech && liveCheck.score < Math.max(0.24, liveCheck.threshold - 0.14)) {
         worker.liveNonOwnerStreak++;
       }
-      if (worker.liveNonOwnerStreak >= 3) {
+      const tailCutStreak = this.getActiveInterferenceDoa(worker) !== undefined ? 2 : 3;
+      if (worker.liveNonOwnerStreak >= tailCutStreak) {
         console.log(
           `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: continuous non-member audio after member speech, endpointing early`,
         );
@@ -4492,6 +4752,8 @@ export class XiaoaiKwsMonitor {
 
       let audioForAsr = samples;
       let frontendMeta: { azimuthDeg: number; aecApplied: boolean; echoReductionDb: number } | undefined;
+      let proactiveNulledCand: { samples: Float32Array; azimuthDeg: number; noiseDoa: number } | undefined;
+      const activeNoiseDoa = this.getActiveInterferenceDoa(worker);
       if (multiAudio && multiAudio.mics.length >= 2 && multiAudio.mics[0]?.length === samples.length) {
         const processed = processMultiChannelUtterance(multiAudio.mics, multiAudio.ref, SAMPLE_RATE);
         audioForAsr = processed.samples;
@@ -4500,6 +4762,22 @@ export class XiaoaiKwsMonitor {
           aecApplied: processed.aecApplied,
           echoReductionDb: processed.echoReductionDb,
         };
+        const preferredOwnerDoa = captureMeta?.wakeDoa ?? this.getRecentOwnerDoa(worker);
+        if (
+          activeNoiseDoa !== undefined
+          && preferredOwnerDoa !== undefined
+          && this.azimuthDiffDeg(preferredOwnerDoa, activeNoiseDoa) >= 45
+        ) {
+          const nulled = processMultiChannelUtterance(multiAudio.mics, multiAudio.ref, SAMPLE_RATE, {
+            steerAzimuthDeg: preferredOwnerDoa,
+            nullAzimuthDeg: activeNoiseDoa,
+          });
+          proactiveNulledCand = {
+            samples: nulled.samples,
+            azimuthDeg: nulled.azimuthDeg,
+            noiseDoa: activeNoiseDoa,
+          };
+        }
       }
       const refLog = maxRefRms !== undefined ? ` refRms=${maxRefRms.toFixed(4)}` : '';
       const buildFrontendLog = () => (frontendMeta
@@ -4530,6 +4808,24 @@ export class XiaoaiKwsMonitor {
         };
         let verdict = await runUtteranceGate(audioForAsr);
         if (this.closed || worker.stopped) return;
+        if (proactiveNulledCand && frontendMeta) {
+          const nulledVerdict = await runUtteranceGate(proactiveNulledCand.samples);
+          if (this.closed || worker.stopped) return;
+          const primaryNearNoise = this.azimuthDiffDeg(frontendMeta.azimuthDeg, proactiveNulledCand.noiseDoa) <= 40;
+          const betterScore = nulledVerdict.matched
+            && (!verdict.matched
+              || nulledVerdict.score >= verdict.score + 0.02
+              || (primaryNearNoise && nulledVerdict.score >= verdict.score - 0.02));
+          if (betterScore) {
+            console.log(
+              `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: proactive TV spatial null applied (doa=${frontendMeta.azimuthDeg}° -> ${proactiveNulledCand.azimuthDeg}°, null=${Math.round(proactiveNulledCand.noiseDoa)}°, spk=${verdict.score.toFixed(3)} -> ${nulledVerdict.score.toFixed(3)})`,
+            );
+            verdict = nulledVerdict;
+            audioForAsr = proactiveNulledCand.samples;
+            frontendMeta = { ...frontendMeta, azimuthDeg: proactiveNulledCand.azimuthDeg };
+            usedSpatialRescue = true;
+          }
+        }
         if (
           !verdict.matched
           && multiAudio
@@ -4876,6 +5172,8 @@ export class XiaoaiKwsMonitor {
       this.stopWorker(worker);
     }
     this.workers.clear();
+    this.turnDetector?.close?.();
+    this.turnDetector = undefined;
     this.spotter?.free?.();
     this.spotter = undefined;
     this.recognizer?.free?.();

@@ -537,6 +537,8 @@ export interface XiaoaiLiveCallControllerOptions {
   player: XiaoaiLivePcmPlayerLike;
   speakerGate?: LiveCallSpeakerGateLike;
   audioDecisionGate?: XiaoaiAudioDecisionGate;
+  /** Cloud endpoint_probe is off by default (RTT on low-power WAN hosts exceeds silence cutoffs). */
+  enableCloudEndpointProbe?: boolean;
   denoiserManager?: LiveCallDenoiserLike;
   vad?: LiveCallVadLike;
   speechRmsThreshold?: number;
@@ -639,6 +641,7 @@ export class XiaoaiLiveCallController {
   private readonly player: XiaoaiLivePcmPlayerLike;
   private readonly speakerGate?: LiveCallSpeakerGateLike;
   private readonly audioDecisionGate?: XiaoaiAudioDecisionGate;
+  private readonly enableCloudEndpointProbe: boolean;
   private readonly denoiserManager?: LiveCallDenoiserLike;
   private readonly vad?: LiveCallVadLike;
   private readonly speechRmsThreshold: number;
@@ -734,6 +737,7 @@ export class XiaoaiLiveCallController {
     this.player = options.player;
     this.speakerGate = options.speakerGate;
     this.audioDecisionGate = options.audioDecisionGate;
+    this.enableCloudEndpointProbe = options.enableCloudEndpointProbe ?? false;
     this.denoiserManager = options.denoiserManager;
     this.vad = options.vad;
     this.speechRmsThreshold = options.speechRmsThreshold ?? 0.008;
@@ -1725,7 +1729,8 @@ export class XiaoaiLiveCallController {
 
       const activeSpeechSamples = Math.max(0, this.streamingSamples - this.streamingSilenceSamples);
       if (
-        audioGateEnabled
+        this.enableCloudEndpointProbe
+        && audioGateEnabled
         && !isSpeech
         && !this.endpointProbeInFlight
         && !this.endpointProbedThisPause

@@ -16,6 +16,17 @@ import {
   type XiaoaiAudioDecisionGate,
 } from '../src/xiaoai/audio-decision.js';
 import {
+  AUDIO_STREAM_MAGIC_8CH_S16,
+  LX06_HEX_MIC_COORDS,
+  OnlineHexBeamformer,
+} from '../src/xiaoai/audio-frontend.js';
+import {
+  extractWhisperLogMel8s,
+  TURN_DETECTOR_N_FRAMES,
+  TURN_DETECTOR_N_MELS,
+  XiaoaiTurnDetectorManager,
+} from '../src/xiaoai/turn-detector.js';
+import {
   XiaoaiKwsMonitor,
   type XiaoaiKwsSpotter,
   type XiaoaiKwsStreamHandle,
@@ -542,6 +553,7 @@ test('XiaoaiLiveCallController dynamic endpointing supports both early_end and h
     session,
     player,
     audioDecisionGate: gate,
+    enableCloudEndpointProbe: true,
     endSilenceMs: 700,
     endpointProbeSilenceMs: 300,
     endpointExtendSilenceMs: 1_800,
@@ -638,6 +650,7 @@ test('XiaoaiKwsMonitor dynamic endpointing and follow-up directed-speech gate wo
   const monitor = new XiaoaiKwsMonitor({
     homeDir: home,
     endSilenceMs: 900,
+    enableCloudEndpointProbe: true,
     endpointProbeSilenceMs: 300,
     endpointExtendSilenceMs: 2_000,
     audioDecisionGate: gate,
@@ -744,6 +757,7 @@ test('XiaoaiLiveCallController discards stale early_end probe if user resumes sp
     session,
     player,
     audioDecisionGate: gate,
+    enableCloudEndpointProbe: true,
     endSilenceMs: 700,
     endpointProbeSilenceMs: 300,
     onRunCommand: async () => ({ ok: true, result: 'ok' }),
@@ -919,6 +933,7 @@ test('XiaoaiKwsMonitor does not cache timed-out heuristic probe and dismisses fo
   const monitor = new XiaoaiKwsMonitor({
     homeDir: home,
     endSilenceMs: 900,
+    enableCloudEndpointProbe: true,
     endpointProbeSilenceMs: 240,
     audioDecisionGate: gate,
     streamFactory: (): XiaoaiKwsStreamHandle => ({
@@ -1179,6 +1194,504 @@ test('XiaoaiKwsMonitor skips GTCRN in quiet-room asr-rescue and wakes via Audio 
     assert.equal(wakes[0], '星期五');
     assert.equal(requests.filter((r) => r.stage === 'wake_verify').length, 2);
     assert.equal(requests[1]!.asrHint, '175。');
+  } finally {
+    monitor.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+function synthPlaneWave6Mic(
+  durationSec: number,
+  azimuthDeg: number,
+  signalAtTime: (t: number) => number,
+  sampleRate = 16_000,
+): Float32Array[] {
+  const n = Math.round(durationSec * sampleRate);
+  const rad = (azimuthDeg * Math.PI) / 180;
+  const cosT = Math.cos(rad);
+  const sinT = Math.sin(rad);
+  return LX06_HEX_MIC_COORDS.map(([xm, ym]) => {
+    const out = new Float32Array(n);
+    const tau = (xm * cosT + ym * sinT) / 343;
+    for (let i = 0; i < n; i++) {
+      out[i] = signalAtTime(i / sampleRate + tau);
+    }
+    return out;
+  });
+}
+
+function encodeInterleaved8Ch(mics6: readonly Float32Array[]): Buffer {
+  const frames = mics6[0]?.length ?? 0;
+  const buf = Buffer.allocUnsafe(frames * 8 * 2);
+  for (let f = 0; f < frames; f++) {
+    for (let c = 0; c < 6; c++) {
+      const v = Math.max(-1, Math.min(1, mics6[c]![f] ?? 0));
+      buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(v * 32767))), (f * 8 + c) * 2);
+    }
+    buf.writeInt16LE(0, (f * 8 + 6) * 2);
+    buf.writeInt16LE(0, (f * 8 + 7) * 2);
+  }
+  return buf;
+}
+
+test('cloud endpoint_probe is disabled by default in both LiveCallController and KwsMonitor while followup_gate remains active', async () => {
+  const session = new MockLiveCallSession();
+  const player = new MockLivePlayer();
+  const { gate, requests } = makeMockAudioGate(() => ({
+    directedToAssistant: true,
+    directedProbability: 0.94,
+    directedConfidence: 0.92,
+    speechIntent: 'command_or_query',
+    intentConfidence: 0.92,
+    utteranceComplete: true,
+    completeProbability: 0.92,
+    completeConfidence: 0.92,
+    latencyMs: 30,
+    source: GEMINI_DECISION_MODEL,
+    attempted: true,
+  }), 'active');
+
+  const controller = new XiaoaiLiveCallController({
+    channel: makeDummyChannel(),
+    target: makeDummyTarget(),
+    session,
+    player,
+    audioDecisionGate: gate,
+    endSilenceMs: 700,
+    endpointProbeSilenceMs: 200,
+    onRunCommand: async () => ({ ok: true, result: 'ok' }),
+  });
+
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-audio-dec-no-cloud-ep-'));
+  const streamOut = new PassThrough();
+  const utterances: string[] = [];
+  const spotter: XiaoaiKwsSpotter = {
+    createStream: () => ({}),
+    acceptWaveform: () => {},
+    isReady: () => false,
+    decode: () => {},
+    getResult: () => '',
+    reset: () => {},
+  };
+  const monitor = new XiaoaiKwsMonitor({
+    homeDir: home,
+    endSilenceMs: 900,
+    endpointProbeSilenceMs: 200,
+    audioDecisionGate: gate,
+    streamFactory: (): XiaoaiKwsStreamHandle => ({
+      stdout: streamOut,
+      kill: () => streamOut.end(),
+      onClose: (cb) => {
+        streamOut.once('close', () => cb(0));
+      },
+    }),
+    spotterFactory: () => spotter,
+    recognizerFactory: () => ({ transcribe: async () => '打开空调' }),
+    vadFactory: () => ({
+      isSpeech: (s) => {
+        let sumSq = 0;
+        for (let i = 0; i < s.length; i++) sumSq += s[i]! * s[i]!;
+        return Math.sqrt(sumSq / Math.max(1, s.length)) >= 0.05;
+      },
+      reset: () => {},
+    }),
+    onUtterance: (ev) => {
+      utterances.push(ev.text);
+    },
+    onTranscribing: () => {},
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+  });
+
+  try {
+    // LiveCallController: pause 400ms (> endpointProbeSilenceMs=200ms) must NOT trigger cloud endpoint_probe
+    controller.seedInitialTurn({ preVerifiedChunks: [makeTone(0.2, 16_000 * 0.5)] });
+    const silence100ms = new Float32Array(1600);
+    for (let i = 0; i < 4; i++) controller.pushFrame(silence100ms);
+    await delay(30);
+    assert.equal(requests.filter((r) => r.stage === 'endpoint_probe').length, 0);
+
+    // KwsMonitor: follow-up capture runs followup_gate on completion, with 0 cloud endpoint_probe calls
+    const channel = makeDummyChannel();
+    monitor.sync([channel]);
+    await delay(30);
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 500 }), true);
+    const speech200ms = encodePcm16(makeTone(0.25, 3200));
+    const silence200ms = encodePcm16(new Float32Array(3200));
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(silence200ms);
+    streamOut.write(silence200ms);
+    streamOut.write(silence200ms);
+    await until(() => utterances.length === 1);
+    assert.equal(utterances[0], '打开空调');
+    assert.equal(requests.filter((r) => r.stage === 'endpoint_probe').length, 0);
+    assert.equal(requests.filter((r) => r.stage === 'followup_gate').length, 1);
+  } finally {
+    controller.close('test_done');
+    monitor.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('OnlineHexBeamformer.setDepressedAzimuth suppresses TV sector while allowing close-talk breakthrough', () => {
+  const bf = new OnlineHexBeamformer(16_000);
+  const tvWave = synthPlaneWave6Mic(0.8, 210, (t) => 0.17 * Math.sin(2 * Math.PI * 1900 * t));
+  const ownerWave = synthPlaneWave6Mic(0.8, 120, (t) => 0.11 * Math.sin(2 * Math.PI * 2100 * t));
+  const mix = tvWave.map((ch, idx) => {
+    const out = new Float32Array(ch.length);
+    for (let i = 0; i < ch.length; i++) out[i] = ch[i]! + ownerWave[idx]![i]!;
+    return out;
+  });
+
+  // Prime noise floor with soft uniform noise so beam SNRs are well-calibrated (~1.3-2.2)
+  const bg = Array.from({ length: 6 }, (_, c) => {
+    const arr = new Float32Array(640);
+    for (let i = 0; i < arr.length; i++) arr[i] = 0.04 * Math.sin(2 * Math.PI * (400 + c * 97) * (i / 16_000));
+    return arr;
+  });
+  for (let k = 0; k < 25; k++) bf.process(bg);
+
+  // Without depression, stronger TV at 210° wins the active beam
+  for (let off = 0; off + 640 <= mix[0]!.length; off += 640) {
+    bf.process(mix.map((m) => m.subarray(off, off + 640)));
+  }
+  const undepressedAz = bf.getActiveAzimuthDeg();
+  const distToTv = Math.min(Math.abs(undepressedAz - 210), 360 - Math.abs(undepressedAz - 210));
+  assert.ok(distToTv <= 45, `Expected TV beam near 210°, got ${undepressedAz}°`);
+
+  // With 210° depressed, owner at 120° immediately takes over
+  bf.setDepressedAzimuth(210, 45, 0.55);
+  assert.equal(bf.getDepressedAzimuth(), 210);
+  for (let off = 0; off + 640 <= mix[0]!.length; off += 640) {
+    bf.process(mix.map((m) => m.subarray(off, off + 640)));
+  }
+  const depressedAz = bf.getActiveAzimuthDeg();
+  const distToOwner = Math.min(Math.abs(depressedAz - 120), 360 - Math.abs(depressedAz - 120));
+  assert.ok(distToOwner <= 45, `Expected owner beam near 120°, got ${depressedAz}°`);
+
+  // Solo broadband close-talk speech from 210° still wins naturally (0.55 > sidelobe ratio ~0.45)
+  const loudCloseTalk = synthPlaneWave6Mic(
+    0.6,
+    210,
+    (t) => 0.30 * (Math.sin(2 * Math.PI * 1200 * t) + Math.sin(2 * Math.PI * 2200 * t) + Math.sin(2 * Math.PI * 3100 * t)),
+  );
+  for (let off = 0; off + 640 <= loudCloseTalk[0]!.length; off += 640) {
+    bf.process(loudCloseTalk.map((m) => m.subarray(off, off + 640)));
+  }
+  const breakthroughAz = bf.getActiveAzimuthDeg();
+  const distBreakthrough = Math.min(Math.abs(breakthroughAz - 210), 360 - Math.abs(breakthroughAz - 210));
+  assert.ok(distBreakthrough <= 45, `Expected loud close-talk breakthrough near 210°, got ${breakthroughAz}°`);
+
+  bf.setDepressedAzimuth(undefined);
+  assert.equal(bf.getDepressedAzimuth(), undefined);
+});
+
+test('extractWhisperLogMel8s produces valid [80, 800] features and XiaoaiTurnDetectorManager respects kill switch', async () => {
+  const shortTone = makeTone(0.2, 16_000 * 1.2);
+  const featShort = extractWhisperLogMel8s(shortTone, 16_000);
+  assert.equal(featShort.length, TURN_DETECTOR_N_MELS * TURN_DETECTOR_N_FRAMES);
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < featShort.length; i++) {
+    const v = featShort[i]!;
+    assert.ok(Number.isFinite(v), `feature[${i}] must be finite`);
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+  }
+  assert.ok(maxVal - minVal <= 2.05, `Whisper 8dB clamp implies <= 2.0 dynamic range, got ${maxVal - minVal}`);
+  assert.ok(maxVal > minVal + 0.2, 'Tone should produce distinct frequency energy across mel bins');
+
+  // >8s audio and non-16kHz audio should both work cleanly without throwing
+  const longTone = makeTone(0.15, 16_000 * 10);
+  const featLong = extractWhisperLogMel8s(longTone, 16_000);
+  assert.equal(featLong.length, TURN_DETECTOR_N_MELS * TURN_DETECTOR_N_FRAMES);
+  assert.ok(Number.isFinite(featLong[0]!) && Number.isFinite(featLong[featLong.length - 1]!));
+
+  const resampledFeat = extractWhisperLogMel8s(makeTone(0.2, 8_000), 8_000);
+  assert.equal(resampledFeat.length, TURN_DETECTOR_N_MELS * TURN_DETECTOR_N_FRAMES);
+
+  const mgr = new XiaoaiTurnDetectorManager({
+    homeDir: tmpdir(),
+    predictor: async () => ({ complete: true, probability: 0.87, latencyMs: 12, source: 'smart-turn-v3' }),
+  });
+  assert.equal(mgr.isEnabled(), true);
+  assert.equal(mgr.isModelReady(), true);
+  const pred = await mgr.predict(shortTone);
+  assert.equal(pred.complete, true);
+  assert.equal(pred.probability, 0.87);
+  mgr.close();
+  assert.equal(mgr.isEnabled(), false);
+});
+
+test('XiaoaiKwsMonitor local smart-turn-v3 adapts between quiet room and active TV interference without degrading quiet mode', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-local-turn-tv-'));
+  const streamOut = new PassThrough();
+  const utterances: string[] = [];
+  const turnProbes: Array<{ len: number; prob: number }> = [];
+  let nextTurnProb = 0.20;
+  let verifyScoreMode: 'tv_reject' | 'owner_pass' = 'owner_pass';
+  let proactiveNullSeen = false;
+
+  const spotter: XiaoaiKwsSpotter = {
+    createStream: () => ({}),
+    acceptWaveform: () => {},
+    isReady: () => false,
+    decode: () => {},
+    getResult: () => '',
+    reset: () => {},
+  };
+
+  const monitor = new XiaoaiKwsMonitor({
+    homeDir: home,
+    asrWakeRescue: true,
+    idleEnergyGate: false,
+    cooldownMs: 20,
+    endSilenceMs: 900,
+    localTurnProbeSilenceMs: 180,
+    localTurnExtendSilenceMs: 1_850,
+    turnDetector: {
+      isEnabled: () => true,
+      isModelReady: () => true,
+      prewarm: () => {},
+      predict: async (samples) => {
+        const p = nextTurnProb;
+        turnProbes.push({ len: samples.length, prob: p });
+        return { complete: p >= 0.5, probability: p, latencyMs: 5, source: 'smart-turn-v3' };
+      },
+    },
+    speakerGate: {
+      isActive: () => true,
+      verifyWake: () => (
+        verifyScoreMode === 'tv_reject'
+          ? { matched: false, score: 0.11, threshold: 0.38 }
+          : { matched: true, score: 0.52, threshold: 0.38, speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.52 } }
+      ),
+      verifyUtterance: ({ samples }) => {
+        // Distinguish nulled owner audio (strong 2400Hz vs 1800Hz) from TV-contaminated audio
+        const n = samples.length;
+        let eOwner = 0;
+        let eTv = 0;
+        for (let i = 0; i < n; i++) {
+          const s = samples[i]!;
+          eOwner += s * Math.sin((2 * Math.PI * 2400 * i) / 16_000);
+          eTv += s * Math.sin((2 * Math.PI * 1800 * i) / 16_000);
+        }
+        const ratio = Math.abs(eOwner) / Math.max(1e-6, Math.abs(eTv));
+        const score = ratio > 1.3 ? 0.62 : 0.42;
+        if (score >= 0.6) proactiveNullSeen = true;
+        return {
+          matched: true,
+          score,
+          threshold: 0.38,
+          speaker: { id: 'owner', name: '主人', role: 'owner', score },
+        };
+      },
+    },
+    streamFactory: (): XiaoaiKwsStreamHandle => ({
+      stdout: streamOut,
+      sampleFormat: 's16le',
+      channels: 8,
+      kill: () => streamOut.end(),
+      onClose: (cb) => {
+        streamOut.once('close', () => cb(0));
+      },
+    }),
+    spotterFactory: () => spotter,
+    recognizerFactory: () => ({ transcribe: async () => '帮我查一下明天天气' }),
+    vadFactory: () => ({
+      isSpeech: (s) => {
+        let sumSq = 0;
+        for (let i = 0; i < s.length; i++) sumSq += s[i]! * s[i]!;
+        return Math.sqrt(sumSq / Math.max(1, s.length)) >= 0.03;
+      },
+      reset: () => {},
+    }),
+    onUtterance: (ev) => {
+      utterances.push(ev.text);
+    },
+    onTranscribing: () => {},
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+  });
+
+  try {
+    const channel = makeDummyChannel();
+    monitor.sync([channel]);
+    await delay(30);
+
+    // Send 8-channel header + 240ms quiet ambient to prime OnlineHexBeamformer noise floor
+    streamOut.write(Buffer.from(AUDIO_STREAM_MAGIC_8CH_S16, 'latin1'));
+    const silence120ms8ch = encodeInterleaved8Ch(Array.from({ length: 6 }, () => new Float32Array(1920)));
+    const ambient120ms8ch = encodeInterleaved8Ch(
+      Array.from({ length: 6 }, (_, c) => {
+        const arr = new Float32Array(1920);
+        for (let i = 0; i < arr.length; i++) arr[i] = 0.004 * Math.sin((2 * Math.PI * (300 + c * 73) * i) / 16_000);
+        return arr;
+      }),
+    );
+    streamOut.write(ambient120ms8ch);
+    streamOut.write(ambient120ms8ch);
+    await delay(15);
+    const owner200ms8ch = encodeInterleaved8Ch(
+      synthPlaneWave6Mic(0.2, 120, (t) => 0.14 * Math.sin(2 * Math.PI * 2400 * t) + 0.06 * Math.sin(2 * Math.PI * 600 * t)),
+    );
+    const tv200ms8ch = encodeInterleaved8Ch(
+      synthPlaneWave6Mic(0.2, 210, (t) => 0.16 * Math.sin(2 * Math.PI * 1800 * t) + 0.05 * Math.sin(2 * Math.PI * 500 * t)),
+    );
+    const mix200ms8ch = encodeInterleaved8Ch(
+      synthPlaneWave6Mic(0.2, 210, (t) => 0.16 * Math.sin(2 * Math.PI * 1800 * t) + 0.05 * Math.sin(2 * Math.PI * 500 * t)).map((tvCh, idx) => {
+        const ownCh = synthPlaneWave6Mic(0.2, 120, (t) => 0.14 * Math.sin(2 * Math.PI * 2400 * t) + 0.06 * Math.sin(2 * Math.PI * 600 * t))[idx]!;
+        const out = new Float32Array(tvCh.length);
+        for (let i = 0; i < tvCh.length; i++) out[i] = tvCh[i]! + ownCh[i]!;
+        return out;
+      }),
+    );
+
+    // 1. Quiet room (TV off): prob=0.20 extends silence past 900ms, then prob=0.85 triggers early_end!
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
+    nextTurnProb = 0.20;
+    streamOut.write(owner200ms8ch);
+    streamOut.write(owner200ms8ch);
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 240ms silence >= 180ms -> local turn probe fires -> extend to 1850ms
+    await until(() => turnProbes.length === 1);
+    await delay(25);
+    // Feed 840ms more silence (total 1080ms > 900ms): MUST STILL BE CAPTURING in quiet mode!
+    for (let i = 0; i < 7; i++) streamOut.write(silence120ms8ch);
+    await delay(25);
+    assert.equal(utterances.length, 0);
+
+    // Owner finishes speaking -> prob=0.85 -> early_end at 240ms silence!
+    nextTurnProb = 0.85;
+    streamOut.write(owner200ms8ch);
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch);
+    await until(() => utterances.length === 1);
+    assert.equal(utterances[0], '帮我查一下明天天气');
+
+    // 2. Now simulate 3 non-owner TV bursts from 210° -> learns activeInterferenceDoa ≈ 210°
+    await delay(30);
+    verifyScoreMode = 'tv_reject';
+    for (let burst = 0; burst < 3; burst++) {
+      streamOut.write(tv200ms8ch);
+      streamOut.write(tv200ms8ch);
+      for (let s = 0; s < 4; s++) {
+        streamOut.write(silence120ms8ch);
+        await delay(8);
+      }
+      await delay(40);
+    }
+
+    // 3. TV mode active: owner speaks with simultaneous TV -> prob=0.20 must NOT extend (cuts at 750ms)
+    //    AND proactive TV spatial null runs to clean TV out of owner capture!
+    verifyScoreMode = 'owner_pass';
+    nextTurnProb = 0.20;
+    const prevProbes = turnProbes.length;
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
+    streamOut.write(mix200ms8ch);
+    streamOut.write(mix200ms8ch);
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch);
+    await until(() => turnProbes.length > prevProbes);
+    await delay(25);
+    // Feed 600ms more silence (total 840ms >= 750ms TV compact cutoff, < 900ms quiet cutoff): MUST cut cleanly!
+    for (let i = 0; i < 5; i++) streamOut.write(silence120ms8ch);
+    await until(() => utterances.length === 2);
+    assert.equal(proactiveNullSeen, true, 'Expected proactive TV spatial nulling to boost owner signal');
+  } finally {
+    monitor.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('XiaoaiKwsMonitor allows wake_verify rescue when wakeGate matched at marginal score 0.28 (e.g. 期5。)', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-wake-verify-028-'));
+  const streamOut = new PassThrough();
+  const wakes: string[] = [];
+
+  const { gate, requests } = makeMockAudioGate(() => ({
+    directedToAssistant: true,
+    directedProbability: 0.9,
+    wakeWordProbability: 0.89,
+    wakeWordConfidence: 0.88,
+    speechIntent: 'command_or_query',
+    intentConfidence: 0.9,
+    latencyMs: 40,
+    source: GEMINI_DECISION_MODEL,
+    attempted: true,
+  }), 'active');
+
+  const spotter: XiaoaiKwsSpotter = {
+    createStream: () => ({}),
+    acceptWaveform: () => {},
+    isReady: () => false,
+    decode: () => {},
+    getResult: () => '',
+    reset: () => {},
+  };
+
+  const monitor = new XiaoaiKwsMonitor({
+    homeDir: home,
+    asrWakeRescue: true,
+    idleEnergyGate: false,
+    cooldownMs: 50,
+    audioDecisionGate: gate,
+    speakerGate: {
+      isActive: () => true,
+      verifyWake: () => ({
+        matched: true,
+        score: 0.28,
+        threshold: 0.26,
+        speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.28 },
+      }),
+      verifyUtterance: () => ({
+        matched: true,
+        score: 0.48,
+        threshold: 0.38,
+        speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.48 },
+      }),
+    },
+    streamFactory: (): XiaoaiKwsStreamHandle => ({
+      stdout: streamOut,
+      kill: () => streamOut.end(),
+      onClose: (cb) => {
+        streamOut.once('close', () => cb(0));
+      },
+    }),
+    spotterFactory: () => spotter,
+    recognizerFactory: () => ({ transcribe: async () => '期5。' }),
+    vadFactory: () => ({
+      isSpeech: (s) => {
+        let sumSq = 0;
+        for (let i = 0; i < s.length; i++) sumSq += s[i]! * s[i]!;
+        return Math.sqrt(sumSq / Math.max(1, s.length)) >= 0.05;
+      },
+      reset: () => {},
+    }),
+    onWake: async (ev) => {
+      wakes.push(ev.keyword);
+      return { woken: true, suppressed: false };
+    },
+    onTranscribing: () => {},
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+  });
+
+  try {
+    const channel = makeDummyChannel();
+    monitor.sync([channel]);
+    await delay(30);
+    const speech200ms = encodePcm16(makeTone(0.25, 3200));
+    const silence100ms = encodePcm16(new Float32Array(1600));
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    for (let i = 0; i < 6; i++) {
+      streamOut.write(silence100ms);
+      await delay(5);
+    }
+    await until(() => wakes.length === 1);
+    assert.equal(wakes[0], '星期五');
+    assert.equal(requests.filter((r) => r.stage === 'wake_verify').length, 1);
+    assert.equal(requests[0]!.asrHint, '期5。');
   } finally {
     monitor.close();
     await rm(home, { recursive: true, force: true });
