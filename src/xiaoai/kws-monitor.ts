@@ -67,90 +67,90 @@ import {
 
 export { computeRms, normalizeUtteranceSamples };
 
-export const XIAOAI_KEYWORDS_VERSION = 'v8';
+export const XIAOAI_KEYWORDS_VERSION = 'v9';
 
 export const DEFAULT_XIAOAI_KEYWORDS = [
-  // 星期五 (bare wake word + tightened thresholds to curb false wakes)
-  'x īng q ī w ǔ :1.45 #0.16 @星期五',
-  'x īng q ì w ǔ :1.45 #0.16 @星期五',
-  'x īng q í w ǔ :1.45 #0.16 @星期五',
-  'x īng q ǐ w ǔ :1.40 #0.17 @星期五',
-  'x īng q i w ǔ :1.40 #0.17 @星期五',
-  'x īng q ī w u :1.40 #0.17 @星期五',
-  'x íng q ī w ǔ :1.40 #0.17 @星期五',
-  'x íng q í w ǔ :1.40 #0.17 @星期五',
-  'x īn q ī w ǔ :1.45 #0.16 @星期五',
-  'x īn q ì w ǔ :1.45 #0.16 @星期五',
-  'x īn q í w ǔ :1.45 #0.16 @星期五',
-  'x īn q ǐ w ǔ :1.40 #0.17 @星期五',
-  'x īn q i w ǔ :1.40 #0.17 @星期五',
-  'x īn q ī w u :1.40 #0.17 @星期五',
-  'x ìn q ī w ǔ :1.40 #0.17 @星期五',
-  'x īng q ī w ù :1.40 #0.17 @星期五',
-  'x īn q ī w ù :1.40 #0.17 @星期五',
-  'x īng q ī w ú :1.40 #0.17 @星期五',
-  'x īn q ī w ú :1.40 #0.17 @星期五',
+  // 星期五 (bare wake word: balanced v9 recall backed by voiceprint + marginal ASR confirm)
+  'x īng q ī w ǔ :1.58 #0.13 @星期五',
+  'x īng q ì w ǔ :1.58 #0.13 @星期五',
+  'x īng q í w ǔ :1.58 #0.13 @星期五',
+  'x īng q ǐ w ǔ :1.52 #0.14 @星期五',
+  'x īng q i w ǔ :1.52 #0.14 @星期五',
+  'x īng q ī w u :1.52 #0.14 @星期五',
+  'x íng q ī w ǔ :1.52 #0.14 @星期五',
+  'x íng q í w ǔ :1.52 #0.14 @星期五',
+  'x īn q ī w ǔ :1.58 #0.13 @星期五',
+  'x īn q ì w ǔ :1.58 #0.13 @星期五',
+  'x īn q í w ǔ :1.58 #0.13 @星期五',
+  'x īn q ǐ w ǔ :1.52 #0.14 @星期五',
+  'x īn q i w ǔ :1.52 #0.14 @星期五',
+  'x īn q ī w u :1.52 #0.14 @星期五',
+  'x ìn q ī w ǔ :1.52 #0.14 @星期五',
+  'x īng q ī w ù :1.52 #0.14 @星期五',
+  'x īn q ī w ù :1.52 #0.14 @星期五',
+  'x īng q ī w ú :1.52 #0.14 @星期五',
+  'x īn q ī w ú :1.52 #0.14 @星期五',
   // 你好星期五
-  'n ǐ h ǎo x īng q ī w ǔ :1.50 #0.14 @你好星期五',
-  'n í h ǎo x īng q ī w ǔ :1.50 #0.14 @你好星期五',
-  'n í h ǎo x īng q ì w ǔ :1.50 #0.14 @你好星期五',
-  'n í h ǎo x īng q i w ǔ :1.50 #0.14 @你好星期五',
-  'n ǐ h ǎo x īn q ī w ǔ :1.50 #0.14 @你好星期五',
-  'n ǐ h ǎo x īn q ì w ǔ :1.50 #0.14 @你好星期五',
-  'n í h ǎo x īn q ī w ǔ :1.50 #0.14 @你好星期五',
-  'n ǐ h ǎo x īn q ì w ù :1.50 #0.14 @你好星期五',
+  'n ǐ h ǎo x īng q ī w ǔ :1.58 #0.12 @你好星期五',
+  'n í h ǎo x īng q ī w ǔ :1.58 #0.12 @你好星期五',
+  'n í h ǎo x īng q ì w ǔ :1.58 #0.12 @你好星期五',
+  'n í h ǎo x īng q i w ǔ :1.58 #0.12 @你好星期五',
+  'n ǐ h ǎo x īn q ī w ǔ :1.58 #0.12 @你好星期五',
+  'n ǐ h ǎo x īn q ì w ǔ :1.58 #0.12 @你好星期五',
+  'n í h ǎo x īn q ī w ǔ :1.58 #0.12 @你好星期五',
+  'n ǐ h ǎo x īn q ì w ù :1.58 #0.12 @你好星期五',
   // 嘿星期五 / 诶星期五
-  'h ēi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h éi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h èi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h ěi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h ēi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'h éi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'h èi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'h ēi x īng q i w ǔ :1.55 #0.14 @嘿星期五',
-  'h éi x īng q i w ǔ :1.55 #0.14 @嘿星期五',
-  'h ēi x íng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h ēi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h ēi x īn q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'h ēi x ìn q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h ēi x ìn q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'h éi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'h èi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'ēi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'éi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'èi x īng q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'ēi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'éi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'èi x īng q ì w ǔ :1.55 #0.14 @嘿星期五',
-  'ēi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'éi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
-  'èi x īn q ī w ǔ :1.55 #0.14 @嘿星期五',
+  'h ēi x īng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h éi x īng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h èi x īng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h ěi x īng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h ēi x īng q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'h éi x īng q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'h èi x īng q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'h ēi x īng q i w ǔ :1.62 #0.12 @嘿星期五',
+  'h éi x īng q i w ǔ :1.62 #0.12 @嘿星期五',
+  'h ēi x íng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h ēi x īn q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h ēi x īn q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'h ēi x ìn q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h ēi x ìn q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'h éi x īn q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'h èi x īn q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'ēi x īng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'éi x īng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'èi x īng q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'ēi x īng q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'éi x īng q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'èi x īng q ì w ǔ :1.62 #0.12 @嘿星期五',
+  'ēi x īn q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'éi x īn q ī w ǔ :1.62 #0.12 @嘿星期五',
+  'èi x īn q ī w ǔ :1.62 #0.12 @嘿星期五',
   // 嗨星期五 / 唉星期五
-  'h āi x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'h ái x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'h ài x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'h āi x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
-  'h ái x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
-  'h ài x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
-  'h āi x īn q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'h ái x īn q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'h ài x īn q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'āi x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'ài x īng q ī w ǔ :1.55 #0.14 @嗨星期五',
-  'āi x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
-  'ài x īng q ì w ǔ :1.55 #0.14 @嗨星期五',
+  'h āi x īng q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'h ái x īng q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'h ài x īng q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'h āi x īng q ì w ǔ :1.62 #0.12 @嗨星期五',
+  'h ái x īng q ì w ǔ :1.62 #0.12 @嗨星期五',
+  'h ài x īng q ì w ǔ :1.62 #0.12 @嗨星期五',
+  'h āi x īn q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'h ái x īn q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'h ài x īn q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'āi x īng q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'ài x īng q ī w ǔ :1.62 #0.12 @嗨星期五',
+  'āi x īng q ì w ǔ :1.62 #0.12 @嗨星期五',
+  'ài x īng q ì w ǔ :1.62 #0.12 @嗨星期五',
   // 喂星期五
-  'w èi x īng q ī w ǔ :1.55 #0.14 @喂星期五',
-  'w éi x īng q ī w ǔ :1.55 #0.14 @喂星期五',
-  'w èi x īng q ì w ǔ :1.55 #0.14 @喂星期五',
-  'w éi x īng q ì w ǔ :1.55 #0.14 @喂星期五',
-  'w èi x īn q ī w ǔ :1.55 #0.14 @喂星期五',
-  'w éi x īn q ī w ǔ :1.55 #0.14 @喂星期五',
+  'w èi x īng q ī w ǔ :1.62 #0.12 @喂星期五',
+  'w éi x īng q ī w ǔ :1.62 #0.12 @喂星期五',
+  'w èi x īng q ì w ǔ :1.62 #0.12 @喂星期五',
+  'w éi x īng q ì w ǔ :1.62 #0.12 @喂星期五',
+  'w èi x īn q ī w ǔ :1.62 #0.12 @喂星期五',
+  'w éi x īn q ī w ǔ :1.62 #0.12 @喂星期五',
   // 呼叫星期五
-  'h ū j iào x īng q ī w ǔ :1.45 #0.15 @呼叫星期五',
-  'h ū j iào x īng q ì w ǔ :1.45 #0.15 @呼叫星期五',
-  'h ū j iāo x īng q ī w ǔ :1.45 #0.15 @呼叫星期五',
-  'h ù j iāo x īn q ī w ǔ :1.45 #0.15 @呼叫星期五',
+  'h ū j iào x īng q ī w ǔ :1.55 #0.13 @呼叫星期五',
+  'h ū j iào x īng q ì w ǔ :1.55 #0.13 @呼叫星期五',
+  'h ū j iāo x īng q ī w ǔ :1.55 #0.13 @呼叫星期五',
+  'h ù j iāo x īn q ī w ǔ :1.55 #0.13 @呼叫星期五',
 ];
 
 const SAMPLE_RATE = 16_000;
@@ -522,6 +522,7 @@ interface ActiveWorker {
   dynamicEndSilenceMs?: number;
   lastAudioDecisionVerdict?: VoiceAudioGateVerdict;
   lastAudioDecisionSpeechSamples: number;
+  lastWakeVerifyDecisionAt: number;
   probeChunks: Float32Array[];
   probeMultiMics: Float32Array[][];
   probeMultiRef: Float32Array[];
@@ -1479,6 +1480,7 @@ export class XiaoaiKwsMonitor {
         dynamicEndSilenceMs: undefined,
         lastAudioDecisionVerdict: undefined,
         lastAudioDecisionSpeechSamples: 0,
+        lastWakeVerifyDecisionAt: 0,
         probeChunks: [],
         probeMultiMics: createEmptyMicArrays(),
         probeMultiRef: [],
@@ -3331,7 +3333,9 @@ export class XiaoaiKwsMonitor {
         return;
       }
       let rescueAsrSamples = preDenoisedSamples ?? rescueSamples;
-      if (!preDenoisedSamples && this.denoiserManager && rescueSamples.length <= msToSamples(3_500)) {
+      const rescueRefRms = burstMulti?.ref?.length ? computeRms(burstMulti.ref) : 0;
+      const isQuietRoom = !preDenoisedSamples && rescueRefRms < 0.0005 && worker.ambientRms <= 0.0006;
+      if (!preDenoisedSamples && !isQuietRoom && this.denoiserManager && rescueSamples.length <= msToSamples(3_500)) {
         rescueAsrSamples = await this.denoiserManager.denoiseAsync(rescueSamples, SAMPLE_RATE);
         if (!isRescueValid()) {
           return;
@@ -3342,7 +3346,48 @@ export class XiaoaiKwsMonitor {
         return;
       }
       const spkLog = wakeGate.speaker ? ` spk=${wakeGate.score.toFixed(2)}` : '';
-      const match = extractLeadingXiaoaiWakeKeyword(rawText) ?? extractTrailingXiaoaiWakeKeyword(rawText);
+      let match = extractLeadingXiaoaiWakeKeyword(rawText) ?? extractTrailingXiaoaiWakeKeyword(rawText);
+      let audioDecisionRescued = false;
+      if (!match) {
+        const audioGate = this.options.audioDecisionGate;
+        const spkGate = this.options.speakerGate;
+        const spkGateActive = Boolean(
+          spkGate?.isActive(worker.channel, worker.target)
+          && !spkGate.isBypassed?.(worker.channel.id, worker.target.id),
+        );
+        const speakerQualified = !spkGateActive
+          || (Boolean(wakeGate.speaker) && wakeGate.score >= Math.max(0.32, wakeGate.threshold));
+        const bareRaw = rawText.replace(/[。，,！!？?、：:；;\s."'`~—\-()（）【】《》]+/g, '');
+        const durMs = Math.round((rescueSamples.length / SAMPLE_RATE) * 1000);
+        const nowCheck = Date.now();
+        if (
+          audioGate?.isEnabled()
+          && speakerQualified
+          && durMs >= 450
+          && durMs <= 1_650
+          && bareRaw.length <= 5
+          && nowCheck - worker.lastWakeVerifyDecisionAt >= 2_000
+          && nowCheck - worker.lastWakeAt >= this.cooldownMs
+        ) {
+          worker.lastWakeVerifyDecisionAt = nowCheck;
+          const wakeVerdict = await audioGate.evaluate({
+            stage: 'wake_verify',
+            mode: 'wake_rescue',
+            samples: rescueSamples,
+            sampleRate: SAMPLE_RATE,
+            asrHint: rawText,
+            speaker: wakeGate.speaker,
+          });
+          if (!isRescueValid()) {
+            return;
+          }
+          console.log(`[xiaoai-audio-decision] ${worker.channel.id}/${worker.target.id}: ${wakeVerdict.summary}`);
+          if (wakeVerdict.shouldWake) {
+            match = { keyword: '星期五', remainder: '' };
+            audioDecisionRescued = true;
+          }
+        }
+      }
       if (!match) {
         if (rawText.trim()) {
           console.log(
@@ -3392,8 +3437,11 @@ export class XiaoaiKwsMonitor {
           wakeDurationMs,
           speaker: wakeGate.speaker,
         };
+        const rescueMode = audioDecisionRescued
+          ? (postIsContinuation ? 'audio-decision-rescue-live' : 'audio-decision-rescue')
+          : (postIsContinuation ? 'asr-rescue-live' : 'asr-rescue');
         console.log(
-          `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${match.keyword}" mode=${postIsContinuation ? 'asr-rescue-live' : 'asr-rescue'} (maxRms=${burstMaxRms.toFixed(5)}, dur=${wakeDurationMs}ms${doaLog}${spkLog}, raw=${JSON.stringify(rawText)})`,
+          `[xiaoai-kws] ${worker.channel.id}/${worker.target.id}: wake="${match.keyword}" mode=${rescueMode} (maxRms=${burstMaxRms.toFixed(5)}, dur=${wakeDurationMs}ms${doaLog}${spkLog}, raw=${JSON.stringify(rawText)})`,
         );
 
         const epoch = ++worker.captureEpoch;

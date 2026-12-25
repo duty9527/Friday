@@ -976,3 +976,211 @@ test('XiaoaiKwsMonitor does not cache timed-out heuristic probe and dismisses fo
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('evaluateVoiceTurnDecision wake_verify sends is_wake_word + asrHint and interpretVoiceTurnDecision gates strictly', async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return new Response(
+      JSON.stringify({
+        answers: {
+          directed_to_friday: { type: 'noul', noul: 0.91, confidence: 0.88 },
+          is_wake_word: { type: 'noul', noul: 0.89, confidence: 0.87 },
+          speech_intent: { type: 'choice', choice: 'command_or_query', confidence: 0.9 },
+        },
+        usage: { total_input_tokens: 210, total_output_tokens: 0, total_tokens: 210 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await evaluateVoiceTurnDecision(
+      {
+        stage: 'wake_verify',
+        mode: 'wake_rescue',
+        audioWavBase64: 'UklGRg==',
+        audioDurationMs: 800,
+        asrHint: '175。',
+        speakerName: '主人',
+        speakerRole: 'owner',
+      },
+      { apiKey: 'test-wake-key' },
+    );
+    assert.equal(bodies.length, 1);
+    const input = bodies[0]!.input as Array<Record<string, unknown>>;
+    assert.match(String(input[0]!.text), /175。/);
+    const questions = bodies[0]!.questions as Record<string, unknown>;
+    assert.ok(questions.is_wake_word);
+    assert.equal(res.wakeWordProbability, 0.89);
+    assert.equal(res.wakeWordConfidence, 0.87);
+
+    const activeWake = interpretVoiceTurnDecision('active', { stage: 'wake_verify', mode: 'wake_rescue' }, res);
+    assert.equal(activeWake.shouldWake, true);
+    assert.equal(activeWake.effectiveAction, 'wake');
+    assert.match(activeWake.summary, /wake=0\.89/);
+
+    const shadowWake = interpretVoiceTurnDecision('shadow', { stage: 'wake_verify', mode: 'wake_rescue' }, res);
+    assert.equal(shadowWake.shouldWake, false);
+    assert.equal(shadowWake.wouldAction, 'wake');
+
+    const exitNonWake = interpretVoiceTurnDecision(
+      'active',
+      { stage: 'wake_verify', mode: 'wake_rescue' },
+      {
+        directedToAssistant: true,
+        directedProbability: 0.82,
+        wakeWordProbability: 0.08,
+        wakeWordConfidence: 0.92,
+        speechIntent: 'exit_conversation',
+        intentConfidence: 0.91,
+        latencyMs: 550,
+        source: GEMINI_DECISION_MODEL,
+        attempted: true,
+      },
+    );
+    assert.equal(exitNonWake.shouldWake, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('XiaoaiKwsMonitor skips GTCRN in quiet-room asr-rescue and wakes via Audio Decision 2 when SenseVoice mishears 星期五 as 175', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-audio-dec-wake-'));
+  const streamOut = new PassThrough();
+  const wakes: string[] = [];
+  let denoiserCalls = 0;
+  let nextAsrText = '175。';
+  let nextWakeProb = 0.91;
+
+  const { gate, requests } = makeMockAudioGate((req) => {
+    if (req.stage === 'wake_verify') {
+      return {
+        directedToAssistant: nextWakeProb >= 0.5,
+        directedProbability: nextWakeProb >= 0.5 ? 0.92 : 0.25,
+        wakeWordProbability: nextWakeProb,
+        wakeWordConfidence: 0.9,
+        speechIntent: nextWakeProb >= 0.5 ? 'command_or_query' : 'exit_conversation',
+        intentConfidence: 0.9,
+        latencyMs: 60,
+        source: GEMINI_DECISION_MODEL,
+        attempted: true,
+      };
+    }
+    return {
+      directedToAssistant: true,
+      directedProbability: 0.9,
+      speechIntent: 'command_or_query',
+      latencyMs: 40,
+      source: GEMINI_DECISION_MODEL,
+      attempted: true,
+    };
+  }, 'active');
+
+  const spotter: XiaoaiKwsSpotter = {
+    createStream: () => ({}),
+    acceptWaveform: () => {},
+    isReady: () => false,
+    decode: () => {},
+    getResult: () => '',
+    reset: () => {},
+  };
+
+  const monitor = new XiaoaiKwsMonitor({
+    homeDir: home,
+    asrWakeRescue: true,
+    idleEnergyGate: false,
+    cooldownMs: 50,
+    audioDecisionGate: gate,
+    denoiserFactory: () => ({
+      denoise: (s) => {
+        denoiserCalls++;
+        return s;
+      },
+    }),
+    speakerGate: {
+      isActive: () => true,
+      verifyWake: () => ({
+        matched: true,
+        score: 0.46,
+        threshold: 0.38,
+        speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.46 },
+      }),
+      verifyUtterance: () => ({
+        matched: true,
+        score: 0.46,
+        threshold: 0.38,
+        speaker: { id: 'owner', name: '主人', role: 'owner', score: 0.46 },
+      }),
+    },
+    streamFactory: (): XiaoaiKwsStreamHandle => ({
+      stdout: streamOut,
+      kill: () => streamOut.end(),
+      onClose: (cb) => {
+        streamOut.once('close', () => cb(0));
+      },
+    }),
+    spotterFactory: () => spotter,
+    recognizerFactory: () => ({
+      transcribe: async () => nextAsrText,
+    }),
+    vadFactory: () => ({
+      isSpeech: (samples) => {
+        let sumSq = 0;
+        for (let i = 0; i < samples.length; i++) sumSq += samples[i]! * samples[i]!;
+        return Math.sqrt(sumSq / Math.max(1, samples.length)) >= 0.05;
+      },
+      reset: () => {},
+    }),
+    onWake: async (ev) => {
+      wakes.push(ev.keyword);
+      return { woken: true, suppressed: false };
+    },
+    onTranscribing: () => {},
+    sshRunner: async () => ({ stdout: '', stderr: '', code: 0 }),
+  });
+
+  try {
+    const channel = makeDummyChannel();
+    monitor.sync([channel]);
+    await delay(40);
+
+    // 1. Quiet room ambient + non-wake "这下吧。" -> wake_verify rejects (no wake!)
+    nextAsrText = '这下吧。';
+    nextWakeProb = 0.06;
+    const quietSilence = encodePcm16(new Float32Array(1600)); // rms = 0 <= 0.0006
+    const speech200ms = encodePcm16(makeTone(0.25, 3200));
+    streamOut.write(quietSilence);
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    for (let i = 0; i < 6; i++) {
+      streamOut.write(quietSilence);
+      await delay(5);
+    }
+    await until(() => requests.some((r) => r.stage === 'wake_verify'));
+    await delay(40);
+    assert.equal(wakes.length, 0);
+    assert.equal(denoiserCalls, 0, 'Quiet room asr-rescue should skip GTCRN denoiser when raw speaker gate already matched');
+
+    // 2. Wait for 2s wake_verify cooldown -> now "175。" (misheard 星期五) -> wake_verify rescues and wakes!
+    await delay(2_050);
+    nextAsrText = '175。';
+    nextWakeProb = 0.91;
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    streamOut.write(speech200ms);
+    for (let i = 0; i < 6; i++) {
+      streamOut.write(quietSilence);
+      await delay(5);
+    }
+    await until(() => wakes.length === 1);
+    assert.equal(wakes[0], '星期五');
+    assert.equal(requests.filter((r) => r.stage === 'wake_verify').length, 2);
+    assert.equal(requests[1]!.asrHint, '175。');
+  } finally {
+    monitor.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});

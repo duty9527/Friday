@@ -1219,7 +1219,8 @@ export type VoiceAudioDecisionStage =
   | 'live_barge_in'
   | 'live_idle_gate'
   | 'endpoint_probe'
-  | 'followup_gate';
+  | 'followup_gate'
+  | 'wake_verify';
 
 export type VoiceSpeechIntent =
   | 'command_or_query'
@@ -1236,13 +1237,14 @@ export interface VoiceTurnContextItem {
 
 export interface VoiceTurnDecisionInput {
   stage: VoiceAudioDecisionStage;
-  mode: 'live_call' | 'follow_up' | 'explicit_wake';
+  mode: 'live_call' | 'follow_up' | 'explicit_wake' | 'wake_rescue';
   audioWavBase64: string;
   audioMimeType?: string;
   audioDurationMs: number;
   silenceSoFarMs?: number;
   assistantSpeaking?: boolean;
   assistantSpeakingSnippet?: string;
+  asrHint?: string;
   recentTurns?: VoiceTurnContextItem[];
   speakerName?: string;
   speakerRole?: 'owner' | 'member';
@@ -1256,6 +1258,8 @@ export interface VoiceTurnDecisionResult {
   utteranceComplete?: boolean;
   completeProbability?: number;
   completeConfidence?: number;
+  wakeWordProbability?: number;
+  wakeWordConfidence?: number;
   speechIntent: VoiceSpeechIntent;
   intentConfidence?: number;
   latencyMs: number;
@@ -1295,6 +1299,8 @@ function defaultVoiceDecisionTimeoutMs(stage: VoiceAudioDecisionStage): number {
       return 900;
     case 'live_idle_gate':
       return 1_000;
+    case 'wake_verify':
+      return 1_100;
     case 'followup_gate':
       return 1_400;
   }
@@ -1332,6 +1338,9 @@ export async function evaluateVoiceTurnDecision(
     ...(input.assistantSpeakingSnippet?.trim()
       ? { assistantSpeakingSnippet: input.assistantSpeakingSnippet.replace(/\s+/g, ' ').trim().slice(-140) }
       : {}),
+    ...(input.asrHint?.trim()
+      ? { offlineAsrHintMayHaveFarFieldErrors: input.asrHint.replace(/\s+/g, ' ').trim().slice(0, 80) }
+      : {}),
     ...(input.speakerName
       ? { speaker: { name: input.speakerName, role: input.speakerRole ?? 'owner' } }
       : {}),
@@ -1355,7 +1364,9 @@ export async function evaluateVoiceTurnDecision(
 
   const directedInstructions = input.stage === 'live_barge_in'
     ? 'The smart-speaker voice assistant "星期五 (Friday)" is currently speaking (see assistantSpeakingSnippet). Return high probability (>=0.5) if the audio is the user intentionally interrupting, stopping, correcting, or giving a new command/question to Friday. Return low probability (<0.35) if it is a cough, sneeze, sigh, laughter, passive listening backchannel ("嗯/哦/哈哈/嗯哼"), TV/background noise, or side conversation with family/self.'
-    : 'The voice assistant "星期五 (Friday)" is in an active listening window (see mode and recentTurns). Return high probability (>=0.5) if the speaker is addressing Friday, issuing a command/question, or replying to Friday\'s recent turn (note: if Friday just asked a question in recentTurns, short confirmations like "好的/开吧/是的/嗯" ARE directed to Friday). Return low probability (<0.3) ONLY when the audio is clearly directed at another person in the room, a phone call, reading aloud, casual self-muttering, TV/background speech, or non-speech cough/noise.';
+    : (input.stage === 'wake_verify'
+      ? 'The smart-speaker voice assistant "星期五 (Friday)" is in idle standby listening for its wake word. Return high probability (>=0.65) ONLY if the speaker in this short audio clip is explicitly calling out to wake the assistant "星期五" / "你好星期五" / "嘿星期五" / "Friday". Return low probability (<0.3) for casual conversation, talking to family, self-muttering, or ordinary short phrases without the wake word (like "对呀", "马上回来", "退下吧", "好的").'
+      : 'The voice assistant "星期五 (Friday)" is in an active listening window (see mode and recentTurns). Return high probability (>=0.5) if the speaker is addressing Friday, issuing a command/question, or replying to Friday\'s recent turn (note: if Friday just asked a question in recentTurns, short confirmations like "好的/开吧/是的/嗯" ARE directed to Friday). Return low probability (<0.3) ONLY when the audio is clearly directed at another person in the room, a phone call, reading aloud, casual self-muttering, TV/background speech, or non-speech cough/noise.');
 
   const questions: Record<string, DecisionQuestion> = {
     directed_to_friday: {
@@ -1379,6 +1390,12 @@ export async function evaluateVoiceTurnDecision(
     questions.utterance_complete = {
       type: 'noul',
       instructions: 'Determine whether the speaker has FINISHED their complete utterance before the current silence pause, considering both semantic completeness and prosody/intonation. Return high (>=0.72) if the command, question, or reply is complete and self-contained (even if brief, e.g. "关掉客厅灯", "明天天气怎么样", "退下"). Return low (<=0.38) if the speaker paused mid-sentence to think or hesitate — unfinished clause/object, trailing conjunction/preposition/filler ("帮我查一下……", "把卧室的那个……", "我想问……嗯……"), or suspended/rising hesitation prosody. Return ~0.5 if genuinely ambiguous.',
+    };
+  }
+  if (input.stage === 'wake_verify') {
+    questions.is_wake_word = {
+      type: 'noul',
+      instructions: 'Listen directly to the AUDIO waveform (ignore errors in offlineAsrHintMayHaveFarFieldErrors, which often mishears far-field "星期五" as "175" / "根据我" / "引起我"). Return high probability (>=0.80) ONLY if the speaker is genuinely pronouncing the assistant wake word "星期五" (xīng qī wǔ), "你好星期五", "嘿/嗨/喂星期五", or "Friday" to wake the assistant. Return very low probability (<0.20) for any ordinary speech, commands without the wake word ("退下吧", "关灯", "对呀", "马上回来"), cough/noise, or mentioning Friday as a weekday in a sentence.',
     };
   }
 
@@ -1440,6 +1457,23 @@ export async function evaluateVoiceTurnDecision(
       }
     }
 
+    let wakeWordProbability: number | undefined;
+    let wakeWordConfidence: number | undefined;
+    if (input.stage === 'wake_verify') {
+      const wakeAns = res.answers.is_wake_word;
+      const rawWake = typeof wakeAns?.noul === 'number'
+        ? wakeAns.noul
+        : typeof wakeAns?.probabilities?.true === 'number'
+          ? wakeAns.probabilities.true
+          : NaN;
+      if (Number.isFinite(rawWake)) {
+        wakeWordProbability = Number(Math.max(0, Math.min(1, rawWake)).toFixed(3));
+        if (typeof wakeAns?.confidence === 'number' && Number.isFinite(wakeAns.confidence)) {
+          wakeWordConfidence = Number(Math.max(0, Math.min(1, wakeAns.confidence)).toFixed(2));
+        }
+      }
+    }
+
     return {
       directedToAssistant: directedProbability >= 0.5,
       directedProbability,
@@ -1447,6 +1481,8 @@ export async function evaluateVoiceTurnDecision(
       ...(utteranceComplete !== undefined ? { utteranceComplete } : {}),
       ...(completeProbability !== undefined ? { completeProbability } : {}),
       ...(completeConfidence !== undefined ? { completeConfidence } : {}),
+      ...(wakeWordProbability !== undefined ? { wakeWordProbability } : {}),
+      ...(wakeWordConfidence !== undefined ? { wakeWordConfidence } : {}),
       speechIntent,
       ...(intentConfidence !== undefined ? { intentConfidence } : {}),
       latencyMs,

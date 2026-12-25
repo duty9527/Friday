@@ -23,18 +23,19 @@ const MIN_AUDIO_DECISION_MS = 180;
 
 export interface VoiceAudioGateRequest {
   stage: VoiceAudioDecisionStage;
-  mode: 'live_call' | 'follow_up' | 'explicit_wake';
+  mode: 'live_call' | 'follow_up' | 'explicit_wake' | 'wake_rescue';
   samples: Float32Array;
   sampleRate: number;
   silenceSoFarMs?: number;
   assistantSpeaking?: boolean;
   assistantSpeakingSnippet?: string;
+  asrHint?: string;
   recentTurns?: VoiceTurnContextItem[];
   speaker?: XiaoaiMatchedSpeaker;
   timeoutMs?: number;
 }
 
-export type VoiceAudioGateAction = 'pass' | 'reject' | 'dismiss' | 'early_end' | 'extend' | 'default';
+export type VoiceAudioGateAction = 'pass' | 'reject' | 'dismiss' | 'wake' | 'early_end' | 'extend' | 'default';
 
 export interface VoiceAudioGateVerdict {
   mode: VoiceAudioDecisionMode;
@@ -42,6 +43,7 @@ export interface VoiceAudioGateVerdict {
   result: VoiceTurnDecisionResult;
   shouldReject: boolean;
   shouldDismiss: boolean;
+  shouldWake: boolean;
   endpointAction: 'early_end' | 'extend' | 'default';
   wouldAction: VoiceAudioGateAction;
   effectiveAction: VoiceAudioGateAction;
@@ -110,54 +112,72 @@ export function interpretVoiceTurnDecision(
   const fromModel = isGeminiDecisionSource(result.source);
   let wouldReject = false;
   let wouldDismiss = false;
+  let wouldWake = false;
   let wouldEndpoint: 'early_end' | 'extend' | 'default' = 'default';
 
   if (fromModel) {
-    if (
-      req.mode === 'follow_up'
-      && result.speechIntent === 'exit_conversation'
-      && (result.intentConfidence ?? 0) >= 0.80
-    ) {
-      wouldDismiss = true;
-    }
-    if (req.stage === 'endpoint_probe') {
-      if (req.mode === 'follow_up') {
-        wouldReject = shouldRejectDirectedSpeech('followup_gate', result);
-      }
-      const comp = result.completeProbability;
-      const compConf = result.completeConfidence ?? 0.75;
-      if (comp !== undefined) {
-        if (comp >= 0.72 && compConf >= 0.62) {
-          wouldEndpoint = 'early_end';
-        } else if (comp <= 0.38) {
-          wouldEndpoint = 'extend';
-        }
-      }
+    if (req.stage === 'wake_verify') {
+      const wakeProb = result.wakeWordProbability ?? 0;
+      const wakeConf = result.wakeWordConfidence ?? 0.75;
+      wouldWake = wakeProb >= 0.78
+        && wakeConf >= 0.65
+        && result.directedProbability >= 0.65
+        && result.speechIntent !== 'talking_to_others_or_self'
+        && result.speechIntent !== 'backchannel_or_noise'
+        && result.speechIntent !== 'exit_conversation';
     } else {
-      wouldReject = shouldRejectDirectedSpeech(req.stage, result);
+      if (
+        req.mode === 'follow_up'
+        && result.speechIntent === 'exit_conversation'
+        && (result.intentConfidence ?? 0) >= 0.80
+      ) {
+        wouldDismiss = true;
+      }
+      if (req.stage === 'endpoint_probe') {
+        if (req.mode === 'follow_up') {
+          wouldReject = shouldRejectDirectedSpeech('followup_gate', result);
+        }
+        const comp = result.completeProbability;
+        const compConf = result.completeConfidence ?? 0.75;
+        if (comp !== undefined) {
+          if (comp >= 0.72 && compConf >= 0.62) {
+            wouldEndpoint = 'early_end';
+          } else if (comp <= 0.38) {
+            wouldEndpoint = 'extend';
+          }
+        }
+      } else {
+        wouldReject = shouldRejectDirectedSpeech(req.stage, result);
+      }
     }
   }
 
-  const wouldAction: VoiceAudioGateAction = wouldReject
-    ? 'reject'
-    : (wouldDismiss && req.stage !== 'endpoint_probe'
-      ? 'dismiss'
-      : (req.stage === 'endpoint_probe' ? wouldEndpoint : (fromModel ? 'pass' : 'default')));
+  const wouldAction: VoiceAudioGateAction = req.stage === 'wake_verify'
+    ? (wouldWake ? 'wake' : (fromModel ? 'reject' : 'default'))
+    : (wouldReject
+      ? 'reject'
+      : (wouldDismiss && req.stage !== 'endpoint_probe'
+        ? 'dismiss'
+        : (req.stage === 'endpoint_probe' ? wouldEndpoint : (fromModel ? 'pass' : 'default'))));
 
   const active = mode === 'active';
   const shouldReject = active && wouldReject;
   const shouldDismiss = active && wouldDismiss;
+  const shouldWake = active && wouldWake;
   const endpointAction: 'early_end' | 'extend' | 'default' = active ? wouldEndpoint : 'default';
   const effectiveAction: VoiceAudioGateAction = active
     ? wouldAction
-    : (req.stage === 'endpoint_probe' ? 'default' : 'pass');
+    : (req.stage === 'endpoint_probe' || req.stage === 'wake_verify' ? 'default' : 'pass');
 
   const compPart = result.completeProbability !== undefined
     ? ` complete=${result.completeProbability.toFixed(2)}`
     : '';
+  const wakePart = result.wakeWordProbability !== undefined
+    ? ` wake=${result.wakeWordProbability.toFixed(2)}`
+    : '';
   const fbPart = result.fallbackReason ? ` fallback=${JSON.stringify(result.fallbackReason.slice(0, 80))}` : '';
   const modeTag = mode === 'shadow' ? ` shadow(would=${wouldAction})` : ` action=${effectiveAction}`;
-  const summary = `stage=${req.stage} directed=${result.directedProbability.toFixed(2)}${compPart} intent=${result.speechIntent} ms=${result.latencyMs}${modeTag}${fbPart}`;
+  const summary = `stage=${req.stage} directed=${result.directedProbability.toFixed(2)}${wakePart}${compPart} intent=${result.speechIntent} ms=${result.latencyMs}${modeTag}${fbPart}`;
 
   return {
     mode,
@@ -165,6 +185,7 @@ export function interpretVoiceTurnDecision(
     result,
     shouldReject,
     shouldDismiss,
+    shouldWake,
     endpointAction,
     wouldAction,
     effectiveAction,
@@ -226,6 +247,7 @@ export function createXiaoaiAudioDecisionGate(options: {
         ...(req.silenceSoFarMs !== undefined ? { silenceSoFarMs: req.silenceSoFarMs } : {}),
         ...(req.assistantSpeaking ? { assistantSpeaking: true } : {}),
         ...(req.assistantSpeakingSnippet ? { assistantSpeakingSnippet: req.assistantSpeakingSnippet } : {}),
+        ...(req.asrHint ? { asrHint: req.asrHint } : {}),
         ...(req.recentTurns?.length ? { recentTurns: req.recentTurns } : {}),
         ...(req.speaker ? { speakerName: req.speaker.name, speakerRole: req.speaker.role } : {}),
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
