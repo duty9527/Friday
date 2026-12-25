@@ -15,7 +15,7 @@ export type BlogCollaborationMode = 'auto' | 'roundtable' | 'single';
 export type BlogModelConfigMode = 'auto_strongest' | 'custom';
 
 export interface BlogTraceStep {
-  stage: 'boss_discussion' | 'boss_peer_consult' | 'plan' | 'research' | 'draft' | 'roundtable_review' | 'roundtable_synthesize';
+  stage: 'boss_discussion' | 'boss_peer_consult' | 'plan' | 'research' | 'draft' | 'roundtable_review' | 'roundtable_synthesize' | 'privacy_revision';
   title: string;
   timestamp: string;
   modelSpec?: string;
@@ -709,6 +709,8 @@ export class BlogPublishGuardError extends Error {
 export interface BlogPublishAuditResult {
   passed: boolean;
   violations: string[];
+  /** Leak-free category labels safe for writing into public process trace files. */
+  categories: string[];
   sanitizedContent: string;
   strippedUrls: string[];
 }
@@ -743,16 +745,19 @@ export function auditBlogPostForPublish(input: {
 }): BlogPublishAuditResult {
   const combined = `${input.title}\n${input.description ?? ''}\n${input.content}`;
   const violations: string[] = [];
+  const categories: string[] = [];
 
   for (const rule of BLOG_SECRET_PATTERNS) {
     if (rule.re.test(combined)) {
       violations.push(`检测到禁止公开发布的敏感信息：${rule.label}`);
+      categories.push(rule.label);
     }
   }
   for (const m of combined.matchAll(BLOG_EMAIL_RE)) {
     const email = m[1]!;
     if (!PUBLIC_BLOG_EMAIL_ALLOW.test(email)) {
       violations.push(`检测到禁止公开发布的个人邮箱地址：${email}`);
+      categories.push('个人邮箱地址');
       break;
     }
   }
@@ -780,6 +785,7 @@ export function auditBlogPostForPublish(input: {
   return {
     passed: violations.length === 0,
     violations,
+    categories,
     sanitizedContent,
     strippedUrls,
   };

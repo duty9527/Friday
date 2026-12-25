@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,10 +11,13 @@ import { normalizeBashToolArgs } from '../src/agent/sdk-runtime.js';
 import {
   auditBlogPostForPublish,
   BlogPublishGuardError,
+  saveAgentBlogConfig,
   writeCommitAndPushPost,
   type AgentBlogConfig,
+  type BlogProcessTrace,
 } from '../src/blog-repo.js';
 import { Coordinator } from '../src/coordinator.js';
+import type { AgentBlogController } from '../src/orchestrator/agent-blog.js';
 import { runPreDeliveryMachineCheck } from '../src/orchestrator/delivery-check.js';
 import { BoundedCounterMap, type ChatRun } from '../src/orchestrator/chat-coalescer.js';
 import {
@@ -444,41 +447,107 @@ test('T-07 & T-09: runPreDeliveryMachineCheck auto-discovers staged attachments 
   }
 });
 
-test('T-08: detectUnbackedWorkPromise and Coordinator flag hallucinated background-work promises without tool calls', async () => {
+test('T-08: detectUnbackedWorkPromise intercepts hallucinated dispatch, retries via HOST_CORRECTION, and falls back honestly if stubborn', async () => {
   assert.equal(detectUnbackedWorkPromise('已经帮你派发后台去查日志了，稍后同步你。').matched, true);
   assert.equal(detectUnbackedWorkPromise('今天天气不错，适合散步。').matched, false);
 
-  const home = await makeTempDir('friday-t08-');
-  const factory: AgentFactory = {
+  // Scenario A: Attempt 1 hallucinates -> Coordinator sends HOST_CORRECTION -> Attempt 2 genuinely calls start_work
+  const homeA = await makeTempDir('friday-t08-fix-');
+  const seenPayloadsA: Array<Record<string, unknown>> = [];
+  const factoryA: AgentFactory = {
+    mode: 'offline',
+    nativeTools: false,
+    async create(role, _id, tools) {
+      if (role !== 'router') {
+        return { close() {}, async prompt() { return 'ok'; } };
+      }
+      return {
+        close() {},
+        async prompt(input) {
+          const parsed = JSON.parse(input) as Record<string, unknown>;
+          seenPayloadsA.push(parsed);
+          if (parsed.kind === 'HOST_CORRECTION') {
+            const startWork = tools.find(t => t.name === 'start_work')!;
+            await startWork.execute(JSON.stringify({ instruction: '排查昨天报错日志' }), 'fix-call-1');
+            return '好，刚已真正拉起后台排查昨天报错日志。';
+          }
+          if (parsed.kind === 'CHAT') {
+            return '已经帮你下发后台排查日志了，查完第一时间告诉你。';
+          }
+          return '收到。';
+        },
+      };
+    },
+  };
+  const coordA = new Coordinator(homeA, factoryA, { skipExecutor: true });
+  try {
+    await coordA.ready();
+    const msg = coordA.chat('req-t08-a', '帮我看下昨天报错日志', []);
+    for (let i = 0; i < 80; i++) {
+      const m = coordA.store.conversation.get(msg.id);
+      if (m.status === 'completed' || m.status === 'failed') break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    const correctionTurn = seenPayloadsA.find(p => p.kind === 'HOST_CORRECTION');
+    assert.ok(correctionTurn, 'Expected Coordinator to send HOST_CORRECTION on intercepted empty promise');
+    assert.equal(correctionTurn.reason, 'UNBACKED_WORK_PROMISE');
+    assert.ok(coordA.store.list().length >= 1, 'Expected corrective retry to create a real background task');
+
+    const tracesA = coordA.store.conversation.trace({ messageId: msg.id });
+    assert.ok(tracesA.some(t => t.kind === 'empty_promise_detected'));
+    assert.ok(tracesA.some(t => t.kind === 'empty_promise_resolved'));
+
+    const repliesA = coordA.store.conversation.allMessages(10).filter(m => m.replyTo === msg.id);
+    assert.ok(
+      repliesA.some(m => m.text === '好，刚已真正拉起后台排查昨天报错日志。'),
+      `Expected corrected dispatch reply in messages, got: ${repliesA.map(m => m.text).join(' | ')}`,
+    );
+    assert.equal(
+      repliesA.some(m => m.text.includes('已经帮你下发后台排查日志了')),
+      false,
+      'Intercepted fake promise must never be stored as a completed assistant reply',
+    );
+  } finally {
+    await coordA.close();
+    await rm(homeA, { recursive: true, force: true });
+  }
+
+  // Scenario B: Stubborn model hallucinates on both attempts -> Coordinator blocks fake promise with honest fallback
+  const homeB = await makeTempDir('friday-t08-stubborn-');
+  let promptCallsB = 0;
+  const factoryB: AgentFactory = {
     mode: 'offline',
     nativeTools: false,
     async create() {
       return {
         close() {},
         async prompt() {
+          promptCallsB++;
           return '已经帮你下发后台排查日志了，查完第一时间告诉你。';
         },
       };
     },
   };
-  const coordinator = new Coordinator(home, factory, { skipExecutor: true });
+  const coordB = new Coordinator(homeB, factoryB, { skipExecutor: true });
   try {
-    await coordinator.ready();
-    const message = coordinator.chat('req-t08', '帮我看下昨天报错日志', []);
-    // Wait briefly for chat turn settlement
-    for (let i = 0; i < 60; i++) {
-      const m = coordinator.store.conversation.get(message.id);
+    await coordB.ready();
+    const msg = coordB.chat('req-t08-b', '帮我看下昨天报错日志', []);
+    for (let i = 0; i < 80; i++) {
+      const m = coordB.store.conversation.get(msg.id);
       if (m.status === 'completed' || m.status === 'failed') break;
       await new Promise(r => setTimeout(r, 25));
     }
-    const traces = coordinator.store.conversation.trace({ messageId: message.id });
-    assert.ok(
-      traces.some(t => t.kind === 'empty_promise_detected'),
-      `Expected empty_promise_detected trace event, got kinds: ${traces.map(t => t.kind).join(', ')}`,
-    );
+    assert.equal(promptCallsB, 2, 'Expected 1 original attempt + 1 HOST_CORRECTION retry');
+    const tracesB = coordB.store.conversation.trace({ messageId: msg.id });
+    assert.ok(tracesB.some(t => t.kind === 'empty_promise_detected'));
+    assert.ok(tracesB.some(t => t.kind === 'empty_promise_blocked'));
+
+    const replyB = coordB.store.conversation.allMessages(10).find(m => m.replyTo === msg.id);
+    assert.ok(replyB?.text.includes('没有成功创建后台任务'), `Expected honest fallback reply, got: ${replyB?.text}`);
+    assert.equal(replyB?.text.includes('已经帮你下发后台'), false);
   } finally {
-    await coordinator.close();
-    await rm(home, { recursive: true, force: true });
+    await coordB.close();
+    await rm(homeB, { recursive: true, force: true });
   }
 });
 
@@ -502,7 +571,7 @@ test('T-10: normalizeBashToolArgs strips short timeouts on build/typecheck/test 
   assert.equal(lsArgs.timeout, 10);
 });
 
-test('T-11: auditBlogPostForPublish and writeCommitAndPushPost enforce privacy redlines and ungrounded URL downgrade', async () => {
+test('T-11: blog privacy gate bounces leaky draft for natural rewrite first and keeps hard fuse as final safety net', async () => {
   const leaky = auditBlogPostForPublish({
     title: '架构复盘',
     description: '联系我 13812345678',
@@ -518,6 +587,8 @@ test('T-11: auditBlogPostForPublish and writeCommitAndPushPost enforce privacy r
   assert.ok(leaky.violations.some(v => v.includes('私有局域网 IP')));
   assert.ok(leaky.violations.some(v => v.includes('个人宿主机路径')));
   assert.ok(leaky.violations.some(v => v.includes('个人邮箱')));
+  assert.ok(leaky.categories.includes('个人邮箱地址'));
+  assert.equal(leaky.categories.some(c => c.includes('boss@private-company.cn')), false, 'categories must stay leak-free');
 
   // Public allowlisted email + grounded URL pass; ungrounded external URL downgraded to plain text
   const clean = auditBlogPostForPublish({
@@ -564,6 +635,150 @@ test('T-11: auditBlogPostForPublish and writeCommitAndPushPost enforce privacy r
     }),
     BlogPublishGuardError,
   );
+
+  // E2E Stage 1 + Stage 2 via AgentBlogController.writeAutonomous:
+  // Seed a local bare blog repo
+  const gitRoot = await makeTempDir('friday-t11-git-');
+  const bareDir = join(gitRoot, 'blog.git');
+  const seedDir = join(gitRoot, 'seed');
+  try {
+    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+    await execFileAsync('git', ['init', '--bare', '--initial-branch=main', bareDir], { env: gitEnv });
+    await execFileAsync('git', ['init', '--initial-branch=main', seedDir], { env: gitEnv });
+    await mkdir(join(seedDir, 'src', 'content', 'blog'), { recursive: true });
+    await writeFile(join(seedDir, 'src', 'content', 'blog', 'init.md'), '---\ntitle: "init"\ndescription: "init"\npubDate: "2026-11-01T10:00:00+08:00"\ncategory: "随笔"\ntags: ["随笔"]\nauthor: "Lyvis"\ndraft: false\n---\n\ninit\n', 'utf8');
+    await execFileAsync('git', ['add', '.'], { cwd: seedDir, env: gitEnv });
+    await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], { cwd: seedDir, env: gitEnv });
+    await execFileAsync('git', ['remote', 'add', 'origin', bareDir], { cwd: seedDir, env: gitEnv });
+    await execFileAsync('git', ['push', '-u', 'origin', 'main'], { cwd: seedDir, env: gitEnv });
+
+    // E2E Case A: Draft leaks IP & home path -> auto-bounced with privacyAuditViolations -> natural rewrite succeeds & publishes cleanly
+    const homeOk = await makeTempDir('friday-t11-ok-');
+    const seenStagesOk: Array<{ stage?: unknown; privacyAuditViolations?: unknown }> = [];
+    saveAgentBlogConfig(homeOk, {
+      repoDir: join(homeOk, 'duty-blog'),
+      remoteUrl: bareDir,
+      branch: 'main',
+      collaborationMode: 'single',
+      researchEnabled: false,
+      modelMode: 'custom',
+      models: ['openai/gpt-6.3-astra'],
+    });
+    const factoryOk: AgentFactory = {
+      mode: 'offline',
+      nativeTools: false,
+      async create(role, _id, tools) {
+        if (role !== 'blogger') return { close() {}, async prompt() { return 'ok'; } };
+        return {
+          close() {},
+          async prompt(rawInput) {
+            const payload = JSON.parse(rawInput) as { stage?: string; privacyAuditViolations?: string[] };
+            seenStagesOk.push({ stage: payload.stage, privacyAuditViolations: payload.privacyAuditViolations });
+            const submit = tools.find(t => t.name === 'submit_blog_post');
+            if (payload.stage === 'draft' && submit) {
+              await submit.execute(JSON.stringify({
+                title: '常驻智能体的安全边界',
+                slug: 'always-on-safety-boundary',
+                description: '讨论本地常驻系统的隐私与工程隔离。',
+                tags: ['Agent', '工程'],
+                content: '我们在 192.168.1.196 上部署了守护进程，源码放在 /Users/duty/ai/Friday/src/index.ts，联系 boss@private-company.cn。',
+              }));
+              return '{"submitted":true}';
+            }
+            if (payload.stage === 'synthesize' && submit && Array.isArray(payload.privacyAuditViolations)) {
+              await submit.execute(JSON.stringify({
+                title: '常驻智能体的安全边界',
+                slug: 'always-on-safety-boundary',
+                description: '讨论本地常驻系统的隐私与工程隔离。',
+                tags: ['Agent', '工程'],
+                content: '我们在局域网宿主机上部署了守护进程，源码位于项目根目录，并通过抽象化的工程配置完成隔离。',
+              }));
+              return '{"submitted":true}';
+            }
+            return '{"ok":true}';
+          },
+        };
+      },
+    };
+    const coordOk = new Coordinator(homeOk, factoryOk, { skipExecutor: true });
+    try {
+      await coordOk.ready();
+      const blogCtrl = (coordOk as unknown as { agentBlog: AgentBlogController }).agentBlog;
+      const result = await blogCtrl.writeAutonomous({ force: true, notify: false });
+      assert.equal(result.skipped, false);
+      if (result.skipped) throw new Error('expected published post');
+
+      // Verify bounce happened with concrete violations
+      const revisionCall = seenStagesOk.find(s => s.stage === 'synthesize' && Array.isArray(s.privacyAuditViolations));
+      assert.ok(revisionCall, 'Expected leaky draft to bounce back for privacy revision instead of failing immediately');
+
+      // Verify published markdown and trace JSON contain ZERO raw leaked IP/path/email
+      const publishedMd = await readFile(join(homeOk, 'duty-blog', result.post.relativePath), 'utf8');
+      assert.ok(publishedMd.includes('局域网宿主机'));
+      assert.equal(publishedMd.includes('192.168.1.196'), false);
+      assert.equal(publishedMd.includes('/Users/duty/'), false);
+      assert.equal(publishedMd.includes('boss@private-company.cn'), false);
+
+      assert.ok(result.post.traceRelativePath);
+      const traceRaw = await readFile(join(homeOk, 'duty-blog', result.post.traceRelativePath), 'utf8');
+      const traceDoc = JSON.parse(traceRaw) as BlogProcessTrace;
+      assert.ok(traceDoc.steps.some(s => s.stage === 'privacy_revision'));
+      assert.equal(traceRaw.includes('192.168.1.196'), false, 'trace JSON must never echo raw leaked IP');
+      assert.equal(traceRaw.includes('boss@private-company.cn'), false, 'trace JSON must never echo raw leaked email');
+    } finally {
+      await coordOk.close();
+      await rm(homeOk, { recursive: true, force: true });
+    }
+
+    // E2E Case B: Model refuses to remove leak during rewrite -> final hard fuse blocks publish
+    const homeBlocked = await makeTempDir('friday-t11-blocked-');
+    saveAgentBlogConfig(homeBlocked, {
+      repoDir: join(homeBlocked, 'duty-blog'),
+      remoteUrl: bareDir,
+      branch: 'main',
+      collaborationMode: 'single',
+      researchEnabled: false,
+      modelMode: 'custom',
+      models: ['openai/gpt-6.3-astra'],
+    });
+    const factoryBlocked: AgentFactory = {
+      mode: 'offline',
+      nativeTools: false,
+      async create(role, _id, tools) {
+        if (role !== 'blogger') return { close() {}, async prompt() { return 'ok'; } };
+        return {
+          close() {},
+          async prompt() {
+            const submit = tools.find(t => t.name === 'submit_blog_post');
+            if (submit) {
+              await submit.execute(JSON.stringify({
+                title: '顽固泄密测试',
+                slug: 'stubborn-leak-test',
+                description: '依然包含私钥',
+                tags: ['Agent'],
+                content: '泄露的密钥依然是 sk-abcdef1234567890abcd。',
+              }));
+            }
+            return '{"submitted":true}';
+          },
+        };
+      },
+    };
+    const coordBlocked = new Coordinator(homeBlocked, factoryBlocked, { skipExecutor: true });
+    try {
+      await coordBlocked.ready();
+      const blogCtrl = (coordBlocked as unknown as { agentBlog: AgentBlogController }).agentBlog;
+      await assert.rejects(
+        () => blogCtrl.writeAutonomous({ force: true, notify: false }),
+        BlogPublishGuardError,
+      );
+    } finally {
+      await coordBlocked.close();
+      await rm(homeBlocked, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(gitRoot, { recursive: true, force: true });
+  }
 });
 
 test('T-12: sanitizeMemoryWriteFields and Store.saveMemory globally redact secrets and strip automated noise', async () => {

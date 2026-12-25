@@ -10,6 +10,7 @@ import {
   type BlogReferenceItem,
   type BlogTraceStep,
   type PublishedBlogResult,
+  auditBlogPostForPublish,
   formatShanghaiDisplayTime,
   getShanghaiClockParts,
   hasAgentPostForDate,
@@ -1693,14 +1694,65 @@ export class AgentBlogController {
       }
     }
 
-    const mergedTags = input.requestedTags?.length
-      ? [...new Set([...input.requestedTags, ...finalDraft.tags])]
-      : finalDraft.tags;
-
     const references: BlogReferenceItem[] = (effectiveDossier?.sources ?? []).map(s => ({
       title: s.title,
       url: s.url,
     }));
+
+    // T-11 two-stage privacy gate:
+    // Stage 1: pre-publish audit -> if sensitive items are found, bounce the draft back to the
+    // lead model for one targeted natural anonymization rewrite instead of wasting the whole post.
+    // Stage 2: writeCommitAndPushPost still enforces a hard final fuse if the rewrite still leaks.
+    const prePublishAudit = auditBlogPostForPublish({
+      title: finalDraft.title,
+      description: finalDraft.description,
+      content: finalDraft.content,
+      allowedSourceUrls: references.map(r => r.url),
+    });
+    if (!prePublishAudit.passed) {
+      const revisionCandidates = [
+        leadModel,
+        ...candidates.filter(c => c.spec !== leadModel.spec),
+      ];
+      try {
+        const revised = await this.invokeBloggerPostStage({
+          controller: input.controller,
+          config: input.config,
+          candidates: revisionCandidates,
+          stage: 'synthesize',
+          payload: {
+            ...writingPayload,
+            currentDraft: finalDraft,
+            privacyAuditViolations: prePublishAudit.violations,
+            revisionMandate:
+              '发稿前隐私合规机检未通过，请在不破坏文章论证连贯性与技术深度的前提下，将以下敏感细节全部自然改写为通用匿名工程表达（例如将局域网 IP 改写为“局域网宿主机”、将本机家目录路径改写为“项目根目录”、移除真实邮箱/手机号/密钥/私钥），并重新通过 submit_blog_post 提交终稿。',
+          },
+          failedSpecs: new Set<string>(),
+        });
+        finalDraft = revised.draft;
+        const categoryText = prePublishAudit.categories.length
+          ? `（处理类别：${prePublishAudit.categories.join('、')}）`
+          : '';
+        traceSteps.push({
+          stage: 'privacy_revision',
+          title: `发稿前隐私合规自动修订 · ${revised.draft.title}`,
+          timestamp: revised.timestamp,
+          modelSpec: revised.model.spec,
+          modelName: revised.model.displayName,
+          thinkingLevel: 'high',
+          ...(revised.thinking ? { thinking: revised.thinking } : {}),
+          summary: `已按公开博客隐私红线将敏感细节自然改写为匿名工程表达${categoryText}。`,
+        });
+      } catch (err) {
+        if (input.controller.signal.aborted || this.host.isClosing()) throw err;
+        // If the automatic privacy rewrite itself fails, fall through to writeCommitAndPushPost's
+        // final hard fuse so sensitive data never reaches disk or public git history.
+      }
+    }
+
+    const mergedTags = input.requestedTags?.length
+      ? [...new Set([...input.requestedTags, ...finalDraft.tags])]
+      : finalDraft.tags;
 
     const effectiveCollaborationMode: 'roundtable' | 'single' = contributingPeers.length > 0 ? 'roundtable' : 'single';
     const allCredits: BlogModelCredit[] = [

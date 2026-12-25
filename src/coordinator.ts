@@ -1466,7 +1466,7 @@ export class Coordinator {
               }
               resetChatContextClock(context);
               this.activeChatContext = context;
-              const result = await this.turnStorage.run(turn, () => trace.run(activeRouter, payload, attemptController.signal));
+              let result = await this.turnStorage.run(turn, () => trace.run(activeRouter, payload, attemptController.signal));
               accrueChatRun(context);
               if (context.controller.signal.aborted) throw context.controller.signal.reason;
               if ((context.mergeVersion !== attemptVersion || this.hasInboundHold(currentMessage.origin)) && !context.hasSideEffectTool && !this.closing) {
@@ -1474,23 +1474,113 @@ export class Coordinator {
                 retryCoalesce = true;
                 return;
               }
+
+              const evaluateReplyState = (rawReply: string) => {
+                const actions = chat.get(message.id).routing?.actions ?? [];
+                const dispatched = actions.some(a =>
+                  (a.kind === 'new_work' || a.kind === 'followup' || a.kind === 'related_work') && a.status === 'accepted',
+                );
+                const executed = actions.some(a =>
+                  ['new_work', 'followup', 'related_work', 'plugin', 'timer'].includes(a.kind) && a.status === 'accepted',
+                );
+                const channel = (context.deliveryOrigin ?? currentMessage.origin)?.channel ?? 'local';
+                const cleaned = this.publicText(rawReply, {
+                  channel,
+                  turnKind: dispatched ? 'dispatch' : 'chat',
+                });
+                const audit = !executed && !isMemberSpeaker
+                  ? detectUnbackedWorkPromise(cleaned)
+                  : { matched: false };
+                return { dispatched, executed, channel, cleaned, audit };
+              };
+
+              let replyState = evaluateReplyState(result);
+              // T-08: Intercept hallucinated background-work promises when no execution tool ran,
+              // then force one in-place corrective retry so Router either truly dispatches or answers honestly.
+              if (replyState.audit.matched && !this.closing) {
+                const interceptedPhrase = replyState.audit.phrase;
+                chat.emit({
+                  type: 'trace',
+                  kind: 'empty_promise_detected',
+                  rootId: message.id,
+                  messageId: message.id,
+                  actor: 'system',
+                  label: '空头派单已拦截并触发纠正重跑',
+                  status: 'warning',
+                  data: { phrase: interceptedPhrase, channel: replyState.channel, action: 'intercept_and_retry' },
+                });
+                chat.update(reply.id, { text: '', status: 'streaming' });
+                const correctionPayload = JSON.stringify({
+                  kind: 'HOST_CORRECTION',
+                  reason: 'UNBACKED_WORK_PROMISE',
+                  blockedPhrase: interceptedPhrase,
+                  blockedReplyPreview: replyState.cleaned.slice(0, 200),
+                  instruction:
+                    '你刚才在未调用任何执行工具（start_work / continue_work / run_plugin / manage_timer）的情况下声称已派发后台任务，该回复已被宿主拦截未发给老板。'
+                    + '如果该请求确实需要后台处理，请立即调用相应工具后再给出简短确认；'
+                    + '如果不需要派单，请直接如实回答老板，严禁虚构派单。',
+                });
+                const retryTrace = new PromptTrace(
+                  chat,
+                  { rootId: message.id, messageId: message.id, parentSpanId: message.id },
+                  'router',
+                  this.factory.mode,
+                  reply.id,
+                );
+                turn.routerTrace = retryTrace;
+                let retryFailed = false;
+                try {
+                  resetChatContextClock(context);
+                  result = await this.turnStorage.run(turn, () => retryTrace.run(activeRouter, correctionPayload, attemptController.signal));
+                  accrueChatRun(context);
+                  if (context.controller.signal.aborted) throw context.controller.signal.reason;
+                } catch (retryErr) {
+                  if (context.controller.signal.aborted || this.closing) throw retryErr;
+                  retryFailed = true;
+                }
+                if (!retryFailed && (context.mergeVersion !== attemptVersion || this.hasInboundHold(currentMessage.origin)) && !context.hasSideEffectTool && !this.closing) {
+                  if (!isMemberSpeaker && preTurnLeafId !== undefined) this.router?.rewind?.(preTurnLeafId);
+                  retryCoalesce = true;
+                  return;
+                }
+                replyState = retryFailed ? { ...replyState, audit: { matched: true, phrase: interceptedPhrase } } : evaluateReplyState(result);
+                if (replyState.audit.matched) {
+                  // Still hallucinating after corrective retry: never send the bogus promise to the Boss.
+                  const honestFallback = replyState.channel === 'xiaoai'
+                    ? '刚才没有成功建立后台任务，需要我现在帮你查吗？ [[LISTEN]]'
+                    : '抱歉，刚才没有成功创建后台任务（未触发实际派单）。如需后台处理，请告诉我，我重新为你派发。';
+                  replyState = { ...replyState, cleaned: honestFallback };
+                  chat.emit({
+                    type: 'trace',
+                    kind: 'empty_promise_blocked',
+                    rootId: message.id,
+                    messageId: message.id,
+                    actor: 'system',
+                    label: '空头派单重跑仍未落实，已改写为诚实兜底',
+                    status: 'warning',
+                    data: { phrase: replyState.audit.phrase, channel: replyState.channel, retryFailed },
+                  });
+                  this.store.notice(
+                    'system',
+                    'empty_promise_detected',
+                    `已拦截空头派单承诺（「${interceptedPhrase ?? ''}」），纠正重跑后仍未调用工具，已替换为诚实兜底回复。`,
+                  );
+                } else {
+                  chat.emit({
+                    type: 'trace',
+                    kind: 'empty_promise_resolved',
+                    rootId: message.id,
+                    messageId: message.id,
+                    actor: 'system',
+                    label: '空头派单经宿主纠正后已落实',
+                    status: 'completed',
+                    data: { phrase: interceptedPhrase, dispatched: replyState.executed, channel: replyState.channel },
+                  });
+                }
+              }
+
               context.settled = true;
-              const currentActions = chat.get(message.id).routing?.actions ?? [];
-              const hasDispatchAction = currentActions.some(a =>
-                (a.kind === 'new_work' || a.kind === 'followup' || a.kind === 'related_work') && a.status === 'accepted',
-              );
-              const hasAnyExecutionAction = currentActions.some(a =>
-                ['new_work', 'followup', 'related_work', 'plugin', 'timer'].includes(a.kind) && a.status === 'accepted',
-              );
-              const effectiveReplyChannel = (context.deliveryOrigin ?? currentMessage.origin)?.channel ?? 'local';
-              const cleanReplyText = this.publicText(result, {
-                channel: effectiveReplyChannel,
-                turnKind: hasDispatchAction ? 'dispatch' : 'chat',
-              });
-              // T-08: Detect hallucinated background-work promises when no dispatch/plugin tool was actually invoked.
-              const promiseAudit = !hasAnyExecutionAction && !isMemberSpeaker
-                ? detectUnbackedWorkPromise(cleanReplyText)
-                : { matched: false };
+              const cleanReplyText = replyState.cleaned;
               this.store.transaction(() => {
                 chat.update(reply.id, {
                   text: cleanReplyText,
@@ -1500,23 +1590,6 @@ export class Coordinator {
                 });
                 if (!chat.get(message.id).routing?.actions.length) {
                   chat.routeAction(message.id, { id: randomUUID(), kind: 'reply', status: 'accepted', at: Date.now() });
-                }
-                if (promiseAudit.matched) {
-                  chat.emit({
-                    type: 'trace',
-                    kind: 'empty_promise_detected',
-                    rootId: message.id,
-                    messageId: message.id,
-                    actor: 'system',
-                    label: '空头派单承诺预警',
-                    status: 'warning',
-                    data: { phrase: promiseAudit.phrase, channel: effectiveReplyChannel },
-                  });
-                  this.store.notice(
-                    'system',
-                    'empty_promise_detected',
-                    `检测到回复包含未调用派单工具的后台承诺短语（「${promiseAudit.phrase ?? ''}」），已记录审计轨迹。`,
-                  );
                 }
                 chat.routeState(message.id, 'completed');
                 chat.update(message.id, { status: 'completed' });
