@@ -52,6 +52,10 @@ const BINARY_ATTACHMENT_EXTS = new Set([
 ]);
 export const READONLY_ROUTER_TOOLS = new Set(['recall_messages', 'search_memory', 'inspect_work']);
 export const MEMBER_ALLOWED_PLUGINS = new Set(['miot', 'tv-ir', 'tv-agent', 'music']);
+export const CAMERA_VISUAL_TUNING_ACTIONS = new Set([
+  'ptz', 'move', 'preset', 'goto', 'snapshot', 'analyze', 'look', 'inspect',
+]);
+export const MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN = 4;
 
 export function isReadonlyNotebookAction(input: string): boolean {
   try {
@@ -103,6 +107,8 @@ export interface RouterTurnScope {
   reportTurnSavedMemory: boolean;
   voiceAckEmitted?: boolean;
   xiaoaiMusicPlaybackStarted?: boolean;
+  cameraVisualAttempts?: number;
+  createdTaskIds?: string[];
 }
 
 export function createRouterTurnScope(init?: Partial<RouterTurnScope>): RouterTurnScope {
@@ -387,6 +393,7 @@ export interface RouterToolsHost {
       modelTier?: ModelTier;
       workerModel?: string;
       attachments?: AttachmentView[];
+      origin?: MessageOrigin;
     },
   ) => Promise<Task>;
   followup: (id: string, requestId: string, text: string) => Task;
@@ -405,6 +412,8 @@ export interface RouterToolsHost {
   removeTimer: (id: string) => boolean;
   resolveChannelOrigin: (channelSpec: string, deliverTarget?: string) => MessageOrigin | undefined;
   emitVoiceActionAck?: (origin: MessageOrigin | undefined, ackText: string) => boolean;
+  runPluginFn?: typeof runPlugin;
+  listPluginsFn?: typeof listPluginsSync;
   blog?: {
     getStatus: () => unknown | Promise<unknown>;
     listPosts: (limit?: number, sync?: boolean) => Promise<unknown>;
@@ -681,7 +690,7 @@ export function createRouterTools(
     },
   }, {
     name: 'start_work',
-    description: 'Start an isolated background task; returns immediately. Input JSON: {instruction, cwd?, sourceMessageId?, sourceTaskId?, contextBrief?, memoryIds?, profile?: "general"|"coding"|"research"|"review"}. Omit cwd to reuse source/hint/service cwd; named host paths are enough without attachments. Pass contextBrief/memoryIds to supply recalled memories and profile for specialist Workers; Gemini Decision selects model/thinkingLevel. Native Workers have full local tools; snapshot/offline uses source files.',
+    description: 'Start an isolated background task; returns immediately. Input JSON: {instruction, cwd?, sourceMessageId?, sourceTaskId?, contextBrief?, memoryIds?, profile?: "general"|"coding"|"research"|"review", deliverChannel?, deliverTarget?}. Omit cwd to reuse source/hint/service cwd; named host paths are enough without attachments. Pass deliverChannel (e.g. "wechat"/"telegram"/"local") to route the final report directly to a text channel. Pass contextBrief/memoryIds to supply recalled memories and profile for specialist Workers; Gemini Decision selects model/thinkingLevel. Native Workers have full local tools; snapshot/offline uses source files.',
     execute: async (input, callId) => {
       const turn = host.getTurn();
       const context = requireActiveChat(host);
@@ -691,9 +700,21 @@ export function createRouterTools(
       if (reportChainKey && host.reportAutoDispatches.get(reportChainKey) >= 2) {
         throw new Error('Autonomous supplementary dispatch limit (2) reached for this request; deliver current findings to the Boss before starting further tasks');
       }
-      const args = toolInput(input, ['instruction', 'cwd', 'sourceMessageId', 'sourceTaskId', 'contextBrief', 'memoryIds', 'profile', 'tier', 'model', 'summary']);
+      const args = toolInput(input, ['instruction', 'cwd', 'sourceMessageId', 'sourceTaskId', 'contextBrief', 'memoryIds', 'profile', 'tier', 'model', 'deliverChannel', 'deliverTarget', 'summary']);
       const instruction = text(args.instruction, 'instruction');
       if (args.sourceMessageId && args.sourceTaskId) throw new Error('Use one authorized source');
+      const explicitDeliverChannel = args.deliverChannel === undefined ? undefined : text(args.deliverChannel, 'deliverChannel', 128).trim();
+      const explicitDeliverTarget = args.deliverTarget === undefined ? undefined : text(args.deliverTarget, 'deliverTarget', 128).trim();
+      let explicitOrigin: MessageOrigin | undefined;
+      if (explicitDeliverChannel) {
+        if (callerOrigin?.speakerRole === 'member') {
+          throw new Error('权限不足：当前声纹成员无权指定跨通道投递目标');
+        }
+        explicitOrigin = host.resolveChannelOrigin(explicitDeliverChannel, explicitDeliverTarget);
+        if (!explicitOrigin) {
+          throw new Error(`未找到已启用且匹配的投递通道: ${explicitDeliverChannel}`);
+        }
+      }
       const source = args.sourceTaskId
         ? getValidatedWork(host.store, context, text(args.sourceTaskId, 'sourceTaskId', 128), callerOrigin)
         : (inReportTurn && !args.sourceMessageId ? turn!.activeReportTask : undefined);
@@ -726,8 +747,12 @@ export function createRouterTools(
           modelTier: parseModelTier(args.tier),
           workerModel: args.model === undefined ? undefined : text(args.model, 'model', 160),
           attachments: attachments.length ? attachments : undefined,
+          ...(explicitOrigin ? { origin: explicitOrigin } : {}),
         },
       );
+      if (turn) {
+        turn.createdTaskIds = [...(turn.createdTaskIds ?? []), task.id];
+      }
       if (reportChainKey && turn) {
         host.reportAutoDispatches.increment(reportChainKey);
         turn.reportTurnDispatched = true;
@@ -739,6 +764,7 @@ export function createRouterTools(
         state: task.status,
         execution: task.execution,
         cwd: task.cwd,
+        ...(explicitOrigin ? { deliveryChannel: explicitOrigin.channel } : {}),
         ...(task.profile ? { profile: task.profile } : {}),
         ...(task.modelTier ? { modelTier: task.modelTier } : {}),
         ...(task.thinkingLevel ? { thinkingLevel: task.thinkingLevel } : {}),
@@ -751,7 +777,7 @@ export function createRouterTools(
     },
   }, {
     name: 'continue_work',
-    description: 'Append a follow-up to queued/running work, or start a related isolated execution from completed/failed/cancelled work (using current capabilities and prior report; Gemini Decision chooses model/thinkingLevel). Input JSON {taskId, instruction, cwd?, contextBrief?, memoryIds?, profile?: "general"|"coding"|"research"|"review"}. Paused/unknown work cannot be resumed automatically.',
+    description: 'Append a follow-up to queued/running work, or start a related isolated execution from completed/failed/cancelled work (using current capabilities and prior report; Gemini Decision chooses model/thinkingLevel). Input JSON {taskId, instruction, cwd?, contextBrief?, memoryIds?, profile?: "general"|"coding"|"research"|"review", deliverChannel?, deliverTarget?}. Paused/unknown work cannot be resumed automatically.',
     execute: async (input, callId) => {
       const turn = host.getTurn();
       const context = requireActiveChat(host);
@@ -761,11 +787,23 @@ export function createRouterTools(
       if (reportChainKey && host.reportAutoDispatches.get(reportChainKey) >= 2) {
         throw new Error('Autonomous supplementary dispatch limit (2) reached for this request; deliver current findings to the Boss before starting further tasks');
       }
-      const args = toolInput(input, ['taskId', 'instruction', 'cwd', 'contextBrief', 'memoryIds', 'profile', 'tier', 'model', 'summary']);
+      const args = toolInput(input, ['taskId', 'instruction', 'cwd', 'contextBrief', 'memoryIds', 'profile', 'tier', 'model', 'deliverChannel', 'deliverTarget', 'summary']);
       const task = getValidatedWork(host.store, context, text(args.taskId, 'taskId', 128), callerOrigin);
       const instruction = text(args.instruction, 'instruction');
       const contextBrief = args.contextBrief === undefined ? undefined : text(args.contextBrief, 'contextBrief', 16_384);
       const memoryIds = parseStringArray(args.memoryIds, 'memoryIds');
+      const explicitDeliverChannel = args.deliverChannel === undefined ? undefined : text(args.deliverChannel, 'deliverChannel', 128).trim();
+      const explicitDeliverTarget = args.deliverTarget === undefined ? undefined : text(args.deliverTarget, 'deliverTarget', 128).trim();
+      let explicitOrigin: MessageOrigin | undefined;
+      if (explicitDeliverChannel) {
+        if (callerOrigin?.speakerRole === 'member') {
+          throw new Error('权限不足：当前声纹成员无权指定跨通道投递目标');
+        }
+        explicitOrigin = host.resolveChannelOrigin(explicitDeliverChannel, explicitDeliverTarget);
+        if (!explicitOrigin) {
+          throw new Error(`未找到已启用且匹配的投递通道: ${explicitDeliverChannel}`);
+        }
+      }
       const hasRealMessage = Boolean(turn?.chatContext || turn?.activeReportTask?.originMessageId);
       const inboundAttachments = resolveMessageAttachments(host.store, context.message);
       if (['queued', 'running'].includes(task.status)) {
@@ -778,10 +816,15 @@ export function createRouterTools(
           }
         }
         host.store.transaction(() => {
-          if (memoryIds?.length) {
+          if (memoryIds?.length || explicitOrigin) {
             const current = host.store.get(task.id);
-            current.memoryIds = [...new Set([...(current.memoryIds ?? []), ...memoryIds])];
+            if (memoryIds?.length) current.memoryIds = [...new Set([...(current.memoryIds ?? []), ...memoryIds])];
+            if (explicitOrigin) current.origin = explicitOrigin;
             host.store.save(current);
+          }
+          if (explicitOrigin) {
+            const activeRun = host.runs.get(task.id);
+            if (activeRun) activeRun.deliveryOrigin = explicitOrigin;
           }
           host.followup(task.id, requestIdFn(context.message.id, callId, 'followup'), compiledFollowup);
           if (hasRealMessage) host.store.conversation.link(context.message.id, task.id);
@@ -790,7 +833,7 @@ export function createRouterTools(
           host.reportAutoDispatches.increment(reportChainKey);
           turn.reportTurnDispatched = true;
         }
-        return JSON.stringify({ taskId: task.id, state: 'followup_accepted', ...(memoryIds?.length ? { memoryIds } : {}) });
+        return JSON.stringify({ taskId: task.id, state: 'followup_accepted', ...(memoryIds?.length ? { memoryIds } : {}), ...(explicitOrigin ? { deliveryChannel: explicitOrigin.channel } : {}) });
       }
       if (task.status === 'paused') throw new Error('Work is paused with unconfirmed progress; no automatic replay or resume');
       const resolvedAttachments = inboundAttachments.length ? inboundAttachments : resolveTaskAttachments(host.store, task);
@@ -808,8 +851,12 @@ export function createRouterTools(
           modelTier: parseModelTier(args.tier),
           workerModel: args.model === undefined ? undefined : text(args.model, 'model', 160),
           attachments: resolvedAttachments.length ? resolvedAttachments : undefined,
+          ...(explicitOrigin ? { origin: explicitOrigin } : {}),
         },
       );
+      if (turn) {
+        turn.createdTaskIds = [...(turn.createdTaskIds ?? []), next.id];
+      }
       if (reportChainKey && turn) {
         host.reportAutoDispatches.increment(reportChainKey);
         turn.reportTurnDispatched = true;
@@ -821,6 +868,7 @@ export function createRouterTools(
         state: next.status,
         execution: next.execution,
         cwd: next.cwd,
+        ...(explicitOrigin ? { deliveryChannel: explicitOrigin.channel } : {}),
         ...(next.profile ? { profile: next.profile } : {}),
         ...(next.modelTier ? { modelTier: next.modelTier } : {}),
         ...(next.thinkingLevel ? { thinkingLevel: next.thinkingLevel } : {}),
@@ -1314,7 +1362,7 @@ export function createRouterTools(
       if (allowedPlugins && !allowedPlugins.has(pluginName)) {
         throw new Error(`家庭成员会话无权调用插件 "${pluginName}"；仅允许公共智能家居插件`);
       }
-      const manifest = listPluginsSync(host.home).find(p => p.name === pluginName);
+      const manifest = (host.listPluginsFn ?? listPluginsSync)(host.home).find(p => p.name === pluginName);
       if (manifest && manifest.enabled === false) {
         throw new Error(`插件 "${pluginName}" 在当前平台或配置下已被禁用`);
       }
@@ -1328,18 +1376,37 @@ export function createRouterTools(
         pluginArgs.action = inferredArgAction;
       }
       const turn = host.getTurn();
+      const normalizedSubAction = subAction.trim().toLowerCase();
+      // Deterministic per-turn camera visual tuning / PTZ cap (T-05).
+      if (pluginName === 'camera' && CAMERA_VISUAL_TUNING_ACTIONS.has(normalizedSubAction) && turn) {
+        const nextAttempts = (turn.cameraVisualAttempts ?? 0) + 1;
+        if (nextAttempts > MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN) {
+          return JSON.stringify({
+            ok: false,
+            plugin: pluginName,
+            action: subAction,
+            notify: false,
+            capped: true,
+            attempts: turn.cameraVisualAttempts ?? MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN,
+            maxAttempts: MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN,
+            message: `单回合摄像头视觉调优/云台移动已达上限（${MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN} 次），已自动停止继续调整；请直接汇总当前观察到的画面与坐标回复老板。`,
+          });
+        }
+        turn.cameraVisualAttempts = nextAttempts;
+      }
       const signal = turn?.chatContext?.attemptController?.signal
         ?? turn?.chatContext?.controller.signal
         ?? turn?.reportChatContext?.controller.signal;
       const currentOrigin = turn?.chatContext?.deliveryOrigin ?? turn?.chatContext?.message.origin;
       if (currentOrigin?.channel === 'xiaoai' && turn && !turn.voiceAckEmitted && !turn.xiaoaiMusicPlaybackStarted) {
         const customAck = args.ack === undefined ? undefined : text(args.ack, 'ack', 80);
-        const ackText = resolveVoiceActionAckText(pluginName, subAction, pluginArgs, customAck);
+        const actionSpec = manifest?.actionSpecs?.find(s => s.name.trim().toLowerCase() === normalizedSubAction);
+        const ackText = resolveVoiceActionAckText(pluginName, subAction, pluginArgs, customAck, actionSpec);
         if (ackText && host.emitVoiceActionAck?.(currentOrigin, ackText)) {
           turn.voiceAckEmitted = true;
         }
       }
-      const result = await runPlugin(host.home, pluginName, subAction, pluginArgs, undefined, {
+      const result = await (host.runPluginFn ?? runPlugin)(host.home, pluginName, subAction, pluginArgs, undefined, {
         signal,
         ...(allowedPlugins ? { allowedPlugins } : {}),
       });
@@ -1513,6 +1580,26 @@ export function createRouterTools(
           }
         }
       }
+      // Deterministic back-sync (T-06): if start_work / continue_work ran BEFORE switch_channel
+      // in this same turn, re-bind those newly dispatched tasks to the switched delivery channel.
+      const resyncedTaskIds: string[] = [];
+      for (const createdId of turn?.createdTaskIds ?? []) {
+        try {
+          const createdTask = host.store.get(createdId);
+          createdTask.origin = nextOrigin;
+          host.store.save(createdTask);
+          const createdRun = host.runs.get(createdId);
+          if (createdRun) {
+            createdRun.deliveryOrigin = nextOrigin;
+            if (createdRun.replyId) {
+              host.store.conversation.update(createdRun.replyId, { origin: nextOrigin });
+            }
+          }
+          resyncedTaskIds.push(createdId);
+        } catch {
+          /* Task may have already been removed or unseen; ignore safely. */
+        }
+      }
       if (
         prevOrigin?.channel === 'xiaoai'
         && prevOrigin.channelId
@@ -1537,6 +1624,7 @@ export function createRouterTools(
         channel: nextOrigin.channel,
         channelId: nextOrigin.channelId,
         target: nextOrigin.conversationId,
+        ...(resyncedTaskIds.length ? { resyncedTaskIds } : {}),
       });
     },
   }, {

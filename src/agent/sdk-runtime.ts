@@ -263,6 +263,22 @@ export function readonlyDefinitions(cwd: string): ToolDefinition[] {
   }));
 }
 
+const BUILD_OR_TEST_COMMAND_RE = /\b(?:npm\s+(?:run\s+)?(?:build|test|check|typecheck|ci)|tsc\b|vite\s+build|tsx\s+--test|pytest\b|cargo\s+(?:build|test)|go\s+test|gradle\b|mvn\s+(?:test|package|verify))\b/i;
+const MIN_BUILD_TEST_TIMEOUT_SEC = 120;
+
+export function normalizeBashToolArgs(args: unknown): unknown {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  const rec = args as Record<string, unknown>;
+  const rawCmd = typeof rec.command === 'string' ? rec.command : '';
+  const rawTimeout = typeof rec.timeout === 'number' ? rec.timeout : undefined;
+  // T-10: Prevent Workers from prematurely aborting legitimate builds/typechecks/tests with short custom timeouts.
+  if (rawTimeout !== undefined && rawTimeout > 0 && rawTimeout < MIN_BUILD_TEST_TIMEOUT_SEC && BUILD_OR_TEST_COMMAND_RE.test(rawCmd)) {
+    const { timeout: _omitted, ...rest } = rec;
+    return rest;
+  }
+  return args;
+}
+
 export function nativeDefinitions(cwd: string, options?: AgentOptions): ToolDefinition[] {
   const definitions: ToolDefinition[] = [
     createReadToolDefinition(cwd), createLsToolDefinition(cwd), createFindToolDefinition(cwd),
@@ -289,9 +305,11 @@ export function nativeDefinitions(cwd: string, options?: AgentOptions): ToolDefi
     execute: async (id, args, signal, update, context) => {
       signal?.throwIfAborted();
       options?.nativeTool?.({ id, name: definition.name, phase: 'start' });
+      let effectiveArgs = args;
       if (definition.name === 'bash') {
-        const rawCmd = args && typeof args === 'object' && 'command' in (args as Record<string, unknown>)
-          ? String((args as Record<string, unknown>).command ?? '')
+        effectiveArgs = normalizeBashToolArgs(args);
+        const rawCmd = effectiveArgs && typeof effectiveArgs === 'object' && 'command' in (effectiveArgs as Record<string, unknown>)
+          ? String((effectiveArgs as Record<string, unknown>).command ?? '')
           : '';
         const risk = assessHighRiskBashCommand(rawCmd, { approvedCommandHashes: options?.approvedCommandHashes });
         if (risk.blocked) {
@@ -307,7 +325,7 @@ export function nativeDefinitions(cwd: string, options?: AgentOptions): ToolDefi
         }
       }
       try {
-        const result = await definition.execute(id, args, signal, update, context);
+        const result = await definition.execute(id, effectiveArgs as never, signal, update, context);
         options?.nativeTool?.({ id, name: definition.name, phase: 'end', error: 'isError' in result && result.isError === true, interrupted: signal?.aborted });
         return result;
       } catch (error) {

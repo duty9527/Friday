@@ -149,7 +149,30 @@ function buildDefaultVoiceActionAck(
     return '好的，开始为你处理音乐。';
   }
 
+  if (p === 'printer') {
+    if (a === 'print') return '好的，开始打印。';
+    return '好的，正在处理打印机。';
+  }
+
+  if (p === 'ninebot') {
+    return '好的，正在操作九号电动车。';
+  }
+
+  if (p === 'laifen') {
+    return '好的，正在同步牙刷状态。';
+  }
+
+  if (p === 'cs80-face') {
+    return '好的，正在调整桌面副屏。';
+  }
+
   return '好的，开始处理。';
+}
+
+export interface VoiceActionAckMeta {
+  slow?: boolean;
+  mutating?: boolean;
+  defaultAck?: string;
 }
 
 /**
@@ -161,12 +184,23 @@ export function resolveVoiceActionAckText(
   action: string,
   args?: Record<string, unknown>,
   customAck?: string,
+  actionMeta?: string | VoiceActionAckMeta,
 ): string | undefined {
-  if (!shouldEmitVoiceActionAck(plugin, action, args)) {
+  const meta: VoiceActionAckMeta | undefined = typeof actionMeta === 'string'
+    ? { defaultAck: actionMeta }
+    : actionMeta;
+  const forceEmit = meta?.slow === true || meta?.mutating === true;
+  const forceSilent = meta?.slow === false && meta?.mutating === false;
+  if (forceSilent) return undefined;
+  if (!forceEmit && !shouldEmitVoiceActionAck(plugin, action, args)) {
     return undefined;
   }
   if (typeof customAck === 'string' && customAck.trim()) {
     const sanitized = sanitizeSpokenAck(customAck);
+    if (sanitized) return sanitized;
+  }
+  if (typeof meta?.defaultAck === 'string' && meta.defaultAck.trim()) {
+    const sanitized = sanitizeSpokenAck(meta.defaultAck);
     if (sanitized) return sanitized;
   }
   return buildDefaultVoiceActionAck(plugin, action, args);

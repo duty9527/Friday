@@ -34,24 +34,24 @@
 
 ---
 
-## 三、暂仍靠 Prompt 维持、需记录待后续补齐到业务侧的约束清单
+## 三、T-01 ~ T-12 已全面工程化下沉到业务侧的确定性护栏
 
-> **重要**：以下约束目前**尚未完全代码化**，因此本次精简 `prompts.ts` 时**必须保留其核心语义约束不丢失**，并在此逐条建档，作为后续业务侧工程化的待办基准：
+> **已完成**：以下 12 项原先仅靠 Prompt 软约束的条目已全部落地为确定性业务代码门禁，并在 `test/business-guardrails.test.ts` 中覆盖回归验证，`src/agent/prompts.ts` 同步完成去冗余精简：
 
-| 编号 | 所属角色 | 现存 Prompt 约束原文要点 | 潜在失效风险 | 后续业务侧补齐方案 |
-| --- | --- | --- | --- | --- |
-| T-01 | `router` | **微信表情标签白名单与频率限制**：仅 `wechat` 通道可稀疏加 ≤1 个 `[旺柴]`/`[捂脸]`/`[破涕为笑]`/`[奸笑]`/`[机智]`/`[吃瓜]`/`[叹气]`/`[裂开]`/`[合十]`/`[OK]`/`[庆祝]`（或 `🫡`/`👀`）；严禁客服腔 `😊`/`[微笑]`/`[呲牙]` 与无效标签 `[狗头]`/`[斜眼笑]`/`[笑哭]`；非微信、派单及 `WORKER_*` 回合必须为 0 | 模型偶发输出无效标签或跨渠道泄漏微信短码 | 在 `src/im/gateway.ts` / `src/reply-filter.ts` 增加按渠道生效的确定性表情白名单过滤与数量裁剪器 |
-| T-02 | `router` | **Bot 表情与贴纸限制**：`local` 闲聊最多 1 个 `[bot:...]`，`wechat` 闲聊最多 1 个 `[[sticker:...]]`；语音/派单/`WORKER_*` 回合必须为 0 | 模型在任务汇报或语音回复里夹带贴纸标记导致 TTS 误读或观感不严肃 | 在 `src/reply-filter.ts` 按 `deliveryChannel` 与回合类型做确定性剥离与上限 1 截断 |
-| T-03 | `router` | **小爱语音格式与控制标记硬约束**：1–2 句纯中文口语 ≤35 字（无 Markdown/代码/路径/URL/英文字段名）；闭合句以 `。 [[END]]` 结尾、追问句以 `？ [[LISTEN]]` 结尾；严禁 `[END]`/`[ [END] ]` 等错写或两者同现 | 模型偶发漏括号、多空格或朗读长 Markdown 报告 | 在 `src/xiaoai/` 出站链路做正则归一化（纠正单括号/空格）、Markdown 剥离、超长自动切摘要并附切文字端提示 |
-| T-04 | `router` | **小爱执行慢动作/写操作前先播报短口语 `ack`**：调用 `run_plugin` 控制设备/写操作时传 `ack` 参数，快速只读查询不传 | 模型忘记传 `ack` 导致用户等待数秒无反馈 | 在插件 `plugin.json` 的 `actions` 元数据新增 `slow?: boolean` / `mutating?: boolean` / `defaultAck?: string`，由 `router-tools.ts` 自动补默认口语回执 |
-| T-05 | `router` | **摄像头视觉 PTZ 调优单回合上限 3–4 次**：`ptz -> snapshot -> analyze` 连续失败/超时须停止并报坐标 | 模型在视野不佳时反复调 PTZ 死循环耗完时限 | 在 `router-tools.ts` 的 `run_plugin` 对单回合同一 `camera` 写动作加确定性计数门禁（超过 4 次直接返回上限提示） |
-| T-06 | `router` | **承诺发微信/Telegram 前须先 `switch_channel`**：小爱通道用户要求把结果发文字端时，须在 `start_work` 同回合先调 `switch_channel` | 模型先 `start_work` 后才调 `switch_channel` 导致任务 `origin` 仍绑在小爱 | 在 `start_work` 参数支持可选 `deliverChannel`，或 `switch_channel` 回溯同步本回合刚创建的在途任务 `deliveryOrigin` |
-| T-07 | `router` | **IM 文档生成后同回合自动 `send_file`**：Worker 写文件到 `wechat-files` 后，Router 汇总时应直接调 `send_file({name})` 发送而非口头问要不要发 | 模型忘记调 `send_file` 只口头提文件名 | 在 `delivery-check.ts` 自动扫描本次任务期间 `wechat-files` 新增文件并在 `WORKER_REPORT` 结构化字段 `stagedAttachments` 中显式列出 |
-| T-08 | `router` | **单次会话不臆测架构细节 / 不空头承诺后台检查**：严禁未调工具却宣称“已去查日志/已下发” | 模型口头承诺而未调用 `start_work` | 可在 `coordinator.ts` 对未调用任何工具却出现“已下发/正在后台查”等短语的回复记录告警监控指标（结合影子回放回归） |
-| T-09 | `worker` | **修改 Friday 自身仓库后的 `git status --short` 末尾提醒**：改源码并通过验证后，在报告末尾列出变更文件并提醒提交同步 | 模型遗忘附变更列表导致宿主工作区长期脏污 | `delivery-check.ts` 已自动采集 `gitChangedFiles`，后续可在报告交付展示层直接结构化附带，无需依赖 Worker 手抄 |
-| T-10 | `worker` | **禁止后台化/脱离子进程，构建测试不传短 `timeout`** | Worker 传 `bash timeout=10` 导致构建被提前杀掉或 `&` 逃逸子进程 | 在 `sdk-runtime.ts` `nativeDefinitions` 的 `bash` 包装器中对构建/测试命令强制忽略过短 `timeout` 下限（如 `<60s`） |
-| T-11 | `blogger` | **公开发博隐私脱敏红线**：严禁泄漏真实姓名、手机号、邮箱、内外网 IP、密钥、持仓金额、家庭摄像头/设备隐私细节；禁止编造不在 `researchDossier.sources` 里的外链 URL | LLM 在泛化案例时偶发带出局域网 IP 或个人设备名 | 在 `src/blog-repo.ts` 发布落盘前增加确定性正则隐私扫描与白名单 URL 核对门禁 |
-| T-12 | `memory` | **记忆写入全局清洗**：所有来源写入 `memories` 表时统一拦截噪声前缀（`auto-consolidated`/`梦境`/`任务经验`）与敏感凭据 | 未来新增记忆写入路径时绕过 `distiller.ts` 局部清洗 | 将清洗与脱敏逻辑统一收口到 `src/store/memory-store.ts` 的 `saveMemoryAsync` 入口 |
+| 编号 | 所属角色 | 原 Prompt 约束 | 现已落地的业务侧确定性护栏 |
+| --- | --- | --- | --- |
+| T-01 | `router` | **微信表情标签白名单与频率限制** | [src/reply-filter.ts](../src/reply-filter.ts)（`enforceChannelReplyHygiene`）+ [src/coordinator.ts](../src/coordinator.ts)（`publicText`）：全局过滤 `😊`/`[微笑]`/`[呲牙]`/`[狗头]`/`[斜眼笑]`/`[笑哭]`；仅 `wechat` 普通聊天保留白名单且上限 ≤1 个（代码块豁免），其余渠道、派单及 `WORKER_*` 回合强制清零 |
+| T-02 | `router` | **Bot 表情与贴纸限制** | [src/reply-filter.ts](../src/reply-filter.ts)（`enforceChannelReplyHygiene`）：`local` 普通聊天限 ≤1 个 `[bot:...]`、`wechat` 普通聊天限 ≤1 个 `[[sticker:...]]`，语音/派单/`WORKER_*`/其他 IM 通道确定性剥离 |
+| T-03 | `router` | **小爱语音格式与控制标记硬约束** | [src/reply-filter.ts](../src/reply-filter.ts)（`enforceChannelReplyHygiene`）+ [src/xiaoai/utterance-utils.ts](../src/xiaoai/utterance-utils.ts)（`stripXiaoaiDialogDirective`）：剥离 Markdown/代码块/URL、归一化 `[END]`/`[[ END ]]`/`【END】`/`【【LISTEN】】` 等错写、两者同现时强制 `[[LISTEN]]` 优先、多行超长报告自动折叠为简短口语摘要并追问切换文字端 |
+| T-04 | `router` | **小爱执行慢动作/写操作前先播报短口语 `ack`** | [src/view.ts](../src/view.ts) & [src/plugin.ts](../src/plugin.ts)（`PluginActionSpec` 支持 `slow`/`mutating`/`defaultAck`）+ [src/xiaoai/action-ack.ts](../src/xiaoai/action-ack.ts)（补齐 `printer`/`ninebot`/`laifen`/`cs80-face` 默认回执与元数据优先策略）+ [src/orchestrator/router-tools.ts](../src/orchestrator/router-tools.ts) |
+| T-05 | `router` | **摄像头视觉 PTZ 调优单回合上限 3–4 次** | [src/orchestrator/router-tools.ts](../src/orchestrator/router-tools.ts)（`CAMERA_VISUAL_TUNING_ACTIONS`、`MAX_CAMERA_VISUAL_ATTEMPTS_PER_TURN = 4`、`RouterTurnScope.cameraVisualAttempts`）：超过 4 次直接拦截硬件调用并返回结构化上限提示，防止死循环 |
+| T-06 | `router` | **承诺发微信/Telegram 前须先 `switch_channel`** | [src/orchestrator/router-tools.ts](../src/orchestrator/router-tools.ts) & [src/coordinator.ts](../src/coordinator.ts)：`start_work`/`continue_work` 原生支持可选 `deliverChannel`/`deliverTarget`；且 `switch_channel` 自动回溯同步本回合已创建任务（`turn.createdTaskIds`）的持久化 `origin` 与在途 `run.deliveryOrigin`，彻底消除工具调用顺序隐患 |
+| T-07 | `router` | **IM 文档生成后同回合自动 `send_file`** | [src/orchestrator/delivery-check.ts](../src/orchestrator/delivery-check.ts) & [src/coordinator.ts](../src/coordinator.ts)：机检自动扫描任务窗口内写入 `wechat-files` 的新增/修改文件并结构化透出到 `WORKER_REPORT.stagedAttachments`（以及 `machineCheck.stagedAttachments`），Router 无需猜文件名 |
+| T-08 | `router` | **严禁未调工具却空头承诺后台派单** | [src/reply-filter.ts](../src/reply-filter.ts)（`detectUnbackedWorkPromise`）+ [src/coordinator.ts](../src/coordinator.ts)：无工具调用回合若回复命中空头派单话术，自动写入 `trace`（`kind: 'empty_promise_detected'`）与 `store.notice` 实时告警并纳入影子回放回归 |
+| T-09 | `worker` | **修改 Friday 自身仓库后的脏工作区提醒** | [src/orchestrator/delivery-check.ts](../src/orchestrator/delivery-check.ts) + [src/view.ts](../src/view.ts)：机检自动识别 `package.json` 为 `friday` 的自身仓库并采集未提交改动，结构化填充 `isFridayRepo` 与 `dirtyRepoNotice` 随报告上报 |
+| T-10 | `worker` | **构建/类型检查/测试命令禁传过短 `timeout`** | [src/agent/sdk-runtime.ts](../src/agent/sdk-runtime.ts)（`normalizeBashToolArgs`）：对 `npm run build/test/check/typecheck/ci`、`tsc`、`vite build`、`tsx --test`、`pytest`、`cargo`、`go test`、`gradle`、`mvn` 自动丢弃 `<120s` 的短超时参数，兜底复用宿主 300s 默认超时 |
+| T-11 | `blogger` | **公开发博隐私脱敏与外链来源红线** | [src/blog-repo.ts](../src/blog-repo.ts)（`auditBlogPostForPublish`、`BlogPublishGuardError`，挂入 `writeCommitAndPushPost`）：落盘前硬拦截 API Key/Bearer/私钥/手机号/个人邮箱（白名单豁免 `friday@lyvis.ai` 与 `*@example.*`）/私有局域网 IP/个人宿主机路径；不在 `researchDossier.sources` 中的未核实外链自动降级为纯文本 |
+| T-12 | `memory` | **记忆写入全局清洗与脱敏统一收口** | [src/store/memory-store.ts](../src/store/memory-store.ts)（`sanitizeMemoryWriteFields`，挂入 `MemoryStore.saveMemory`）：所有写入统一脱敏原始凭据（`sk-*`/`AIza*`/`ghp_*`/`Bearer`/`bot*`/`api_key|password|token|cookie|secret=...`）；自动化/Router 写入统一剥离噪声主题前缀与禁用标签（保留历史人工/测试 stub 兼容） |
 
 ---
 

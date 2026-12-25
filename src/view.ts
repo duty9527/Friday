@@ -301,6 +301,9 @@ export interface MachineCheckResult {
   placeholderHits?: string[];
   unverifiedCodeEdits?: boolean;
   oversizedSpillPath?: string;
+  stagedAttachments?: string[];
+  isFridayRepo?: boolean;
+  dirtyRepoNotice?: string;
   failedOpCount: number;
   needsReadonlyVerify: boolean;
 }
@@ -451,6 +454,9 @@ export interface PluginActionSpec {
   label?: string;
   description?: string;
   defaultArgs?: Record<string, unknown>;
+  slow?: boolean;
+  mutating?: boolean;
+  defaultAck?: string;
 }
 export interface PluginView {
   name: string;

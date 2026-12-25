@@ -278,7 +278,11 @@ export function stripXiaoaiDialogDirective(text: string): {
             return fullMatch;
           }
         }
-        directive = upper.startsWith('LISTEN') || upper.startsWith('CONTINUE') ? 'listen' : 'end';
+        const nextDirective = upper.startsWith('LISTEN') || upper.startsWith('CONTINUE') ? 'listen' : 'end';
+        // If both [[LISTEN]] and [[END]] appear, never let a stray [[END]] silence an active follow-up prompt.
+        if (directive !== 'listen') {
+          directive = nextDirective;
+        }
         return '';
       },
     )

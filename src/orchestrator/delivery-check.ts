@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { AgentFactory } from '../agent.js';
+import { resolveEnv } from '../paths.js';
 import type { Operation, Task } from '../store.js';
 import type { DeliveryVerifierResult, MachineCheckResult } from '../view.js';
 
@@ -163,6 +164,52 @@ export async function runPreDeliveryMachineCheck(input: {
   }
 
   const failedOpCount = operations.filter(op => op.status === 'failed' || op.status === 'unknown').length;
+
+  // T-07: Auto-discover files staged in wechat-files during this task's lifetime so Router never has to guess filenames.
+  let stagedAttachments: string[] = [];
+  const outboxDir = resolve(resolveEnv('FRIDAY_WECHAT_ATTACHMENT_DIR', 'SUPER_AGENT_WECHAT_ATTACHMENT_DIR') || join(home, 'wechat-files'));
+  if (existsSync(outboxDir)) {
+    try {
+      const entries = await readdir(outboxDir, { withFileTypes: true });
+      const recent: Array<{ name: string; mtimeMs: number }> = [];
+      for (const entry of entries) {
+        if (!entry.isFile() || entry.name.startsWith('.')) continue;
+        try {
+          const st = await stat(join(outboxDir, entry.name));
+          if (st.size > 0 && st.mtimeMs >= task.createdAt - 1_000) {
+            recent.push({ name: entry.name, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore transient entry
+        }
+      }
+      stagedAttachments = recent
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+        .slice(0, 8)
+        .map(item => item.name);
+    } catch {
+      stagedAttachments = [];
+    }
+  }
+
+  // T-09: Detect dirty changes inside Friday's own repository automatically so checkout drift is surfaced structurally.
+  let isFridayRepo = false;
+  let dirtyRepoNotice: string | undefined;
+  if (task.execution === 'native' && task.cwd && gitChangedFiles.length > 0) {
+    const pkgPath = join(task.cwd, 'package.json');
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown };
+        if (pkg?.name === 'friday') {
+          isFridayRepo = true;
+          dirtyRepoNotice = `检测到 Friday 自身仓库存在 ${gitChangedFiles.length} 项未提交变更（${gitChangedFiles.slice(0, 6).join(', ')}${gitChangedFiles.length > 6 ? '…' : ''}），请及时提交同步避免宿主机脏工作区。`;
+        }
+      } catch {
+        // ignore unreadable package.json
+      }
+    }
+  }
+
   const needsReadonlyVerify = task.execution === 'native'
     && Boolean(task.cwd && existsSync(task.cwd))
     && (
@@ -181,6 +228,8 @@ export async function runPreDeliveryMachineCheck(input: {
     ...(placeholderHits.length ? { placeholderHits } : {}),
     ...(unverifiedCodeEdits ? { unverifiedCodeEdits: true } : {}),
     ...(oversizedSpillPath ? { oversizedSpillPath } : {}),
+    ...(stagedAttachments.length ? { stagedAttachments } : {}),
+    ...(isFridayRepo ? { isFridayRepo: true, dirtyRepoNotice } : {}),
     failedOpCount,
     needsReadonlyVerify,
   };

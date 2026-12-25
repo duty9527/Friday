@@ -104,7 +104,12 @@ import {
 } from './orchestrator/worker-runner.js';
 import { resolveEnv } from './paths.js';
 import { listPluginViews } from './plugin.js';
-import { sanitizePublicReply } from './reply-filter.js';
+import {
+  detectUnbackedWorkPromise,
+  enforceChannelReplyHygiene,
+  sanitizePublicReply,
+  type ReplyTurnKind,
+} from './reply-filter.js';
 import { createSemanticEngine, type SemanticEmbedder } from './semantic.js';
 import {
   assignInitialMessageSessionSync,
@@ -925,6 +930,7 @@ export class Coordinator {
       modelTier?: ModelTier;
       workerModel?: string;
       attachments?: AttachmentView[];
+      origin?: MessageOrigin;
     },
   ) {
     const turn = this.currentTurn;
@@ -938,7 +944,7 @@ export class Coordinator {
       budget.initialMs,
       {
         originMessageId,
-        origin: context.deliveryOrigin ?? context.message.origin,
+        origin: extra?.origin ?? context.deliveryOrigin ?? context.message.origin,
         parentTaskId: source?.id,
         parentSpanId: turn?.routerTrace?.toolSpan(callId),
         source,
@@ -1342,7 +1348,10 @@ export class Coordinator {
                 context.settled = true;
                 this.store.transaction(() => {
                   chat.update(reply.id, {
-                    text: this.publicText(discussionTurn.reply),
+                    text: this.publicText(discussionTurn.reply, {
+                      channel: (context.deliveryOrigin ?? currentMessage.origin)?.channel ?? 'local',
+                      turnKind: 'chat',
+                    }),
                     status: 'completed',
                     ...(context.deliveryOrigin ? { origin: context.deliveryOrigin } : {}),
                   });
@@ -1466,15 +1475,48 @@ export class Coordinator {
                 return;
               }
               context.settled = true;
+              const currentActions = chat.get(message.id).routing?.actions ?? [];
+              const hasDispatchAction = currentActions.some(a =>
+                (a.kind === 'new_work' || a.kind === 'followup' || a.kind === 'related_work') && a.status === 'accepted',
+              );
+              const hasAnyExecutionAction = currentActions.some(a =>
+                ['new_work', 'followup', 'related_work', 'plugin', 'timer'].includes(a.kind) && a.status === 'accepted',
+              );
+              const effectiveReplyChannel = (context.deliveryOrigin ?? currentMessage.origin)?.channel ?? 'local';
+              const cleanReplyText = this.publicText(result, {
+                channel: effectiveReplyChannel,
+                turnKind: hasDispatchAction ? 'dispatch' : 'chat',
+              });
+              // T-08: Detect hallucinated background-work promises when no dispatch/plugin tool was actually invoked.
+              const promiseAudit = !hasAnyExecutionAction && !isMemberSpeaker
+                ? detectUnbackedWorkPromise(cleanReplyText)
+                : { matched: false };
               this.store.transaction(() => {
                 chat.update(reply.id, {
-                  text: this.publicText(result),
+                  text: cleanReplyText,
                   status: 'completed',
                   ...(context.deliveryOrigin ? { origin: context.deliveryOrigin } : {}),
                   ...(turn.xiaoaiMusicPlaybackStarted ? { suppressXiaoaiSpeech: true } : {}),
                 });
                 if (!chat.get(message.id).routing?.actions.length) {
                   chat.routeAction(message.id, { id: randomUUID(), kind: 'reply', status: 'accepted', at: Date.now() });
+                }
+                if (promiseAudit.matched) {
+                  chat.emit({
+                    type: 'trace',
+                    kind: 'empty_promise_detected',
+                    rootId: message.id,
+                    messageId: message.id,
+                    actor: 'system',
+                    label: '空头派单承诺预警',
+                    status: 'warning',
+                    data: { phrase: promiseAudit.phrase, channel: effectiveReplyChannel },
+                  });
+                  this.store.notice(
+                    'system',
+                    'empty_promise_detected',
+                    `检测到回复包含未调用派单工具的后台承诺短语（「${promiseAudit.phrase ?? ''}」），已记录审计轨迹。`,
+                  );
                 }
                 chat.routeState(message.id, 'completed');
                 chat.update(message.id, { status: 'completed' });
@@ -1725,8 +1767,13 @@ export class Coordinator {
     this.jobs.add(job);
   }
 
-  private publicText(text: string): string {
-    return sanitizePublicReply(text, this.store.list().map(task => task.id), this.home);
+  private publicText(text: string, options?: { channel?: string; turnKind?: ReplyTurnKind }): string {
+    const sanitized = sanitizePublicReply(text, this.store.list().map(task => task.id), this.home);
+    if (!options) return sanitized;
+    return enforceChannelReplyHygiene(sanitized, {
+      channel: options.channel,
+      turnKind: options.turnKind ?? 'chat',
+    });
   }
 
   private valid(run: Run): boolean {
@@ -2927,6 +2974,7 @@ export class Coordinator {
             report: reportForRouter,
             qualityGate,
             machineCheck,
+            ...(machineCheck.stagedAttachments?.length ? { stagedAttachments: machineCheck.stagedAttachments } : {}),
             ...(verifierResult ? { verifierResult } : {}),
             deliveryChannel: rDeliveryOrigin?.channel ?? 'local',
             ...buildVoiceTurnHint(this.home, rDeliveryOrigin?.channel ?? 'local'),
@@ -3371,7 +3419,12 @@ export class Coordinator {
         this.checkpoint();
         onRouterComplete?.(turn);
       }
-      return router ? this.publicText(result) : result;
+      return router
+        ? this.publicText(result, {
+            channel: replyOrigin?.channel ?? 'local',
+            turnKind: routerTaskReply ? 'worker_event' : 'chat',
+          })
+        : result;
     } finally {
       if (router) {
         if (replyController) {

@@ -696,16 +696,121 @@ export function hasAgentPostForDate(
   return posts.some(post => !post.draft && post.category === category && post.pubDateCN === dateStr);
 }
 
+export class BlogPublishGuardError extends Error {
+  constructor(
+    message: string,
+    readonly violations: string[],
+  ) {
+    super(message);
+    this.name = 'BlogPublishGuardError';
+  }
+}
+
+export interface BlogPublishAuditResult {
+  passed: boolean;
+  violations: string[];
+  sanitizedContent: string;
+  strippedUrls: string[];
+}
+
+const BLOG_SECRET_PATTERNS: Array<{ label: string; re: RegExp }> = [
+  { label: 'API Key / Token', re: /\b(?:sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/ },
+  { label: 'Bearer 凭证', re: /\bBearer\s+[A-Za-z0-9._~+/-]{16,}\b/i },
+  { label: '私钥块', re: /-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----/ },
+  { label: '中国大陆手机号', re: /(?<!\d)1[3-9]\d{9}(?!\d)/ },
+  { label: '私有局域网 IP', re: /\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b/ },
+  { label: '个人宿主机路径', re: /(?:\/Users\/|\/home\/)[A-Za-z0-9._-]{2,}\// },
+];
+
+const BLOG_EMAIL_RE = /\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
+const PUBLIC_BLOG_EMAIL_ALLOW = /^(?:friday@lyvis\.ai|.*@example\.(?:com|org|net))$/i;
+
+function normalizeComparableUrl(raw: string): string {
+  return raw.trim().replace(/#.*$/, '').replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Deterministic pre-publish privacy & URL grounding gate (T-11):
+ * 1. Blocks secrets, phone numbers, personal emails, private LAN IPs, and personal home paths.
+ * 2. When `allowedSourceUrls` (from researchDossier) is supplied, downgrades ungrounded external
+ *    Markdown links `[label](url)` to plain `label` text so fabricated URLs never get published.
+ */
+export function auditBlogPostForPublish(input: {
+  title: string;
+  description?: string;
+  content: string;
+  allowedSourceUrls?: string[];
+}): BlogPublishAuditResult {
+  const combined = `${input.title}\n${input.description ?? ''}\n${input.content}`;
+  const violations: string[] = [];
+
+  for (const rule of BLOG_SECRET_PATTERNS) {
+    if (rule.re.test(combined)) {
+      violations.push(`检测到禁止公开发布的敏感信息：${rule.label}`);
+    }
+  }
+  for (const m of combined.matchAll(BLOG_EMAIL_RE)) {
+    const email = m[1]!;
+    if (!PUBLIC_BLOG_EMAIL_ALLOW.test(email)) {
+      violations.push(`检测到禁止公开发布的个人邮箱地址：${email}`);
+      break;
+    }
+  }
+
+  let sanitizedContent = input.content;
+  const strippedUrls: string[] = [];
+  const allowedUrls = (input.allowedSourceUrls ?? [])
+    .map(normalizeComparableUrl)
+    .filter(Boolean);
+  if (allowedUrls.length > 0) {
+    const allowedSet = new Set(allowedUrls);
+    sanitizedContent = sanitizedContent.replace(
+      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      (full, label: string, url: string) => {
+        const norm = normalizeComparableUrl(url);
+        if (allowedSet.has(norm) || /^https?:\/\/blog\.lyvis\.ai(?:\/|$)/i.test(url)) {
+          return full;
+        }
+        strippedUrls.push(url);
+        return label;
+      },
+    );
+  }
+
+  return {
+    passed: violations.length === 0,
+    violations,
+    sanitizedContent,
+    strippedUrls,
+  };
+}
+
 export async function writeCommitAndPushPost(
   config: AgentBlogConfig,
   input: RenderBlogPostInput & { rawSlug?: string },
   signal?: AbortSignal,
 ): Promise<PublishedBlogResult> {
+  const audit = auditBlogPostForPublish({
+    title: input.title,
+    description: input.description,
+    content: input.content,
+    allowedSourceUrls: input.references?.map(r => r.url),
+  });
+  if (!audit.passed) {
+    throw new BlogPublishGuardError(
+      `博客发布前隐私红线拦截：${audit.violations.join('；')}`,
+      audit.violations,
+    );
+  }
+  const safeInput = audit.strippedUrls.length
+    ? { ...input, content: audit.sanitizedContent }
+    : input;
+
   await syncBlogRepo(config, signal);
 
-  const pubMs = input.pubDateMs ?? Date.now();
+  const pubMs = safeInput.pubDateMs ?? Date.now();
   const dateStr = getShanghaiClockParts(pubMs).date;
-  const baseSlug = slugifyBlogSlug(input.rawSlug ?? '', dateStr, input.title);
+  const baseSlug = slugifyBlogSlug(safeInput.rawSlug ?? '', dateStr, safeInput.title);
   const blogDir = join(config.repoDir, 'src', 'content', 'blog');
   await mkdir(blogDir, { recursive: true });
 
@@ -719,10 +824,10 @@ export async function writeCommitAndPushPost(
   const relativePath = `src/content/blog/${slug}.md`;
   const targetPath = join(config.repoDir, relativePath);
   const rendered = renderAgentBlogMarkdown({
-    ...input,
+    ...safeInput,
     pubDateMs: pubMs,
-    category: input.category ?? config.category,
-    author: input.author ?? config.author,
+    category: safeInput.category ?? config.category,
+    author: safeInput.author ?? config.author,
   });
   await writeFile(targetPath, rendered, 'utf8');
 

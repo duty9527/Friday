@@ -47,3 +47,196 @@ export function sanitizePublicReply(
     .replace(/[ \t]+([，。；：！？,.;:!?])/g, '$1');
   return out;
 }
+
+export type ReplyTurnKind = 'chat' | 'dispatch' | 'worker_event';
+
+export interface ChannelReplyHygieneOptions {
+  channel?: string;
+  turnKind: ReplyTurnKind;
+}
+
+const ALLOWED_WECHAT_TAGS = new Set([
+  '旺柴',
+  '捂脸',
+  '破涕为笑',
+  '奸笑',
+  '机智',
+  '吃瓜',
+  '叹气',
+  '裂开',
+  '合十',
+  'ok',
+  '庆祝',
+]);
+
+const BANNED_WECHAT_TAGS = new Set([
+  '微笑',
+  '呲牙',
+  '狗头',
+  '斜眼笑',
+  '笑哭',
+]);
+
+const KNOWN_WECHAT_TAG_RE = /\[(旺柴|捂脸|破涕为笑|奸笑|机智|吃瓜|叹气|裂开|合十|OK|ok|庆祝|微笑|呲牙|狗头|斜眼笑|笑哭)\]/g;
+const BOT_EMOTE_RE = /\[bot:[^\[\]\s]{1,24}\]/gi;
+const BOT_STICKER_RE = /\[\[\s*sticker:[^\[\]\s]{1,24}\s*\]\]/gi;
+
+function mapOutsideCodeFences(input: string, transform: (segment: string) => string): string {
+  const parts = input.split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? part : transform(part)))
+    .join('');
+}
+
+const XIAOAI_CODE_FENCE_RE = /```[\s\S]*?```/g;
+const XIAOAI_MD_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+const XIAOAI_BARE_URL_RE = /https?:\/\/[^\s)）\]】>]+/gi;
+const XIAOAI_TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm;
+
+function clampXiaoaiOversizedReport(body: string): string | undefined {
+  if (body.length <= 180 || !body.includes('\n')) return undefined;
+  const flat = body
+    .replace(/\n+/g, '。')
+    .replace(/[。，,；;]{2,}/g, '。')
+    .trim();
+  const sentences = flat
+    .split(/(?<=[。！？!?])/)
+    .map(part => part.trim())
+    .filter(Boolean);
+  let lead = '';
+  for (const sentence of sentences) {
+    if (!lead) {
+      lead = sentence.length > 96 ? `${sentence.slice(0, 96).replace(/[，,、；;：:\s]+$/, '')}。` : sentence;
+    } else if (lead.length + sentence.length <= 110) {
+      lead += sentence;
+      break;
+    } else {
+      break;
+    }
+  }
+  const summary = (lead || flat.slice(0, 90)).replace(/[。！？!?]*$/, '');
+  return `${summary}。详细内容发你微信还是放网页端？ [[LISTEN]]`;
+}
+
+/**
+ * Deterministic channel-level reply hygiene (business-side enforcement for T-01, T-02, T-03):
+ * - T-01: Enforces WeChat expression whitelist/banlist (strips 😊/[微笑]/[呲牙]/[狗头]/[斜眼笑]/[笑哭]),
+ *   strips all WeChat tags outside casual WeChat chat turns, and caps allowed WeChat tags to <=1.
+ * - T-02: Enforces `[bot:...]` (local casual chat <=1) and `[[sticker:...]]` (WeChat casual chat <=1),
+ *   stripping both on voice, dispatch, worker-event, and unsupported IM channels.
+ * - T-03: On XiaoAI voice channel, strips Markdown/code/URLs, normalizes malformed
+ *   `[END]`/`[[ END ]]`/`【END】`/`[LISTEN]`/`【【LISTEN】】` directives, resolves `[[LISTEN]]` over `[[END]]`,
+ *   and collapses accidental multi-line long reports into a concise spoken summary + channel handoff prompt.
+ */
+export function enforceChannelReplyHygiene(
+  text: string,
+  options: ChannelReplyHygieneOptions,
+): string {
+  if (!text) return text;
+  const channel = (options.channel ?? 'local').toLowerCase();
+  const isCasualChat = options.turnKind === 'chat';
+
+  if (channel === 'xiaoai') {
+    let s = text
+      .replace(XIAOAI_CODE_FENCE_RE, '')
+      .replace(XIAOAI_TABLE_SEP_RE, '')
+      .replace(XIAOAI_MD_LINK_RE, '$1')
+      .replace(XIAOAI_BARE_URL_RE, '')
+      .replace(/😊/g, '')
+      .replace(KNOWN_WECHAT_TAG_RE, '')
+      .replace(BOT_EMOTE_RE, '')
+      .replace(BOT_STICKER_RE, '')
+      .replace(/^\s*#{1,6}\s+/gm, '')
+      .replace(/^\s*[-*•]\s+/gm, '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/(?:\[\s*\[|【\s*【)\s*END\s*(?:\]\s*\]|】\s*】)|(?:\[\s*END\s*\]|【\s*END\s*】)(?=\s*(?:$|\[\[|\[|【))/gi, '[[END]]')
+      .replace(/(?:\[\s*\[|【\s*【)\s*LISTEN\s*(?:\]\s*\]|】\s*】)|(?:\[\s*LISTEN\s*\]|【\s*LISTEN\s*】)(?=\s*(?:$|\[\[|\[|【))/gi, '[[LISTEN]]');
+
+    const hasListen = /\[\[LISTEN\]\]/i.test(s);
+    const hasEnd = /\[\[END\]\]/i.test(s);
+    if (hasListen && hasEnd) {
+      s = s.replace(/\s*\[\[END\]\]/gi, '');
+    }
+    let seenDirective = false;
+    s = s.replace(/\[\[(LISTEN|END)\]\]/gi, full => {
+      if (seenDirective) return '';
+      seenDirective = true;
+      return full.toUpperCase();
+    });
+
+    const directiveMatch = /\s*(\[\[(?:LISTEN|END)\]\])\s*$/.exec(s);
+    const trailingDirective = directiveMatch?.[1];
+    const bodyWithoutDirective = directiveMatch ? s.slice(0, directiveMatch.index).trim() : s.trim();
+    const clamped = clampXiaoaiOversizedReport(bodyWithoutDirective);
+    if (clamped) return clamped;
+
+    const cleanedBody = bodyWithoutDirective
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/[ \t]+([，。；：！？,.;:!?])/g, '$1')
+      .replace(/[ \t]+\n/g, '\n')
+      .trim();
+    if (!trailingDirective) return cleanedBody;
+    return cleanedBody ? `${cleanedBody} ${trailingDirective}` : trailingDirective;
+  }
+
+  let keptWechatTags = 0;
+  let keptEmote = 0;
+  let keptSticker = 0;
+
+  let out = mapOutsideCodeFences(text, segment => {
+    let s = segment;
+
+    // T-01: Always strip customer-service smiley filler 😊
+    s = s.replace(/😊/g, '');
+
+    // T-01: WeChat expression whitelist, banlist, channel & turn gating
+    s = s.replace(KNOWN_WECHAT_TAG_RE, (full, tag: string) => {
+      const lower = tag.toLowerCase();
+      if (BANNED_WECHAT_TAGS.has(lower)) return '';
+      if (channel !== 'wechat' || !isCasualChat) return '';
+      if (!ALLOWED_WECHAT_TAGS.has(lower)) return '';
+      if (keptWechatTags >= 1) return '';
+      keptWechatTags++;
+      return full;
+    });
+
+    // T-02: [bot:...] & [[sticker:...]] channel & turn gating (<=1 on allowed casual chat, 0 elsewhere)
+    if (!isCasualChat || (channel !== 'local' && channel !== 'wechat')) {
+      s = s.replace(BOT_EMOTE_RE, '').replace(BOT_STICKER_RE, '');
+    } else if (channel === 'local') {
+      s = s.replace(BOT_STICKER_RE, '').replace(BOT_EMOTE_RE, full => {
+        if (keptEmote >= 1) return '';
+        keptEmote++;
+        return full;
+      });
+    } else if (channel === 'wechat') {
+      s = s.replace(BOT_EMOTE_RE, '').replace(BOT_STICKER_RE, full => {
+        if (keptSticker >= 1) return '';
+        keptSticker++;
+        return full;
+      });
+    }
+
+    return s
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/[ \t]+([，。；：！？,.;:!?])/g, '$1')
+      .replace(/[ \t]+\n/g, '\n');
+  });
+
+  out = out.trim();
+  return out;
+}
+
+const UNBACKED_PROMISE_RE = /(?:已经?|正在|这就|马上|立刻)(?:帮你|替你|为你)?(?:派发|下发|安排|交给|转给|拉起)(?:了)?(?:后台|子\s*AI|Worker)|(?:后台|任务)(?:已经?|正在)(?:下发|派发|启动|执行|排查|跑起来)/;
+
+/**
+ * Deterministic detector (T-08) for hallucinated background-work promises when
+ * Router produced a reply without invoking any work-dispatch or plugin tool.
+ */
+export function detectUnbackedWorkPromise(text: string): { matched: boolean; phrase?: string } {
+  if (!text) return { matched: false };
+  const m = UNBACKED_PROMISE_RE.exec(text);
+  return m ? { matched: true, phrase: m[0] } : { matched: false };
+}

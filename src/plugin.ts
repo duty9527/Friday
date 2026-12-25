@@ -290,6 +290,9 @@ function loadCachedPluginManifest(
           defaultArgs: item.defaultArgs && typeof item.defaultArgs === 'object' && !Array.isArray(item.defaultArgs)
             ? item.defaultArgs as Record<string, unknown>
             : undefined,
+          ...(typeof item.slow === 'boolean' ? { slow: item.slow } : {}),
+          ...(typeof item.mutating === 'boolean' ? { mutating: item.mutating } : {}),
+          ...(typeof item.defaultAck === 'string' && item.defaultAck.trim() ? { defaultAck: item.defaultAck.trim() } : {}),
         }))
     : actions.map(actionName => ({ name: actionName, defaultArgs: {} }));
 

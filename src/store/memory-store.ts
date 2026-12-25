@@ -78,6 +78,47 @@ const MAX_AUTO_PEERS_PER_SAVE = 4;
 const MAX_EMBEDDING_CACHE_SIZE = 4096;
 const MEMORY_SELECT_COLS = 'body, access_count, last_accessed_at, last_reinforced_at, importance, pinned';
 
+const MEMORY_NOISE_TOPIC_PREFIX_RE = /^(?:auto-consolidated|任务经验|阶段沉淀|梦境|做梦|Dream)\s*[·:：-]\s*/i;
+const MEMORY_BANNED_TAGS_ALL = /^(?:auto-summary|dream|dreaming|梦境|做梦)$/i;
+const MEMORY_BANNED_TAGS_AUTO = /^(?:auto-consolidated|auto-summary|dream|dreaming|梦境|做梦)$/i;
+
+function redactInlineMemorySecrets(text: string): string {
+  return text
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})\b/g, '[redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}/gi, 'Bearer [redacted]')
+    .replace(/\bbot\d+:[A-Za-z0-9_-]{12,}/g, 'bot[redacted]')
+    .replace(/(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|password|passwd|cookie|secret)\s*[:=]\s*)(["']?)[^\s"',;]{6,}\2/gi, '$1[redacted]');
+}
+
+/**
+ * Unified Memory Store write sanitization gate (T-12):
+ * Redacts raw credentials on ALL writes and strips noisy prefixes/tags on automated & Router writes
+ * (while preserving legacy `auto-consolidated` manual/test seeds so NREM homeostasis tests stay intact).
+ */
+export function sanitizeMemoryWriteFields(input: {
+  topic: string;
+  content: string;
+  tags?: string[];
+  originKind?: MemoryCard['originKind'];
+}): { topic: string; content: string; tags: string[] } {
+  const isAutomatedOrRouter = Boolean(input.originKind && input.originKind !== 'manual' && input.originKind !== 'review');
+  let rawTopic = redactInlineMemorySecrets(String(publicData(input.topic.trim())));
+  if (isAutomatedOrRouter) {
+    rawTopic = rawTopic.replace(MEMORY_NOISE_TOPIC_PREFIX_RE, '').trim();
+  }
+  const topic = rawTopic.slice(0, 160);
+  const content = redactInlineMemorySecrets(String(publicData(input.content.trim()))).slice(0, 8192);
+  const tagBanRe = isAutomatedOrRouter ? MEMORY_BANNED_TAGS_AUTO : MEMORY_BANNED_TAGS_ALL;
+  const tags = [
+    ...new Set(
+      (input.tags ?? [])
+        .map(tag => redactInlineMemorySecrets(String(publicData(tag.trim()))).slice(0, 64))
+        .filter(tag => Boolean(tag) && !tagBanRe.test(tag)),
+    ),
+  ].slice(0, 16);
+  return { topic, content, tags };
+}
+
 export function hasCwdConflict(cwdA?: string, cwdB?: string): boolean {
   const a = normalizeCwd(cwdA);
   const b = normalizeCwd(cwdB);
@@ -848,13 +889,15 @@ export class MemoryStore {
     if (merged) void this.backfillEmbeddings(merged).catch(() => {});
     return result;
   }
+
   saveMemory(input: SaveMemoryInput): MemoryCard {
-    const topic = String(publicData(input.topic.trim())).slice(0, 160);
-    const content = String(publicData(input.content.trim())).slice(0, 8192);
+    const { topic, content, tags } = sanitizeMemoryWriteFields({
+      topic: input.topic,
+      content: input.content,
+      tags: input.tags,
+      originKind: input.originKind,
+    });
     if (!topic || !content) throw new Error('Memory topic and content must be non-empty');
-    const tags = [
-      ...new Set((input.tags ?? []).map((tag) => String(publicData(tag.trim())).slice(0, 64)).filter(Boolean)),
-    ].slice(0, 16);
     const cwd = input.cwd?.trim() || undefined;
     const normCwd = normalizeCwd(cwd);
     let now = Date.now();
