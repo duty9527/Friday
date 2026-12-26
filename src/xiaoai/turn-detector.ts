@@ -183,6 +183,26 @@ export function extractWhisperLogMel8s(samples: Float32Array, sampleRate = TURN_
   const startOffset = totalLen - copyLen;
   if (copyLen > 0) {
     padded.set(src.length > totalLen ? src.subarray(src.length - totalLen) : src, startOffset);
+    // Pre-normalize low-gain far-field microphone audio (e.g. LX06 at -48 dBFS, rms ~ 0.0004-0.004)
+    // to standard speech level (~0.08 RMS) so `var + 1e-7` in zero-mean unit-variance normalization
+    // never suppresses speech toward silence (which biases smart-turn-v3 toward false complete=0.98).
+    let activeSumSq = 0;
+    let activePeak = 0;
+    for (let i = startOffset; i < totalLen; i++) {
+      const v = padded[i]!;
+      activeSumSq += v * v;
+      const av = v < 0 ? -v : v;
+      if (av > activePeak) activePeak = av;
+    }
+    const activeRms = Math.sqrt(activeSumSq / copyLen);
+    if (activeRms >= 2e-5 && activePeak > 1e-6) {
+      const targetGain = Math.min(0.08 / activeRms, 0.95 / activePeak);
+      if (Math.abs(targetGain - 1) > 1e-3) {
+        for (let i = startOffset; i < totalLen; i++) {
+          padded[i] = padded[i]! * targetGain;
+        }
+      }
+    }
   }
 
   // Zero-mean, unit-variance normalization across the 8s window (`do_normalize=True`)

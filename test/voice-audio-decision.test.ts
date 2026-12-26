@@ -1401,6 +1401,16 @@ test('extractWhisperLogMel8s produces valid [80, 800] features and XiaoaiTurnDet
   assert.ok(maxVal - minVal <= 2.05, `Whisper 8dB clamp implies <= 2.0 dynamic range, got ${maxVal - minVal}`);
   assert.ok(maxVal > minVal + 0.2, 'Tone should produce distinct frequency energy across mel bins');
 
+  // Low-gain far-field audio (-60 dBFS, rms ~ 0.0002) must produce the exact same normalized features as normal gain (0.2)
+  const lowGainTone = makeTone(0.0002, 16_000 * 1.2);
+  const featLowGain = extractWhisperLogMel8s(lowGainTone, 16_000);
+  let maxGainDiff = 0;
+  for (let i = 0; i < featShort.length; i++) {
+    const d = Math.abs(featShort[i]! - featLowGain[i]!);
+    if (d > maxGainDiff) maxGainDiff = d;
+  }
+  assert.ok(maxGainDiff < 1e-3, `Expected low-gain pre-normalization invariance, got maxDiff=${maxGainDiff}`);
+
   // >8s audio and non-16kHz audio should both work cleanly without throwing
   const longTone = makeTone(0.15, 16_000 * 10);
   const featLong = extractWhisperLogMel8s(longTone, 16_000);
@@ -1447,7 +1457,7 @@ test('XiaoaiKwsMonitor local smart-turn-v3 adapts between quiet room and active 
     idleEnergyGate: false,
     cooldownMs: 20,
     endSilenceMs: 900,
-    localTurnProbeSilenceMs: 180,
+    localTurnProbeSilenceMs: 300,
     localTurnExtendSilenceMs: 1_850,
     turnDetector: {
       isEnabled: () => true,
@@ -1546,25 +1556,35 @@ test('XiaoaiKwsMonitor local smart-turn-v3 adapts between quiet room and active 
       }),
     );
 
-    // 1. Quiet room (TV off): prob=0.20 extends silence past 900ms, then prob=0.85 triggers early_end!
+    // 1. Quiet room (TV off): extend-only! prob=0.25 extends past 900/1150ms, while prob=0.95 NEVER cuts before 900/1150ms!
     assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
-    nextTurnProb = 0.20;
+    nextTurnProb = 0.25;
     streamOut.write(owner200ms8ch);
     streamOut.write(owner200ms8ch);
     streamOut.write(silence120ms8ch);
-    streamOut.write(silence120ms8ch); // 240ms silence >= 180ms -> local turn probe fires -> extend to 1850ms
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 360ms silence >= 300ms -> local turn probe fires -> extend to 1850ms
     await until(() => turnProbes.length === 1);
     await delay(25);
-    // Feed 840ms more silence (total 1080ms > 900ms): MUST STILL BE CAPTURING in quiet mode!
+    // Feed 840ms more silence (total 1200ms > 1150ms): MUST STILL BE CAPTURING in quiet mode!
     for (let i = 0; i < 7; i++) streamOut.write(silence120ms8ch);
     await delay(25);
     assert.equal(utterances.length, 0);
 
-    // Owner finishes speaking -> prob=0.85 -> early_end at 240ms silence!
-    nextTurnProb = 0.85;
+    // Owner finishes speaking -> prob=0.95 -> quiet mode MUST NOT early_end at 600ms, only completes after >= 1150ms!
+    nextTurnProb = 0.95;
     streamOut.write(owner200ms8ch);
     streamOut.write(silence120ms8ch);
     streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 360ms -> probe fires with prob=0.95 -> action=default (no early_end!)
+    await until(() => turnProbes.length === 2);
+    await delay(25);
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 600ms silence (< 900ms): MUST STILL BE CAPTURING!
+    await delay(25);
+    assert.equal(utterances.length, 0);
+    // Feed 600ms more silence (total 1200ms >= 1150ms short-utterance baseline) -> completes cleanly!
+    for (let i = 0; i < 5; i++) streamOut.write(silence120ms8ch);
     await until(() => utterances.length === 1);
     assert.equal(utterances[0], '帮我查一下明天天气');
 
@@ -1581,22 +1601,38 @@ test('XiaoaiKwsMonitor local smart-turn-v3 adapts between quiet room and active 
       await delay(40);
     }
 
-    // 3. TV mode active: owner speaks with simultaneous TV -> prob=0.20 must NOT extend (cuts at 750ms)
+    // 3. TV mode active: owner speaks with simultaneous TV -> prob=0.25 must NOT extend (cuts at 750ms)
     //    AND proactive TV spatial null runs to clean TV out of owner capture!
     verifyScoreMode = 'owner_pass';
-    nextTurnProb = 0.20;
-    const prevProbes = turnProbes.length;
+    nextTurnProb = 0.25;
+    let prevProbes = turnProbes.length;
     assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
     streamOut.write(mix200ms8ch);
     streamOut.write(mix200ms8ch);
     streamOut.write(silence120ms8ch);
-    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 240ms >= 200ms TV trigger
     await until(() => turnProbes.length > prevProbes);
     await delay(25);
     // Feed 600ms more silence (total 840ms >= 750ms TV compact cutoff, < 900ms quiet cutoff): MUST cut cleanly!
     for (let i = 0; i < 5; i++) streamOut.write(silence120ms8ch);
     await until(() => utterances.length === 2);
     assert.equal(proactiveNullSeen, true, 'Expected proactive TV spatial nulling to boost owner signal');
+
+    // 4. TV mode active with high-confidence prob=0.85 -> early_end cuts at 550ms floor (not 240ms, faster than 750ms)
+    await delay(30);
+    nextTurnProb = 0.85;
+    prevProbes = turnProbes.length;
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
+    streamOut.write(mix200ms8ch);
+    streamOut.write(mix200ms8ch);
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 240ms silence -> probe fires prob=0.85 -> sets tvEarlyMs=550ms (must NOT cut yet!)
+    await until(() => turnProbes.length > prevProbes);
+    await delay(25);
+    assert.equal(utterances.length, 2);
+    // Feed 360ms more silence (total 600ms >= 550ms tvEarlyMs, < 750ms TV compact cutoff) -> finishes cleanly!
+    for (let i = 0; i < 3; i++) streamOut.write(silence120ms8ch);
+    await until(() => utterances.length === 3);
   } finally {
     monitor.close();
     await rm(home, { recursive: true, force: true });

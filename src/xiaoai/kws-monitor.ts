@@ -166,7 +166,7 @@ const DEFAULT_FOLLOWUP_WAIT_SPEECH_MS = 8_000;
 export const DEFAULT_END_SILENCE_MS = 900;
 export const DEFAULT_SHORT_UTTERANCE_END_SILENCE_MS = 1_150;
 export const SHORT_UTTERANCE_SPEECH_MS = 1_800;
-const DEFAULT_MAX_UTTERANCE_MS = 10_000;
+const DEFAULT_MAX_UTTERANCE_MS = 15_000;
 const DEFAULT_PRE_ROLL_MS = 240;
 const DEFAULT_SPEECH_RMS_THRESHOLD = 0.008;
 const MULTI_COALESCE_SAMPLES = 640;
@@ -1199,7 +1199,7 @@ export class XiaoaiKwsMonitor {
     this.enableCloudEndpointProbe = options.enableCloudEndpointProbe ?? false;
     this.endpointProbeSilenceMs = options.endpointProbeSilenceMs ?? DEFAULT_ENDPOINT_PROBE_SILENCE_MS;
     this.endpointExtendSilenceMs = options.endpointExtendSilenceMs ?? DEFAULT_ENDPOINT_EXTEND_SILENCE_MS;
-    this.localTurnProbeSilenceMs = options.localTurnProbeSilenceMs ?? 180;
+    this.localTurnProbeSilenceMs = options.localTurnProbeSilenceMs ?? 300;
     this.localTurnExtendSilenceMs = options.localTurnExtendSilenceMs ?? 1_850;
     this.maxUtteranceMs = options.maxUtteranceMs ?? DEFAULT_MAX_UTTERANCE_MS;
     this.speechRmsThreshold = options.speechRmsThreshold ?? DEFAULT_SPEECH_RMS_THRESHOLD;
@@ -4331,7 +4331,22 @@ export class XiaoaiKwsMonitor {
       && worker.currentEndSilenceMs > 350
       && activeSpeechSamples >= msToSamples(250);
 
-    if (canProbeTurn && localTurnReady && worker.silenceSamples >= msToSamples(this.localTurnProbeSilenceMs)) {
+    let baseEndSilenceMs: number;
+    if (worker.currentEndSilenceMs < DEFAULT_END_SILENCE_MS || preferFastLocal) {
+      baseEndSilenceMs = worker.currentEndSilenceMs;
+    } else if (hasActiveInterference) {
+      // TV interference active: keep silence window compact so TV dialogue cannot hijack the tail.
+      baseEndSilenceMs = Math.min(worker.currentEndSilenceMs, 750);
+    } else if (activeSpeechSamples < msToSamples(SHORT_UTTERANCE_SPEECH_MS)) {
+      baseEndSilenceMs = Math.max(worker.currentEndSilenceMs, DEFAULT_SHORT_UTTERANCE_END_SILENCE_MS);
+    } else {
+      baseEndSilenceMs = worker.currentEndSilenceMs;
+    }
+
+    const localTurnTriggerMs = hasActiveInterference
+      ? Math.min(this.localTurnProbeSilenceMs, 200)
+      : this.localTurnProbeSilenceMs;
+    if (canProbeTurn && localTurnReady && worker.silenceSamples >= msToSamples(localTurnTriggerMs)) {
       worker.endpointProbeInFlight = true;
       worker.endpointProbedThisPause = true;
       worker.endpointProbesUsed++;
@@ -4366,7 +4381,15 @@ export class XiaoaiKwsMonitor {
           }
         }
       }
-      void this.runLocalTurnEndpointProbe(worker, spotter, checkEpoch, pauseEpoch, probeAudio, hasActiveInterference);
+      void this.runLocalTurnEndpointProbe(
+        worker,
+        spotter,
+        checkEpoch,
+        pauseEpoch,
+        probeAudio,
+        hasActiveInterference,
+        baseEndSilenceMs,
+      );
     } else if (
       canProbeTurn
       && this.enableCloudEndpointProbe
@@ -4395,22 +4418,13 @@ export class XiaoaiKwsMonitor {
       );
     }
 
-    let baseEndSilenceMs: number;
-    if (worker.currentEndSilenceMs < DEFAULT_END_SILENCE_MS || preferFastLocal) {
-      baseEndSilenceMs = worker.currentEndSilenceMs;
-    } else if (hasActiveInterference) {
-      // TV interference active: keep silence window compact so TV dialogue cannot hijack the tail.
-      baseEndSilenceMs = Math.min(worker.currentEndSilenceMs, 750);
-    } else if (activeSpeechSamples < msToSamples(SHORT_UTTERANCE_SPEECH_MS)) {
-      baseEndSilenceMs = Math.max(worker.currentEndSilenceMs, DEFAULT_SHORT_UTTERANCE_END_SILENCE_MS);
-    } else {
-      baseEndSilenceMs = worker.currentEndSilenceMs;
-    }
     const resolvedEndSilenceMs = worker.dynamicEndSilenceMs ?? baseEndSilenceMs;
     const effectiveEndSilenceMs = worker.endpointProbeInFlight
       ? Math.max(
           resolvedEndSilenceMs,
-          localTurnReady ? (hasActiveInterference ? 750 : this.localTurnProbeSilenceMs + 600) : this.endpointProbeSilenceMs + 700,
+          localTurnReady
+            ? (hasActiveInterference ? 750 : localTurnTriggerMs + 680)
+            : this.endpointProbeSilenceMs + 700,
         )
       : resolvedEndSilenceMs;
 
@@ -4429,6 +4443,7 @@ export class XiaoaiKwsMonitor {
     pauseEpoch: number,
     probeAudio: Float32Array,
     hasActiveInterference: boolean,
+    baseEndSilenceMs: number,
   ): Promise<void> {
     const detector = this.turnDetector;
     if (!detector?.isEnabled()) {
@@ -4449,22 +4464,33 @@ export class XiaoaiKwsMonitor {
       if (res.source !== 'smart-turn-v3') {
         return;
       }
-      const completeThreshold = hasActiveInterference ? 0.68 : 0.65;
       let action: 'early_end' | 'extend' | 'default' = 'default';
-      if (res.probability >= completeThreshold) {
-        action = 'early_end';
-      } else if (!hasActiveInterference && res.probability <= 0.35) {
+      if (hasActiveInterference) {
+        // TV mode: never extend into TV dialogue; allow high-confidence early cut with >= 550ms silence floor.
+        if (res.probability >= 0.80) {
+          action = 'early_end';
+        }
+      } else if (res.probability <= 0.40) {
+        // Quiet mode: extend-only (never prematurely chop multi-clause long commands before 900/1150ms).
         action = 'extend';
       }
       console.log(
         `[xiaoai-turn] ${worker.channel.id}/${worker.target.id}: prob=${res.probability.toFixed(2)} ms=${res.latencyMs} tv=${hasActiveInterference ? 1 : 0} action=${action}`,
       );
       if (action === 'early_end') {
-        this.finishCaptureAndTranscribe(worker, spotter, false);
+        const tvEarlyMs = Math.min(baseEndSilenceMs, 550);
+        worker.dynamicEndSilenceMs = tvEarlyMs;
+        if (worker.silenceSamples >= msToSamples(tvEarlyMs)) {
+          this.finishCaptureAndTranscribe(worker, spotter, false);
+        }
         return;
       }
       if (action === 'extend') {
-        worker.dynamicEndSilenceMs = Math.max(worker.currentEndSilenceMs, this.localTurnExtendSilenceMs);
+        worker.dynamicEndSilenceMs = Math.max(baseEndSilenceMs, this.localTurnExtendSilenceMs);
+        return;
+      }
+      if (worker.silenceSamples >= msToSamples(baseEndSilenceMs)) {
+        this.finishCaptureAndTranscribe(worker, spotter, false);
       }
     } catch (error) {
       this.options.onError?.(worker.channel.id, error);
