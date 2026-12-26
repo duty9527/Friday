@@ -997,6 +997,38 @@ function applyPresetNames(cameraId, presets, names) {
 }
 
 /**
+ * Read `.recorder-status.json` while preserving non-ENOENT filesystem I/O errors
+ * (e.g. EIO when a USB disk disconnects while the mountpoint dentry stays cached).
+ * @param {string} storageDir
+ * @param {(p: string, enc: BufferEncoding) => string} [readFileFn]
+ * @returns {{ status: Record<string, any> | null; ioError: { code: string; message: string; path: string } | null }}
+ */
+function readRecorderStatusWithDiagnostics(storageDir, readFileFn = readFileSync) {
+  const statusPath = join(storageDir, '.recorder-status.json');
+  try {
+    const raw = readFileFn(statusPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      status: parsed && typeof parsed === 'object' ? parsed : null,
+      ioError: null,
+    };
+  } catch (err) {
+    const e = /** @type {NodeJS.ErrnoException | null} */ (err && typeof err === 'object' ? err : null);
+    if (e?.code === 'ENOENT' || err instanceof SyntaxError) {
+      return { status: null, ioError: null };
+    }
+    return {
+      status: null,
+      ioError: {
+        code: typeof e?.code === 'string' && e.code ? e.code : 'IO_ERROR',
+        message: typeof e?.message === 'string' && e.message.trim() ? e.message.trim() : String(err),
+        path: statusPath,
+      },
+    };
+  }
+}
+
+/**
  * Execute a camera plugin action (Friday in-process entrypoint).
  * @param {string} action
  * @param {Record<string, unknown>} [args]
@@ -1119,9 +1151,9 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           writeConfig(paths.configPath, configToPersistable(current));
           return current;
         });
-        const overview = getStorageOverview(updated.storageDir, { nowMs, statfsFn: deps.statfsFn });
-        const recorderStatus = readJsonSafe(join(updated.storageDir, '.recorder-status.json'), null);
-        const health = evaluateCameraStorageHealth({ config: updated, overview, recorderStatus, nowMs });
+        const overview = getStorageOverview(updated.storageDir, { nowMs, statfsFn: deps.statfsFn, readdirFn: deps.readdirFn });
+        const { status: recorderStatus, ioError: recorderStatusError } = readRecorderStatusWithDiagnostics(updated.storageDir, deps.readFileFn);
+        const health = evaluateCameraStorageHealth({ config: updated, overview, recorderStatus, recorderStatusError, nowMs });
         const state = loadStorageAlertState(paths.pluginDataDir);
         const channelLabel = updated.storageAlert.deliveryChannel === 'telegram_only'
           ? '仅 Telegram 私聊'
@@ -1141,9 +1173,9 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         );
       }
 
-      const overview = getStorageOverview(cfg.storageDir, { nowMs, statfsFn: deps.statfsFn });
-      const recorderStatus = readJsonSafe(join(cfg.storageDir, '.recorder-status.json'), null);
-      const health = evaluateCameraStorageHealth({ config: cfg, overview, recorderStatus, nowMs });
+      const overview = getStorageOverview(cfg.storageDir, { nowMs, statfsFn: deps.statfsFn, readdirFn: deps.readdirFn });
+      const { status: recorderStatus, ioError: recorderStatusError } = readRecorderStatusWithDiagnostics(cfg.storageDir, deps.readFileFn);
+      const health = evaluateCameraStorageHealth({ config: cfg, overview, recorderStatus, recorderStatusError, nowMs });
       const prevState = loadStorageAlertState(paths.pluginDataDir);
 
       if (op === 'check') {
@@ -1197,10 +1229,10 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
 
     if (action === 'dashboard' || action === 'status') {
       const secret = ensureStreamSecretSync(paths.pluginDataDir);
-      const overview = getStorageOverview(cfg.storageDir, { nowMs, statfsFn: deps.statfsFn });
+      const overview = getStorageOverview(cfg.storageDir, { nowMs, statfsFn: deps.statfsFn, readdirFn: deps.readdirFn });
       const go2rtc = await probeGo2rtc(cfg.go2rtcUrl, fetchFn);
-      const recorderStatus = readJsonSafe(join(cfg.storageDir, '.recorder-status.json'), null);
-      const storageHealth = evaluateCameraStorageHealth({ config: cfg, overview, recorderStatus, nowMs });
+      const { status: recorderStatus, ioError: recorderStatusError } = readRecorderStatusWithDiagnostics(cfg.storageDir, deps.readFileFn);
+      const storageHealth = evaluateCameraStorageHealth({ config: cfg, overview, recorderStatus, recorderStatusError, nowMs });
       const storageAlertState = loadStorageAlertState(paths.pluginDataDir);
 
       const selectedCam = cfg.cameras.length > 0 ? pickCamera(cfg, args) : null;
@@ -1225,6 +1257,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
             emptyBytes: 0,
             unclassifiedBytes: 0,
             markedBytes: 0,
+            ioError: null,
           };
 
       let onvifInfo = null;

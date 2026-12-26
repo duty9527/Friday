@@ -37,7 +37,7 @@
     {
       "name": "dashboard",
       "label": "监控看板与录像概览",
-      "description": "读取脱敏配置、go2rtc 与录像守护进程状态、/mnt/data 录像占用配额、签名实时流/抓拍 URL 及近期录像分片；传 live=true 额外查询摄像头 ONVIF 设备信息与预置位。",
+      "description": "读取脱敏配置、go2rtc 与录像守护进程状态、录像存储目录占用配额、签名实时流/抓拍 URL 及近期录像分片；传 live=true 额外查询摄像头 ONVIF 设备信息与预置位。",
       "defaultArgs": {
         "live": false
       }

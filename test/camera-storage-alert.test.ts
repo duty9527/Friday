@@ -10,6 +10,7 @@ import {
   evaluateCameraStorageHealth,
   evaluateStorageAlertTransition,
   emptyStorageAlertState,
+  formatStorageAlertMessage,
   normalizeStorageAlertConfig,
 } from '../plugins/camera/storage-alert.mjs';
 import { CameraStorageWatchdog } from '../src/orchestrator/camera-storage-watchdog.js';
@@ -419,4 +420,139 @@ test('camera plugin storage-alert action and CameraStorageWatchdog honor configu
     store.close();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('storage alert reports disk I/O disconnect accurately without misleading /mnt/data or recorder_offline noise', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'friday-cam-alert-eio-'));
+  const storageDir = join(home, 'mnt-camera', 'friday');
+  mkdirSync(storageDir, { recursive: true });
+  const pluginDir = join(home, 'plugins', 'camera');
+  mkdirSync(pluginDir, { recursive: true });
+  const nowMs = Date.UTC(2026, 11, 27, 2, 10, 0);
+
+  try {
+    writeFileSync(
+      join(pluginDir, 'config.json'),
+      JSON.stringify({
+        storageDir,
+        preserveRecordings: false,
+        maxStorageGb: 3193,
+        minFreeGb: 15,
+        cameras: [{ id: 'living-room', name: '客厅摄像头', host: '192.168.31.56', enabled: true, record: true }],
+      }),
+    );
+
+    const makeEio = (p: string) => {
+      const err = new Error(`EIO: i/o error, open '${p}'`) as NodeJS.ErrnoException;
+      err.code = 'EIO';
+      return err;
+    };
+
+    // Simulate Linux cached dentry on disconnected USB disk: statfs still returns cached 3115 GB,
+    // while reading .recorder-status.json throws EIO.
+    const res = await runCameraAction('storage-alert', { op: 'check', dryRun: true }, {
+      homeDir: home,
+      pluginDataDir: pluginDir,
+      nowFn: () => nowMs,
+      statfsFn: () => ({ bavail: 3115 * GIB, bsize: 1, blocks: 3200 * GIB }),
+      readFileFn: (p: string) => {
+        throw makeEio(p);
+      },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.notify, true);
+    assert.equal(res.data.storageAlert.health.level, 'critical');
+    assert.deepEqual(
+      res.data.storageAlert.health.issues.map((i: { code: string }) => i.code),
+      ['storage_io_error'],
+    );
+    const msg = res.message ?? '';
+    assert.match(res.title ?? '', /硬盘读写异常/);
+    assert.match(msg, /磁盘读写错误（EIO）/);
+    assert.match(msg, /外接硬盘可能已掉线/);
+    assert.match(msg, /磁盘余量与录像统计暂不可信/);
+    assert.ok(msg.includes(storageDir));
+    assert.doesNotMatch(msg, /\/mnt\/data/);
+    assert.doesNotMatch(msg, /录像总计 0\.0 GB/);
+    assert.doesNotMatch(msg, /释放 .* 空间/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('storage alert reports missing/unmounted storageDir without misreporting root disk low space', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'friday-cam-alert-unmount-'));
+  const mountRoot = join(home, 'mnt-camera');
+  mkdirSync(mountRoot, { recursive: true });
+  const missingStorageDir = join(mountRoot, 'friday'); // absent when disk is unmounted
+  const pluginDir = join(home, 'plugins', 'camera');
+  mkdirSync(pluginDir, { recursive: true });
+  const nowMs = Date.UTC(2026, 11, 27, 2, 18, 42);
+
+  try {
+    writeFileSync(
+      join(pluginDir, 'config.json'),
+      JSON.stringify({
+        storageDir: missingStorageDir,
+        preserveRecordings: false,
+        maxStorageGb: 3193,
+        minFreeGb: 15,
+        cameras: [{ id: 'living-room', name: '客厅摄像头', host: '192.168.31.56', enabled: true, record: true }],
+      }),
+    );
+
+    // Even when parent rootfs only has 14.7 GB free (< 15 GB minFreeGb), report storage_dir_missing, not disk_free_critical.
+    const res = await runCameraAction('storage-alert', { op: 'check', dryRun: true }, {
+      homeDir: home,
+      pluginDataDir: pluginDir,
+      nowFn: () => nowMs,
+      statfsFn: () => ({ bavail: 14.7 * GIB, bsize: 1, blocks: 58 * GIB }),
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.notify, true);
+    assert.deepEqual(
+      res.data.storageAlert.health.issues.map((i: { code: string }) => i.code),
+      ['storage_dir_missing'],
+    );
+    const msg = res.message ?? '';
+    assert.match(res.title ?? '', /未挂载或不可访问/);
+    assert.match(msg, /未挂载/);
+    assert.ok(msg.includes(missingStorageDir));
+    assert.doesNotMatch(msg, /\/mnt\/data/);
+    assert.doesNotMatch(msg, /14\.7 GB/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('formatStorageAlertMessage distinguishes recorder-only outage from disk space shortage and uses actual storageDir', () => {
+  const nowMs = Date.UTC(2026, 11, 27, 3, 0, 0);
+  const cfg = makeBaseConfig({ storageDir: '/mnt/camera/friday', maxStorageGb: 3193, minFreeGb: 15 });
+
+  // Pure recorder offline with healthy disk
+  const recorderOnly = evaluateCameraStorageHealth({
+    config: cfg,
+    overview: makeBaseOverview({ fsFreeBytes: 3100 * GIB, fsTotalBytes: 3200 * GIB }),
+    recorderStatus: null,
+    nowMs,
+  });
+  const recFormatted = formatStorageAlertMessage(recorderOnly, 'alert');
+  assert.match(recFormatted.title, /录制服务异常/);
+  assert.match(recFormatted.message, /录像服务异常/);
+  assert.match(recFormatted.message, /systemctl --user status friday-cam-recorder/);
+  assert.doesNotMatch(recFormatted.message, /释放 .* 空间/);
+  assert.doesNotMatch(recFormatted.message, /\/mnt\/data/);
+
+  // Real low disk space -> references actual storageDir instead of hardcoded /mnt/data
+  const lowDisk = evaluateCameraStorageHealth({
+    config: cfg,
+    overview: makeBaseOverview({ fsFreeBytes: 15.5 * GIB, fsTotalBytes: 3200 * GIB }),
+    recorderStatus: makeHealthyRecorder(nowMs, { storagePaused: true }),
+    nowMs,
+  });
+  const spaceFormatted = formatStorageAlertMessage(lowDisk, 'alert');
+  assert.match(spaceFormatted.message, /\/mnt\/camera\/friday/);
+  assert.doesNotMatch(spaceFormatted.message, /\/mnt\/data/);
 });

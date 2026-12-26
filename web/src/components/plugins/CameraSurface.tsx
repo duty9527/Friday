@@ -2326,7 +2326,11 @@ export default function CameraSurface() {
             <div className="min-w-0 space-y-0.5">
               <div className="font-medium">
                 {data.storageAlert.health.level === 'critical'
-                  ? '摄像头存储严重告警（已接近不可用，可能漏录画面）'
+                  ? (data.storageAlert.health.issues.some(i => i.code === 'storage_io_error' || i.code === 'storage_dir_missing' || i.code === 'fs_unreadable')
+                      ? '摄像头录像磁盘异常（硬盘可能已掉线或未挂载，当前无法录像）'
+                      : data.storageAlert.health.issues.every(i => i.code === 'recorder_offline' || i.code === 'recorder_stale' || i.code.startsWith('camera_worker_inactive:'))
+                        ? '摄像头录制服务异常（当前可能正在漏录画面）'
+                        : '摄像头存储严重告警（已接近不可用，可能漏录画面）')
                   : '摄像头存储空间预警'}
               </div>
               <ul className="list-disc pl-4 space-y-0.5">

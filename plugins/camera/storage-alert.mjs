@@ -39,9 +39,20 @@ export const STORAGE_ALERT_STATE_FILENAME = 'storage-alert-state.json';
 
 /**
  * @typedef {{
+ *   code: string;
+ *   message?: string;
+ *   path?: string;
+ * }} StorageIoError
+ */
+
+/**
+ * @typedef {{
  *   level: StorageAlertLevel;
  *   issues: StorageAlertIssue[];
  *   metrics: {
+ *     storageDir: string;
+ *     storageIoError: { code: string; path: string } | null;
+ *     storageDirMissing: boolean;
  *     fsFreeBytes: number | null;
  *     fsTotalBytes: number | null;
  *     fsFreeGb: number | null;
@@ -242,6 +253,8 @@ function fmtGb(bytes) {
  *     savedCount?: number;
  *     fsFreeBytes: number | null;
  *     fsTotalBytes: number | null;
+ *     ioError?: StorageIoError | null;
+ *     storageDirMissing?: boolean;
  *   };
  *   recorderStatus: {
  *     running?: boolean;
@@ -249,6 +262,7 @@ function fmtGb(bytes) {
  *     updatedAt?: number;
  *     cameras?: Record<string, { active?: boolean; lastError?: string | null }>;
  *   } | null;
+ *   recorderStatusError?: StorageIoError | null;
  *   nowMs?: number;
  * }} input
  * @returns {CameraStorageHealth}
@@ -259,6 +273,15 @@ export function evaluateCameraStorageHealth(input) {
   const alertCfg = normalizeStorageAlertConfig(cfg.storageAlert);
   const ov = input.overview;
   const rec = input.recorderStatus && typeof input.recorderStatus === 'object' ? input.recorderStatus : null;
+  const rawIoError = ov.ioError ?? input.recorderStatusError ?? null;
+  const storageIoError = rawIoError && typeof rawIoError === 'object'
+    ? {
+        code: typeof rawIoError.code === 'string' && rawIoError.code.trim() ? rawIoError.code.trim() : 'EIO',
+        path: typeof rawIoError.path === 'string' && rawIoError.path.trim() ? rawIoError.path.trim() : cfg.storageDir,
+      }
+    : null;
+  const storageDirMissing = ov.storageDirMissing === true;
+  const storageUnavailable = Boolean(storageIoError || storageDirMissing);
 
   const fsFreeBytes = typeof ov.fsFreeBytes === 'number' && Number.isFinite(ov.fsFreeBytes) ? ov.fsFreeBytes : null;
   const fsTotalBytes = typeof ov.fsTotalBytes === 'number' && Number.isFinite(ov.fsTotalBytes) ? ov.fsTotalBytes : null;
@@ -282,7 +305,7 @@ export function evaluateCameraStorageHealth(input) {
   const storagePaused = rec?.storagePaused === true;
   const recorderUpdatedAt = typeof rec?.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : null;
   const recorderAgeSec = recorderUpdatedAt !== null ? Math.max(0, Math.round((nowMs - recorderUpdatedAt) / 1000)) : null;
-  const recorderRunning = rec
+  const recorderRunning = !storageUnavailable && rec
     ? (rec.running === true && recorderAgeSec !== null && recorderAgeSec <= alertCfg.recorderStaleSeconds)
     : false;
 
@@ -291,8 +314,20 @@ export function evaluateCameraStorageHealth(input) {
   /** @type {string[]} */
   const inactiveCameras = [];
 
-  // 1. Volume accessibility & physical disk free space
-  if (fsFreeBytes === null) {
+  // 1. Volume accessibility, I/O errors & physical disk free space
+  if (storageIoError) {
+    issues.push({
+      code: 'storage_io_error',
+      severity: 'critical',
+      summary: `录像目录 ${cfg.storageDir} 发生磁盘读写错误（${storageIoError.code}），外接硬盘可能已掉线、断开或文件系统异常，当前无法持续录像`,
+    });
+  } else if (storageDirMissing) {
+    issues.push({
+      code: 'storage_dir_missing',
+      severity: 'critical',
+      summary: `录像目录 ${cfg.storageDir} 不存在（录像磁盘可能已卸载或未挂载），当前无法持续录像`,
+    });
+  } else if (fsFreeBytes === null) {
     issues.push({
       code: 'fs_unreadable',
       severity: 'critical',
@@ -316,7 +351,8 @@ export function evaluateCameraStorageHealth(input) {
   }
 
   // 2. Recorder pause, daemon liveness, and per-camera recording workers
-  if (recordingCams.length > 0) {
+  // Skip ambiguous recorder_offline when underlying storage itself is offline/unmounted.
+  if (recordingCams.length > 0 && !storageUnavailable) {
     if (storagePaused) {
       issues.push({
         code: 'recording_paused',
@@ -358,35 +394,37 @@ export function evaluateCameraStorageHealth(input) {
     Math.min(alertCfg.minRollingBufferWarnGb, Number((maxStorageGb * 0.25).toFixed(2))),
   );
   const protectedDetail = `已标记 ${markedCount} 片 (${fmtGb(markedBytes)}) + 收藏 ${savedCount} 片 (${fmtGb(savedBytes)})`;
-  if (!cfg.preserveRecordings) {
-    if (protectedPct >= alertCfg.protectedQuotaCriticalPct || rollingHeadroomGb <= effectiveCritRollingGb) {
-      issues.push({
-        code: 'protected_buffer_critical',
-        severity: 'critical',
-        summary: `受保护录像已占 ${protectedGb.toFixed(1)}/${maxStorageGb} GB（${protectedPct}%，${protectedDetail}），剩余可循环缓冲仅 ${rollingHeadroomGb.toFixed(1)} GB，新未标记片段将极快被顶掉`,
-      });
-    } else if (protectedPct >= alertCfg.protectedQuotaWarnPct || rollingHeadroomGb <= effectiveWarnRollingGb) {
-      issues.push({
-        code: 'protected_buffer_warn',
-        severity: 'warn',
-        summary: `受保护录像占比较高：${protectedGb.toFixed(1)}/${maxStorageGb} GB（${protectedPct}%，${protectedDetail}），可循环缓冲剩 ${rollingHeadroomGb.toFixed(1)} GB`,
-      });
-    }
-  } else if (fsTotalBytes && fsTotalBytes > 0) {
-    const usableDiskBytes = Math.max(0, fsTotalBytes - minFreeGb * GIB);
-    const protectedDiskPct = usableDiskBytes > 0 ? Number(((protectedBytes / usableDiskBytes) * 100).toFixed(1)) : 0;
-    if (protectedDiskPct >= alertCfg.protectedQuotaCriticalPct) {
-      issues.push({
-        code: 'protected_disk_critical',
-        severity: 'critical',
-        summary: `暂停自动清理模式下，受保护录像已占可用磁盘 ${protectedDiskPct}%（${fmtGb(protectedBytes)}，${protectedDetail}），即将无法继续录制`,
-      });
-    } else if (protectedDiskPct >= alertCfg.protectedQuotaWarnPct) {
-      issues.push({
-        code: 'protected_disk_warn',
-        severity: 'warn',
-        summary: `暂停自动清理模式下，受保护录像已占可用磁盘 ${protectedDiskPct}%（${fmtGb(protectedBytes)}，${protectedDetail}），建议及时清理或导出`,
-      });
+  if (!storageUnavailable) {
+    if (!cfg.preserveRecordings) {
+      if (protectedPct >= alertCfg.protectedQuotaCriticalPct || rollingHeadroomGb <= effectiveCritRollingGb) {
+        issues.push({
+          code: 'protected_buffer_critical',
+          severity: 'critical',
+          summary: `受保护录像已占 ${protectedGb.toFixed(1)}/${maxStorageGb} GB（${protectedPct}%，${protectedDetail}），剩余可循环缓冲仅 ${rollingHeadroomGb.toFixed(1)} GB，新未标记片段将极快被顶掉`,
+        });
+      } else if (protectedPct >= alertCfg.protectedQuotaWarnPct || rollingHeadroomGb <= effectiveWarnRollingGb) {
+        issues.push({
+          code: 'protected_buffer_warn',
+          severity: 'warn',
+          summary: `受保护录像占比较高：${protectedGb.toFixed(1)}/${maxStorageGb} GB（${protectedPct}%，${protectedDetail}），可循环缓冲剩 ${rollingHeadroomGb.toFixed(1)} GB`,
+        });
+      }
+    } else if (fsTotalBytes && fsTotalBytes > 0) {
+      const usableDiskBytes = Math.max(0, fsTotalBytes - minFreeGb * GIB);
+      const protectedDiskPct = usableDiskBytes > 0 ? Number(((protectedBytes / usableDiskBytes) * 100).toFixed(1)) : 0;
+      if (protectedDiskPct >= alertCfg.protectedQuotaCriticalPct) {
+        issues.push({
+          code: 'protected_disk_critical',
+          severity: 'critical',
+          summary: `暂停自动清理模式下，受保护录像已占可用磁盘 ${protectedDiskPct}%（${fmtGb(protectedBytes)}，${protectedDetail}），即将无法继续录制`,
+        });
+      } else if (protectedDiskPct >= alertCfg.protectedQuotaWarnPct) {
+        issues.push({
+          code: 'protected_disk_warn',
+          severity: 'warn',
+          summary: `暂停自动清理模式下，受保护录像已占可用磁盘 ${protectedDiskPct}%（${fmtGb(protectedBytes)}，${protectedDetail}），建议及时清理或导出`,
+        });
+      }
     }
   }
 
@@ -401,6 +439,9 @@ export function evaluateCameraStorageHealth(input) {
     level,
     issues,
     metrics: {
+      storageDir: cfg.storageDir,
+      storageIoError,
+      storageDirMissing,
       fsFreeBytes,
       fsTotalBytes,
       fsFreeGb,
@@ -429,15 +470,16 @@ export function evaluateCameraStorageHealth(input) {
 }
 
 /**
- * Format an actionable Chinese alert or recovery message for Telegram private delivery.
+ * Format an actionable Chinese alert or recovery message for IM delivery.
  * @param {CameraStorageHealth} health
  * @param {'alert' | 'escalated' | 'repeat' | 'recovery' | 'manual'} kind
  * @returns {{ title: string; message: string }}
  */
 export function formatStorageAlertMessage(health, kind) {
   const m = health.metrics;
+  const storageDir = m.storageDir || '/mnt/camera/friday';
   const freeStr = m.fsFreeGb !== null ? `${m.fsFreeGb.toFixed(1)} GB` : '不可读';
-  const snapshotLine = `当前快照：录像总计 ${m.totalGb.toFixed(1)} GB（配额 ${m.maxStorageGb} GB，${m.preserveRecordings ? '已暂停配额清理' : '自动循环清理'}）｜受保护 ${m.protectedGb.toFixed(1)} GB（${m.protectedPct}%，标记 ${m.markedCount} 片 + 收藏 ${m.savedCount} 片）｜磁盘余量 ${freeStr}（底线 ${m.minFreeGb} GB）`;
+  const defaultSnapshotLine = `当前快照：录像总计 ${m.totalGb.toFixed(1)} GB（配额 ${m.maxStorageGb} GB，${m.preserveRecordings ? '已暂停配额清理' : '自动循环清理'}）｜受保护 ${m.protectedGb.toFixed(1)} GB（${m.protectedPct}%，标记 ${m.markedCount} 片 + 收藏 ${m.savedCount} 片）｜磁盘余量 ${freeStr}（底线 ${m.minFreeGb} GB）`;
 
   if (kind === 'recovery' || (kind === 'manual' && health.level === 'ok')) {
     const title = kind === 'recovery' ? '摄像头存储状态已恢复' : '摄像头存储健康正常';
@@ -446,25 +488,66 @@ export function formatStorageAlertMessage(health, kind) {
       : '✅ 摄像头录像存储与录制状态正常。';
     return {
       title,
-      message: `${headline}\n${snapshotLine}`,
+      message: `${headline}\n${defaultSnapshotLine}`,
     };
   }
 
+  const issueCodes = new Set(health.issues.map(i => i.code));
+  const hasStorageIo = issueCodes.has('storage_io_error');
+  const hasStorageMount = issueCodes.has('storage_dir_missing') || issueCodes.has('fs_unreadable');
+  const hasStorageFault = hasStorageIo || hasStorageMount;
+  const hasSpacePressure = issueCodes.has('disk_free_critical')
+    || issueCodes.has('disk_free_warn')
+    || issueCodes.has('recording_paused')
+    || issueCodes.has('protected_buffer_critical')
+    || issueCodes.has('protected_buffer_warn')
+    || issueCodes.has('protected_disk_critical')
+    || issueCodes.has('protected_disk_warn');
+  const hasRecorderFault = issueCodes.has('recorder_offline')
+    || issueCodes.has('recorder_stale')
+    || [...issueCodes].some(c => c.startsWith('camera_worker_inactive:'));
+
   const isCrit = health.level === 'critical';
   const prefix = isCrit ? '🚨' : '⚠️';
-  const title = kind === 'escalated'
-    ? '摄像头存储告警升级（严重）'
-    : isCrit
-      ? '摄像头存储严重告警'
-      : '摄像头存储空间预警';
-  const headline = isCrit
-    ? `${prefix} 老板，196 摄像头录像存储已接近不可用（严重），请尽快处理避免漏录珍贵画面：`
-    : `${prefix} 老板，196 摄像头录像存储出现预警，建议提前清理或导出：`;
+
+  let title;
+  let headline;
+  let snapshotLine = defaultSnapshotLine;
+  let advice;
+
+  if (hasStorageFault) {
+    title = hasStorageIo
+      ? (kind === 'escalated' ? '摄像头录像硬盘读写异常升级（严重）' : '摄像头录像硬盘读写异常（严重）')
+      : (kind === 'escalated' ? '摄像头录像磁盘不可访问升级（严重）' : '摄像头录像磁盘未挂载或不可访问（严重）');
+    headline = `${prefix} 老板，196 摄像头录像磁盘出现异常（严重），当前无法正常录像，请尽快排查：`;
+    const faultDetail = hasStorageIo
+      ? `读写异常（${m.storageIoError?.code || 'EIO'}）`
+      : '未挂载或不可访问';
+    snapshotLine = `当前状态：录像目录 ${storageDir} ${faultDetail}｜磁盘余量与录像统计暂不可信（配额 ${m.maxStorageGb} GB，底线 ${m.minFreeGb} GB）`;
+    advice = hasStorageIo
+      ? `建议操作：检查 196 录像硬盘（${storageDir}）电源、USB/SATA 连接及内核日志（journalctl -k），确认磁盘重新挂载且无 I/O 错误后重启 friday-cam-recorder。`
+      : `建议操作：检查 196 录像盘挂载状态（mount / lsblk），确认 ${storageDir} 已正确挂载并可读写后重启 friday-cam-recorder。`;
+  } else if (!hasSpacePressure && hasRecorderFault) {
+    title = kind === 'escalated'
+      ? '摄像头录制告警升级（严重）'
+      : '摄像头录制服务异常（严重）';
+    headline = `${prefix} 老板，196 摄像头录像服务异常（严重），当前可能正在漏录画面，请尽快检查：`;
+    advice = `建议操作：在 196 上检查 friday-cam-recorder 服务状态与日志（systemctl --user status friday-cam-recorder），确认摄像头视频流及 ${storageDir} 正常后重启录制服务。`;
+  } else {
+    title = kind === 'escalated'
+      ? '摄像头存储告警升级（严重）'
+      : isCrit
+        ? '摄像头存储严重告警'
+        : '摄像头存储空间预警';
+    headline = isCrit
+      ? `${prefix} 老板，196 摄像头录像存储已接近不可用（严重），请尽快处理避免漏录珍贵画面：`
+      : `${prefix} 老板，196 摄像头录像存储出现预警，建议提前清理或导出：`;
+    advice = m.storagePaused || m.recorderRunning === false
+      ? `建议操作：先释放 ${storageDir} 所在磁盘空间或取消部分已标记片段保护，并确认 friday-cam-recorder 恢复录像。`
+      : '建议操作：前往监控「录像回放」按日期清理未标记片段，或导出已标记/收藏片段释放空间。';
+  }
 
   const issueLines = health.issues.map(i => `- [${i.severity === 'critical' ? '严重' : '预警'}] ${i.summary}`);
-  const advice = m.storagePaused || m.recorderRunning === false
-    ? '建议操作：先释放 /mnt/data 空间或取消部分已标记片段保护，并确认 friday-cam-recorder 恢复录像。'
-    : '建议操作：前往监控「录像回放」按日期清理未标记片段，或导出已标记/收藏片段释放空间。';
 
   return {
     title,

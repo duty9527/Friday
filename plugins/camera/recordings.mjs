@@ -82,15 +82,51 @@ function isInside(baseDir, targetPath) {
 }
 
 /**
+ * @typedef {{ code: string; message: string; path: string }} StorageIoError
+ */
+
+/**
+ * Extract a storage I/O error descriptor for filesystem errors other than ENOENT.
+ * @param {unknown} err
+ * @param {string} targetPath
+ * @returns {StorageIoError | null}
+ */
+function toStorageIoError(err, targetPath) {
+  if (!err || typeof err !== 'object') return null;
+  const e = /** @type {NodeJS.ErrnoException} */ (err);
+  const code = typeof e.code === 'string' ? e.code : '';
+  if (code === 'ENOENT') return null;
+  return {
+    code: code || 'IO_ERROR',
+    message: typeof e.message === 'string' && e.message.trim() ? e.message.trim() : String(err),
+    path: targetPath,
+  };
+}
+
+/**
+ * Safe readdir returning Dirent[] plus an optional non-ENOENT I/O error descriptor.
+ * @param {string} dirPath
+ * @param {(p: string, opts: { withFileTypes: true }) => import('node:fs').Dirent[]} [readdirFn]
+ * @returns {{ entries: import('node:fs').Dirent[]; missing: boolean; ioError: StorageIoError | null }}
+ */
+function readDirEntriesWithDiagnostics(dirPath, readdirFn = readdirSync) {
+  try {
+    return { entries: readdirFn(dirPath, { withFileTypes: true }), missing: false, ioError: null };
+  } catch (err) {
+    const e = /** @type {NodeJS.ErrnoException | null} */ (err && typeof err === 'object' ? err : null);
+    if (e?.code === 'ENOENT') {
+      return { entries: [], missing: true, ioError: null };
+    }
+    return { entries: [], missing: false, ioError: toStorageIoError(err, dirPath) };
+  }
+}
+
+/**
  * Safe readdir returning Dirent[] or empty array if missing.
  * @param {string} dirPath
  */
 function readDirEntriesSafe(dirPath) {
-  try {
-    return readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+  return readDirEntriesWithDiagnostics(dirPath).entries;
 }
 
 /**
@@ -496,6 +532,7 @@ export function pruneUnmarkedDayRecordings(storageDir, cameraId, date, options =
  *   activeGraceMs?: number;
  *   dateFilter?: string;
  *   personFilter?: 'all' | PersonSegmentLabel;
+ *   readdirFn?: (p: string, opts: { withFileTypes: true }) => import('node:fs').Dirent[];
  * }} [options]
  * @returns {{
  *   dates: string[];
@@ -513,6 +550,7 @@ export function pruneUnmarkedDayRecordings(storageDir, cameraId, date, options =
  *   emptyBytes: number;
  *   unclassifiedBytes: number;
  *   markedBytes: number;
+ *   ioError: StorageIoError | null;
  * }}
  */
 export function scanCameraRecordings(storageDir, cameraId, options = {}) {
@@ -551,15 +589,22 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
   let emptyBytes = 0;
   let unclassifiedBytes = 0;
   let markedBytes = 0;
+  /** @type {StorageIoError | null} */
+  let ioError = null;
+  const readdirFn = options.readdirFn ?? readdirSync;
 
-  for (const dateEntry of readDirEntriesSafe(rawRoot)) {
+  const rawRootRead = readDirEntriesWithDiagnostics(rawRoot, readdirFn);
+  if (!ioError && rawRootRead.ioError) ioError = rawRootRead.ioError;
+  for (const dateEntry of rawRootRead.entries) {
     if (!dateEntry.isDirectory() || dateEntry.isSymbolicLink() || !DATE_DIR_RE.test(dateEntry.name)) {
       continue;
     }
     const dateStr = dateEntry.name;
     const dateDir = join(rawRoot, dateStr);
     let hasFiles = false;
-    for (const fileEntry of readDirEntriesSafe(dateDir)) {
+    const dateDirRead = readDirEntriesWithDiagnostics(dateDir, readdirFn);
+    if (!ioError && dateDirRead.ioError) ioError = dateDirRead.ioError;
+    for (const fileEntry of dateDirRead.entries) {
       if (!fileEntry.isFile() || fileEntry.isSymbolicLink() || !RAW_FILE_RE.test(fileEntry.name)) {
         continue;
       }
@@ -618,7 +663,9 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
     if (hasFiles) dates.push(dateStr);
   }
 
-  for (const fileEntry of readDirEntriesSafe(savedRoot)) {
+  const savedRootRead = readDirEntriesWithDiagnostics(savedRoot, readdirFn);
+  if (!ioError && savedRootRead.ioError) ioError = savedRootRead.ioError;
+  for (const fileEntry of savedRootRead.entries) {
     if (!fileEntry.isFile() || fileEntry.isSymbolicLink() || !SAVED_FILE_RE.test(fileEntry.name)) {
       continue;
     }
@@ -672,16 +719,22 @@ export function scanCameraRecordings(storageDir, cameraId, options = {}) {
     emptyBytes,
     unclassifiedBytes,
     markedBytes,
+    ioError,
   };
 }
 
 /**
  * Scan all cameras under storageDir and summarize disk usage + free space.
  * @param {string} storageDir
- * @param {{ nowMs?: number; statfsFn?: (p: string) => { bavail: number; bsize: number; blocks: number } }} [options]
+ * @param {{
+ *   nowMs?: number;
+ *   statfsFn?: (p: string) => { bavail: number; bsize: number; blocks: number };
+ *   readdirFn?: (p: string, opts: { withFileTypes: true }) => import('node:fs').Dirent[];
+ * }} [options]
  */
 export function getStorageOverview(storageDir, options = {}) {
   const root = resolve(storageDir);
+  const readdirFn = options.readdirFn ?? readdirSync;
   let totalRawBytes = 0;
   let totalSavedBytes = 0;
   let rawCount = 0;
@@ -697,11 +750,17 @@ export function getStorageOverview(storageDir, options = {}) {
   /** @type {RecordingSegment[]} */
   const allRaw = [];
 
-  for (const camEntry of readDirEntriesSafe(root)) {
+  const rootRead = readDirEntriesWithDiagnostics(root, readdirFn);
+  /** @type {StorageIoError | null} */
+  let ioError = rootRead.ioError;
+  const storageDirMissing = rootRead.missing;
+
+  for (const camEntry of rootRead.entries) {
     if (!camEntry.isDirectory() || camEntry.isSymbolicLink() || !CAM_ID_RE.test(camEntry.name)) {
       continue;
     }
-    const scan = scanCameraRecordings(root, camEntry.name, { nowMs: options.nowMs });
+    const scan = scanCameraRecordings(root, camEntry.name, { nowMs: options.nowMs, readdirFn });
+    if (!ioError && scan.ioError) ioError = scan.ioError;
     totalRawBytes += scan.rawBytes;
     totalSavedBytes += scan.savedBytes;
     rawCount += scan.raw.length;
@@ -719,15 +778,15 @@ export function getStorageOverview(storageDir, options = {}) {
 
   let fsFreeBytes = null;
   let fsTotalBytes = null;
-  const statTarget = existsSync(root) ? root : resolve(root, '..');
+  const statTarget = !storageDirMissing && existsSync(root) ? root : resolve(root, '..');
   if (existsSync(statTarget)) {
     try {
       const fn = options.statfsFn ?? statfsSync;
       const fsInfo = fn(statTarget);
       fsFreeBytes = Number(fsInfo.bavail) * Number(fsInfo.bsize);
       fsTotalBytes = Number(fsInfo.blocks) * Number(fsInfo.bsize);
-    } catch {
-      /* ignore statfs failure */
+    } catch (err) {
+      if (!ioError) ioError = toStorageIoError(err, statTarget);
     }
   }
 
@@ -749,6 +808,8 @@ export function getStorageOverview(storageDir, options = {}) {
     allRaw,
     fsFreeBytes,
     fsTotalBytes,
+    ioError,
+    storageDirMissing,
   };
 }
 
