@@ -24,6 +24,27 @@ import {
 const execFileAsync = promisify(execFile);
 const IGNORED_DIRS = new Set(['.git', '@eaDir', '.friday-trash', '.Trash', 'node_modules', '__MACOSX']);
 
+// Throttle local ImageMagick convert processes on low-power CPUs (e.g. N3450)
+// even when network concurrency for Gemini Flex requests is set to 8-16.
+const MAX_LOCAL_CONVERTS = 2;
+let activeConverts = 0;
+/** @type {Array<() => void>} */
+const convertWaitQueue = [];
+
+async function withConvertSlot(fn) {
+  if (activeConverts >= MAX_LOCAL_CONVERTS) {
+    await new Promise(resolveSlot => convertWaitQueue.push(() => resolveSlot(undefined)));
+  }
+  activeConverts += 1;
+  try {
+    return await fn();
+  } finally {
+    activeConverts -= 1;
+    const next = convertWaitQueue.shift();
+    if (next) next();
+  }
+}
+
 /**
  * Derive stable 20-hex photo ID from its normalized relative path inside photosDir.
  * @param {string} relPath
@@ -309,7 +330,7 @@ export async function generateJpegVariant(srcAbsPath, dstAbsPath, opts = {}) {
     ? ['-define', `jpeg:size=${maxEdge * 2}x${maxEdge * 2}`]
     : [];
   try {
-    await execFileAsync('convert', [
+    await withConvertSlot(() => execFileAsync('convert', [
       '-quiet',
       ...decodeHints,
       `${srcAbsPath}[0]`,
@@ -325,7 +346,7 @@ export async function generateJpegVariant(srcAbsPath, dstAbsPath, opts = {}) {
     ], {
       timeout: 60_000,
       maxBuffer: 1024 * 1024,
-    });
+    }));
     renameSync(tmpPath, dstAbsPath);
     return true;
   } catch {

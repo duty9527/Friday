@@ -1513,12 +1513,12 @@ export default function PhotosSurface() {
                       </SelectField>
                     </div>
                     <div className="space-y-1">
-                      <Label htmlFor="photos-concurrency">并发数 (1-8)</Label>
+                      <Label htmlFor="photos-concurrency">并发数 (1-16)</Label>
                       <Input
                         id="photos-concurrency"
                         type="number"
                         min={1}
-                        max={8}
+                        max={16}
                         value={cfgConcurrency}
                         onChange={e => { setCfgConcurrency(e.target.value); setCfgDirty(true); }}
                       />

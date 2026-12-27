@@ -158,10 +158,10 @@ export function resolveDefaultThinkingLevel(model) {
  */
 async function postInteractionWithRetry(opts) {
   const fetchImpl = opts.fetchFn ?? fetch;
-  const maxRetries = Math.max(1, opts.maxRetries ?? 3);
-  const timeoutMs = opts.timeoutMs ?? 60_000;
   let currentBody = { ...opts.body };
   let effectiveTier = currentBody.service_tier === 'flex' ? 'flex' : 'standard';
+  const maxRetries = Math.max(1, opts.maxRetries ?? (effectiveTier === 'flex' ? 5 : 3));
+  const timeoutMs = opts.timeoutMs ?? (effectiveTier === 'flex' ? 600_000 : 90_000);
   let adjustedThinking = false;
   let lastError = null;
 
@@ -206,18 +206,17 @@ async function postInteractionWithRetry(opts) {
         continue;
       }
 
-      // If flex is unsupported or busy, fall back to standard on retry
-      if (effectiveTier === 'flex' && (resp.status === 400 || isRetryableStatus(resp.status))) {
+      // Only drop service_tier=flex if API rejects the parameter itself (HTTP 400);
+      // on 429/503 keep Flex and retry with backoff so we never silently charge 2x Standard!
+      if (effectiveTier === 'flex' && resp.status === 400) {
         const nextBody = { ...currentBody };
         delete nextBody.service_tier;
         currentBody = nextBody;
         effectiveTier = 'standard';
+        continue;
       }
 
-      if (!isRetryableStatus(resp.status) && resp.status !== 400) {
-        throw lastError;
-      }
-      if (resp.status === 400 && effectiveTier === 'standard' && attempt > 0) {
+      if (!isRetryableStatus(resp.status)) {
         throw lastError;
       }
     } catch (err) {
@@ -229,7 +228,9 @@ async function postInteractionWithRetry(opts) {
     }
 
     if (attempt < maxRetries - 1) {
-      const backoffMs = Math.min(8000, 900 * (2 ** attempt));
+      const baseMs = effectiveTier === 'flex' ? 2500 : 900;
+      const maxBackoffMs = effectiveTier === 'flex' ? 30_000 : 8_000;
+      const backoffMs = Math.min(maxBackoffMs, baseMs * (2 ** attempt));
       await delay(backoffMs, undefined, { signal: opts.signal }).catch(() => {});
     }
   }

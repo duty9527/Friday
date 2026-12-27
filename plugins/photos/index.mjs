@@ -144,7 +144,7 @@ export function loadPhotosConfig(paths) {
     : DEFAULT_EMBED_MODEL;
   const embedDimensions = clampInt(raw.embedDimensions, 128, 3072) ?? DEFAULT_EMBED_DIMENSIONS;
   const serviceTier = raw.serviceTier === 'flex' ? 'flex' : DEFAULT_SERVICE_TIER;
-  const concurrency = clampInt(raw.concurrency, 1, 8) ?? DEFAULT_CONCURRENCY;
+  const concurrency = clampInt(raw.concurrency, 1, 16) ?? DEFAULT_CONCURRENCY;
   const enableGeo = raw.enableGeo !== false;
   const enableHdOcrPass = raw.enableHdOcrPass !== false;
   const categories = Array.isArray(raw.categories) && raw.categories.length > 0
@@ -954,7 +954,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       if (typeof args.embedModel === 'string' && args.embedModel.trim()) next.embedModel = args.embedModel.trim();
       if (args.embedDimensions !== undefined) next.embedDimensions = clampInt(args.embedDimensions, 128, 3072) ?? DEFAULT_EMBED_DIMENSIONS;
       if (args.serviceTier === 'flex' || args.serviceTier === 'standard') next.serviceTier = args.serviceTier;
-      if (args.concurrency !== undefined) next.concurrency = clampInt(args.concurrency, 1, 8) ?? DEFAULT_CONCURRENCY;
+      if (args.concurrency !== undefined) next.concurrency = clampInt(args.concurrency, 1, 16) ?? DEFAULT_CONCURRENCY;
       if (typeof args.enableGeo === 'boolean') next.enableGeo = args.enableGeo;
       if (typeof args.enableHdOcrPass === 'boolean') next.enableHdOcrPass = args.enableHdOcrPass;
       if (Array.isArray(args.categories)) {
