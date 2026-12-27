@@ -79,6 +79,17 @@ export const MODEL_PRICING_USD = Object.freeze({
     standard: { inputPer1M: 0.30, outputPer1M: 2.50 },
     flex: { inputPer1M: 0.15, outputPer1M: 1.25 },
   },
+  'gemini-3.8-flash': {
+    // Introductory pricing through Dec 31, 2026 ($0.75/$3.75), standard ($1.50/$7.50) from Jan 1, 2027
+    promoStandard: { inputPer1M: 0.75, outputPer1M: 3.75 },
+    promoFlex: { inputPer1M: 0.375, outputPer1M: 1.875 },
+    standard: { inputPer1M: 1.50, outputPer1M: 7.50 },
+    flex: { inputPer1M: 0.75, outputPer1M: 3.75 },
+  },
+  'gemini-4-hydrogen': {
+    standard: { inputPer1M: 1.50, outputPer1M: 7.50 },
+    flex: { inputPer1M: 0.75, outputPer1M: 3.75 },
+  },
   'gemini-helium': {
     standard: { inputPer1M: 0.50, outputPer1M: 3.00 },
     flex: { inputPer1M: 0.25, outputPer1M: 1.50 },
@@ -98,10 +109,23 @@ export const MODEL_PRICING_USD = Object.freeze({
  * @returns {number}
  */
 export function estimateClassifyCostUsd(model, inputTokens, outputTokens, serviceTier = 'standard') {
-  const table = model === 'gemini-helium'
-    ? MODEL_PRICING_USD['gemini-helium']
-    : MODEL_PRICING_USD['gemini-3.5-flash-lite'];
-  const tier = serviceTier === 'flex' ? table.flex : table.standard;
+  let tier;
+  if (model === 'gemini-3.8-flash') {
+    const isPromo = Date.now() < Date.UTC(2027, 0, 1);
+    const t38 = MODEL_PRICING_USD['gemini-3.8-flash'];
+    tier = serviceTier === 'flex'
+      ? (isPromo ? t38.promoFlex : t38.flex)
+      : (isPromo ? t38.promoStandard : t38.standard);
+  } else if (model === 'gemini-4-hydrogen') {
+    const t4 = MODEL_PRICING_USD['gemini-4-hydrogen'];
+    tier = serviceTier === 'flex' ? t4.flex : t4.standard;
+  } else if (model === 'gemini-helium') {
+    const th = MODEL_PRICING_USD['gemini-helium'];
+    tier = serviceTier === 'flex' ? th.flex : th.standard;
+  } else {
+    const tLite = MODEL_PRICING_USD['gemini-3.5-flash-lite'];
+    tier = serviceTier === 'flex' ? tLite.flex : tLite.standard;
+  }
   const inCost = (Math.max(0, Number(inputTokens) || 0) / 1_000_000) * tier.inputPer1M;
   const outCost = (Math.max(0, Number(outputTokens) || 0) / 1_000_000) * tier.outputPer1M;
   return Number((inCost + outCost).toFixed(7));

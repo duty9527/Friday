@@ -135,7 +135,17 @@ function isRetryableStatus(status) {
 }
 
 /**
- * Call Gemini Interactions API with retry + Flex fallback to Standard.
+ * Choose the lowest valid thinking_level for a Gemini model.
+ * `gemini-3.8-flash` and Gemini 4 models reject `minimal` (HTTP 400) and require at least `low`.
+ * @param {string} model
+ * @returns {'minimal' | 'low'}
+ */
+export function resolveDefaultThinkingLevel(model) {
+  return /flash-lite/i.test(model) ? 'minimal' : 'low';
+}
+
+/**
+ * Call Gemini Interactions API with retry + Flex fallback to Standard + thinking_level fallback.
  * @param {{
  *   url: string;
  *   apiKey: string;
@@ -152,6 +162,7 @@ async function postInteractionWithRetry(opts) {
   const timeoutMs = opts.timeoutMs ?? 60_000;
   let currentBody = { ...opts.body };
   let effectiveTier = currentBody.service_tier === 'flex' ? 'flex' : 'standard';
+  let adjustedThinking = false;
   let lastError = null;
 
   for (let attempt = 0; attempt < maxRetries; attempt += 1) {
@@ -184,7 +195,18 @@ async function postInteractionWithRetry(opts) {
       const snippet = text.slice(0, 320);
       lastError = new Error(`Gemini Interactions HTTP ${resp.status}: ${snippet}`);
 
-      // If flex is unsupported or busy, fall back to standard on final attempt
+      // Automatic fallback when a model rejects THINKING_LEVEL_MINIMAL
+      if (resp.status === 400 && !adjustedThinking && /THINKING_LEVEL_MINIMAL/i.test(text)) {
+        const prevGen = /** @type {Record<string, unknown>} */ (currentBody.generation_config ?? {});
+        currentBody = {
+          ...currentBody,
+          generation_config: { ...prevGen, thinking_level: 'low' },
+        };
+        adjustedThinking = true;
+        continue;
+      }
+
+      // If flex is unsupported or busy, fall back to standard on retry
       if (effectiveTier === 'flex' && (resp.status === 400 || isRetryableStatus(resp.status))) {
         const nextBody = { ...currentBody };
         delete nextBody.service_tier;
@@ -274,13 +296,14 @@ export async function classifyPhotoWithGemini(opts) {
   const resolution = opts.resolution || 'low';
   const base64Data = opts.imageBytes.toString('base64');
 
+  const thinkingLevel = resolveDefaultThinkingLevel(model);
   const body = {
     model,
     store: false,
     ...(opts.serviceTier === 'flex' ? { service_tier: 'flex' } : {}),
     generation_config: {
       temperature: 0.1,
-      thinking_level: 'minimal',
+      thinking_level: thinkingLevel,
     },
     response_format: {
       type: 'text',
@@ -346,7 +369,7 @@ export async function classifyPhotoWithGemini(opts) {
         ...(effectiveTier === 'flex' ? { service_tier: 'flex' } : {}),
         generation_config: {
           temperature: 0.0,
-          thinking_level: 'minimal',
+          thinking_level: thinkingLevel,
         },
         response_format: {
           type: 'text',
