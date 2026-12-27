@@ -224,13 +224,26 @@ export async function extractImageMetadata(absPath, relPath, mtimeMs) {
   let gpsLng = null;
 
   try {
-    const fmt = '%w\\t%h\\t%[EXIF:DateTimeOriginal]\\t%[EXIF:DateTime]\\t%[EXIF:Make]\\t%[EXIF:Model]\\t%[EXIF:GPSLatitude]\\t%[EXIF:GPSLatitudeRef]\\t%[EXIF:GPSLongitude]\\t%[EXIF:GPSLongitudeRef]\\n';
+    // Use literal tab (\x09) separators because ImageMagick's -format strips backslash from \t.
+    const SEP = '\t';
+    const fmt = [
+      '%w',
+      '%h',
+      '%[EXIF:DateTimeOriginal]',
+      '%[EXIF:DateTime]',
+      '%[EXIF:Make]',
+      '%[EXIF:Model]',
+      '%[EXIF:GPSLatitude]',
+      '%[EXIF:GPSLatitudeRef]',
+      '%[EXIF:GPSLongitude]',
+      '%[EXIF:GPSLongitudeRef]',
+    ].join(SEP) + '\n';
     const { stdout } = await execFileAsync('identify', ['-ping', '-quiet', '-format', fmt, `${absPath}[0]`], {
       timeout: 15_000,
       maxBuffer: 256 * 1024,
     });
     const firstLine = stdout.split('\n')[0] ?? '';
-    const cols = firstLine.split('\t');
+    const cols = firstLine.split(SEP);
     const w = Number(cols[0]);
     const h = Number(cols[1]);
     if (Number.isFinite(w) && w > 0) width = Math.round(w);

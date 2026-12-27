@@ -278,10 +278,10 @@ export async function executeScan(cfg, deps, opts = {}) {
       });
     }
 
-    /** @type {Map<string, { mtime_ms: number; size_bytes: number; thumb_rel_path: string | null; location_name: string | null; gps_lat: number | null; gps_lng: number | null }>} */
+    /** @type {Map<string, { mtime_ms: number; size_bytes: number; width: number | null; thumb_rel_path: string | null; location_name: string | null; gps_lat: number | null; gps_lng: number | null }>} */
     const existingMap = new Map();
     const existingRows = /** @type {any[]} */ (db.prepare(
-      'SELECT id, mtime_ms, size_bytes, thumb_rel_path, location_name, gps_lat, gps_lng FROM photos',
+      'SELECT id, mtime_ms, size_bytes, width, thumb_rel_path, location_name, gps_lat, gps_lng FROM photos',
     ).all());
     for (const row of existingRows) {
       existingMap.set(row.id, row);
@@ -303,12 +303,13 @@ export async function executeScan(cfg, deps, opts = {}) {
         const thumbAbsPath = join(cfg.thumbsDir, thumbRelPath);
         const thumbReady = !wantThumbs || existsSync(thumbAbsPath);
 
-        // Fast skip unchanged files
+        // Fast skip unchanged files that already have parsed image dimensions
         if (
           !opts.force
           && prev
           && Number(prev.mtime_ms) === file.mtimeMs
           && Number(prev.size_bytes) === file.sizeBytes
+          && prev.width !== null
           && thumbReady
         ) {
           skipped += 1;
