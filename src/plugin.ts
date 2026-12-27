@@ -455,18 +455,38 @@ function buildPluginEnv(homeDir: string, pluginDataDir: string): Record<string, 
 
 function readHostDecisionCredentials(homeDir: string): { apiKey: string; baseUrl?: string } | undefined {
   try {
-    const hubPath = join(resolve(homeDir), 'sdk', 'model-hub.json');
-    if (!existsSync(hubPath)) return undefined;
-    const hub = JSON.parse(readFileSync(hubPath, 'utf8')) as {
-      decision?: { apiKey?: unknown; baseUrl?: unknown };
-      providers?: { google?: { apiKey?: unknown; baseUrl?: unknown } };
-    };
-    const decisionKey = typeof hub?.decision?.apiKey === 'string' ? hub.decision.apiKey.trim() : '';
-    const googleKey = typeof hub?.providers?.google?.apiKey === 'string' ? hub.providers.google.apiKey.trim() : '';
-    const apiKey = decisionKey || googleKey;
+    const sdkDir = join(resolve(homeDir), 'sdk');
+    const hubPath = join(sdkDir, 'model-hub.json');
+    let decisionKey = '';
+    let googleKey = '';
+    let decisionBase = '';
+    let googleBase = '';
+    if (existsSync(hubPath)) {
+      const hub = JSON.parse(readFileSync(hubPath, 'utf8')) as {
+        decision?: { apiKey?: unknown; baseUrl?: unknown };
+        providers?: { google?: { apiKey?: unknown; baseUrl?: unknown } };
+      };
+      decisionKey = typeof hub?.decision?.apiKey === 'string' ? hub.decision.apiKey.trim() : '';
+      googleKey = typeof hub?.providers?.google?.apiKey === 'string' ? hub.providers.google.apiKey.trim() : '';
+      decisionBase = typeof hub?.decision?.baseUrl === 'string' ? hub.decision.baseUrl.trim() : '';
+      googleBase = typeof hub?.providers?.google?.baseUrl === 'string' ? hub.providers.google.baseUrl.trim() : '';
+    }
+    let authGoogleKey = '';
+    const authPath = join(sdkDir, 'auth.json');
+    if (!decisionKey && !googleKey && existsSync(authPath)) {
+      const auth = JSON.parse(readFileSync(authPath, 'utf8')) as {
+        google?: { type?: unknown; key?: unknown; apiKey?: unknown };
+      };
+      if (auth?.google && typeof auth.google === 'object') {
+        const k = typeof auth.google.key === 'string'
+          ? auth.google.key.trim()
+          : (typeof auth.google.apiKey === 'string' ? auth.google.apiKey.trim() : '');
+        if (k) authGoogleKey = k;
+      }
+    }
+    const envKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+    const apiKey = decisionKey || googleKey || authGoogleKey || envKey;
     if (!apiKey) return undefined;
-    const decisionBase = typeof hub?.decision?.baseUrl === 'string' ? hub.decision.baseUrl.trim() : '';
-    const googleBase = typeof hub?.providers?.google?.baseUrl === 'string' ? hub.providers.google.baseUrl.trim() : '';
     const baseUrl = decisionBase || googleBase || undefined;
     return { apiKey, ...(baseUrl ? { baseUrl } : {}) };
   } catch {
@@ -474,7 +494,7 @@ function readHostDecisionCredentials(homeDir: string): { apiKey: string; baseUrl
   }
 }
 
-const TRUSTED_BUILTIN_VISION_PLUGINS: ReadonlySet<string> = new Set(['tv-agent', 'camera']);
+const TRUSTED_BUILTIN_VISION_PLUGINS: ReadonlySet<string> = new Set(['tv-agent', 'camera', 'photos']);
 
 function isTrustedBuiltinVisionPlugin(manifest: PluginManifest): boolean {
   if (!manifest.isBuiltin || !TRUSTED_BUILTIN_VISION_PLUGINS.has(manifest.name)) return false;

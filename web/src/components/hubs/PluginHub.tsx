@@ -36,6 +36,7 @@ import {
   PanelLeftOpenIcon,
   CopyIcon,
   HomeIcon,
+  ImagesIcon,
   LayoutGridIcon,
   MonitorIcon,
   MusicIcon,
@@ -95,6 +96,7 @@ const SURFACE_LIST: SurfaceMeta[] = [
   { name: 'netlea', label: '鱼缸灯光 · 尼特利', icon: SunIcon, Component: lazy(() => import('@/components/plugins/NetleaSurface')) },
   { name: 'music', label: '音乐点播 · 小爱曲库', icon: MusicIcon, Component: lazy(() => import('@/components/plugins/MusicSurface')) },
   { name: 'camera', label: '本地监控 · 摄像头', icon: VideoIcon, Component: lazy(() => import('@/components/plugins/CameraSurface')), selfScrolling: true },
+  { name: 'photos', label: '智能相册 · Google AI', icon: ImagesIcon, Component: lazy(() => import('@/components/plugins/PhotosSurface')) },
 ];
 
 const SURFACE_BY_NAME = new Map(SURFACE_LIST.map(s => [s.name, s]));

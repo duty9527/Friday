@@ -86,6 +86,11 @@ const INTERNAL_ACTION_NAMES: ReadonlySet<string> = new Set([
   'archive',
   'delete-raw',
   'delete-saved',
+  'job',
+  'detail',
+  'trash',
+  'restore',
+  'update',
 ]);
 
 const SAFE_QUICK_RUN_ACTIONS: ReadonlySet<string> = new Set([
@@ -105,6 +110,8 @@ const SAFE_QUICK_RUN_ACTIONS: ReadonlySet<string> = new Set([
   'tracks',
   'lyrics',
   'recordings',
+  'list',
+  'bursts',
 ]);
 
 const ACTION_FALLBACK_LABELS: Record<string, string> = {
@@ -363,6 +370,12 @@ export const PLUGIN_PRESENTATION: Record<string, PluginPresentationMeta> = {
     domain: '智能家居',
     summary: '接入局域网 ONVIF/RTSP 摄像头，在 196 本地保留 7×24 4K 原片录像，支持同源实时预览、AI 看图分析、云台控制与片段归档。',
     quickCheckArgs: { live: false },
+  },
+  photos: {
+    shortTitle: '智能相册 · Google AI',
+    domain: '影音娱乐',
+    summary: '基于 Gemini 多模态分类、OCR 与向量检索管理 196 本地照片库，支持 12 类主题归类、自然语言以文搜图、连拍相似去重与废片复核。',
+    quickCheckArgs: {},
   },
 };
 

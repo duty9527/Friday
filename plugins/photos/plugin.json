@@ -1,0 +1,110 @@
+{
+  "name": "photos",
+  "title": "智能相册 · Google AI 分类",
+  "description": "基于 Google Gemini API（gemini-3.5-flash-lite 语义分类/废片质检/OCR + gemini-embedding-2 多模态向量）对 196 本地照片库进行智能归类、自然语言以文搜图、连拍相似去重与废片复核（原图只读，清理仅软移入回收站）。",
+  "entry": "index.mjs",
+  "runtime": "in-process",
+  "actionTimeouts": {
+    "dashboard": 30000,
+    "scan": 180000,
+    "classify": 300000,
+    "job": 15000,
+    "list": 30000,
+    "search": 30000,
+    "detail": 20000,
+    "bursts": 60000,
+    "trash": 60000,
+    "restore": 60000,
+    "update": 15000,
+    "config": 15000
+  },
+  "promptHint": "196 本地照片智能分类、自然语言以文搜图、票据/证件 OCR 检索、废片与连拍去重复核（默认主相册 /mnt/photos/photos）。找图优先调用 search（支持自然语言与票据文字），返回结果含 filePath 可直接用 send_file 发送；若结果标记 isSensitive=true（证件/合同/医疗等敏感图），务必先向用户提示确认后再外发。",
+  "actions": [
+    "dashboard",
+    "scan",
+    "classify",
+    "job",
+    "list",
+    "search",
+    "detail",
+    "bursts",
+    "trash",
+    "restore",
+    "update",
+    "config"
+  ],
+  "actionSpecs": [
+    {
+      "name": "dashboard",
+      "label": "相册概览",
+      "description": "查看照片库统计（总数、已分类、已向量化、疑似废片、连拍组、12 大分类计数、年份分布、地点分布、当前后台任务进度、Token 与估算费用及配置）。",
+      "defaultArgs": {}
+    },
+    {
+      "name": "scan",
+      "label": "扫描照片目录",
+      "description": "扫描本地照片目录并提取 EXIF、拍摄时间、GPS 地点、Live Photo 关联与缩略图缓存（默认增量扫描，仅处理新增或变更文件；传 async=true 可后台运行）。",
+      "defaultArgs": { "async": true }
+    },
+    {
+      "name": "classify",
+      "label": "AI 智能分类",
+      "description": "调用 Google Gemini API 对照片执行结构化分类、细粒度标签、一句话描述、票据/证件 OCR、废片质检与多模态向量化。支持 mode=sample（跨年份/格式分层抽样，默认 100 张）、pending（全量/增量未分类）、retry_failed（重试失败）、reclassify（重跑）；传 async=true 后台异步运行并持续更新进度。",
+      "defaultArgs": { "mode": "sample", "limit": 100, "async": true }
+    },
+    {
+      "name": "job",
+      "label": "任务状态控制",
+      "description": "查看当前扫描/分类后台任务进度（op=status）或安全取消正在运行的后台任务（op=cancel）。",
+      "defaultArgs": { "op": "status" }
+    },
+    {
+      "name": "list",
+      "label": "浏览分类相册",
+      "description": "按主分类（category）、年份（year）、地点（location）、标签（tag）、疑似废片（trashOnly）、敏感证件（sensitiveOnly）或回收站（inTrash）筛选浏览照片列表。",
+      "defaultArgs": { "limit": 60, "offset": 0, "sort": "taken_desc" }
+    },
+    {
+      "name": "search",
+      "label": "自然语言搜图",
+      "description": "融合多模态向量语义（gemini-embedding-2）与中文描述/标签/OCR/地点全文检索照片，返回匹配照片、缩略图链接与本地路径 filePath。",
+      "defaultArgs": { "query": "", "limit": 24 }
+    },
+    {
+      "name": "detail",
+      "label": "照片详情",
+      "description": "获取单张照片的完整 AI 标签、描述、OCR 文字、EXIF 拍摄信息、预览地址与相似近邻照片。",
+      "defaultArgs": { "photoId": "" }
+    },
+    {
+      "name": "bursts",
+      "label": "连拍与重复检测",
+      "description": "基于精确哈希与“拍摄时间相近 + 多模态向量高相似”自动聚类连拍/相似照片组，并按画质分标注建议保留的最佳一张。",
+      "defaultArgs": { "minSimilarity": 0.90, "maxGapSec": 120, "limit": 40 }
+    },
+    {
+      "name": "trash",
+      "label": "移入回收站",
+      "description": "将确认清理的 photoIds 从原目录软移入安全回收站目录（保留原相对路径及伴生 Live Photo .mov，可随时恢复，不直接永久删除）。",
+      "defaultArgs": { "photoIds": [] }
+    },
+    {
+      "name": "restore",
+      "label": "从回收站恢复",
+      "description": "将已移入回收站的 photoIds 恢复回原相册路径。",
+      "defaultArgs": { "photoIds": [] }
+    },
+    {
+      "name": "update",
+      "label": "人工修正标注",
+      "description": "手动修改照片的分类（category）、标签（tags）、标记为保留非废片（manualKeep）或敏感状态（isSensitive）。",
+      "defaultArgs": { "photoId": "" }
+    },
+    {
+      "name": "config",
+      "label": "相册配置",
+      "description": "查看或更新照片目录（photosDir）、索引存储目录（dataRoot）、回收站目录（trashDir）、分类模型、向量模型、计费档位（standard/flex）与并发度。",
+      "defaultArgs": {}
+    }
+  ]
+}
