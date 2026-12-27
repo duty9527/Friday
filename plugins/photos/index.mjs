@@ -295,14 +295,15 @@ export async function executeScan(cfg, deps, opts = {}) {
     let skipped = 0;
     let failed = 0;
 
-    await runPool(files, Math.min(cfg.concurrency, 3), opts.signal, async (file) => {
+    const wantThumbs = opts.generateThumbs === true;
+    await runPool(files, Math.min(cfg.concurrency, 4), opts.signal, async (file) => {
       try {
         const prev = existingMap.get(file.id);
         const thumbRelPath = `${file.id.slice(0, 2)}/${file.id}.jpg`;
         const thumbAbsPath = join(cfg.thumbsDir, thumbRelPath);
-        const thumbReady = existsSync(thumbAbsPath);
+        const thumbReady = !wantThumbs || existsSync(thumbAbsPath);
 
-        // Fast skip unchanged files whose thumbnail already exists
+        // Fast skip unchanged files
         if (
           !opts.force
           && prev
@@ -350,8 +351,8 @@ export async function executeScan(cfg, deps, opts = {}) {
           }
         }
 
-        let finalThumbRel = null;
-        if (opts.generateThumbs !== false) {
+        let finalThumbRel = prev?.thumb_rel_path ?? null;
+        if (wantThumbs) {
           const ok = await generateJpegVariant(file.absPath, thumbAbsPath, { force: Boolean(opts.force) });
           if (ok) finalThumbRel = thumbRelPath;
         }
@@ -1079,11 +1080,12 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       };
     }
     const force = Boolean(args.force);
+    const generateThumbs = args.generateThumbs === true;
     const asyncMode = args.async === true;
 
     if (asyncMode) {
       const { jobId } = startBackgroundJob(cfg, 'scan', 0, '正在扫描照片目录…', async (id, signal) => {
-        await executeScan(cfg, deps, { force, jobId: id, signal });
+        await executeScan(cfg, deps, { force, generateThumbs, jobId: id, signal });
       });
       return {
         ok: true,
@@ -1094,7 +1096,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       };
     }
 
-    const summary = await executeScan(cfg, deps, { force, signal: deps.signal });
+    const summary = await executeScan(cfg, deps, { force, generateThumbs, signal: deps.signal });
     return {
       ok: true,
       notify: false,

@@ -225,7 +225,7 @@ export async function extractImageMetadata(absPath, relPath, mtimeMs) {
 
   try {
     const fmt = '%w\\t%h\\t%[EXIF:DateTimeOriginal]\\t%[EXIF:DateTime]\\t%[EXIF:Make]\\t%[EXIF:Model]\\t%[EXIF:GPSLatitude]\\t%[EXIF:GPSLatitudeRef]\\t%[EXIF:GPSLongitude]\\t%[EXIF:GPSLongitudeRef]\\n';
-    const { stdout } = await execFileAsync('identify', ['-quiet', '-format', fmt, `${absPath}[0]`], {
+    const { stdout } = await execFileAsync('identify', ['-ping', '-quiet', '-format', fmt, `${absPath}[0]`], {
       timeout: 15_000,
       maxBuffer: 256 * 1024,
     });
@@ -291,9 +291,14 @@ export async function generateJpegVariant(srcAbsPath, dstAbsPath, opts = {}) {
 
   mkdirSync(dirname(dstAbsPath), { recursive: true, mode: 0o700 });
   const tmpPath = `${dstAbsPath}.${process.pid}.${Date.now()}.tmp.jpg`;
+  const srcExt = extname(srcAbsPath).toLowerCase();
+  const decodeHints = (srcExt === '.jpg' || srcExt === '.jpeg')
+    ? ['-define', `jpeg:size=${maxEdge * 2}x${maxEdge * 2}`]
+    : [];
   try {
     await execFileAsync('convert', [
       '-quiet',
+      ...decodeHints,
       `${srcAbsPath}[0]`,
       '-auto-orient',
       '-thumbnail',
@@ -305,7 +310,7 @@ export async function generateJpegVariant(srcAbsPath, dstAbsPath, opts = {}) {
       String(quality),
       `jpeg:${tmpPath}`,
     ], {
-      timeout: 30_000,
+      timeout: 60_000,
       maxBuffer: 1024 * 1024,
     });
     renameSync(tmpPath, dstAbsPath);

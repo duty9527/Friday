@@ -177,9 +177,14 @@ async function resolveContainedRegularFile(rootDir: string, candidatePath: strin
 async function convertJpegOnDemand(srcPath: string, dstPath: string, maxEdge: number, quality: number): Promise<boolean> {
   await mkdir(dirname(dstPath), { recursive: true, mode: 0o700 });
   const tmpPath = `${dstPath}.${process.pid}.${Date.now()}.tmp.jpg`;
+  const srcExt = extname(srcPath).toLowerCase();
+  const decodeHints = (srcExt === '.jpg' || srcExt === '.jpeg')
+    ? ['-define', `jpeg:size=${maxEdge * 2}x${maxEdge * 2}`]
+    : [];
   try {
     await execFileAsync('convert', [
       '-quiet',
+      ...decodeHints,
       `${srcPath}[0]`,
       '-auto-orient',
       '-thumbnail',
@@ -190,7 +195,7 @@ async function convertJpegOnDemand(srcPath: string, dstPath: string, maxEdge: nu
       '-quality',
       String(quality),
       `jpeg:${tmpPath}`,
-    ], { timeout: 30_000, maxBuffer: 1024 * 1024 });
+    ], { timeout: 60_000, maxBuffer: 1024 * 1024 });
     await rename(tmpPath, dstPath);
     return true;
   } catch {
