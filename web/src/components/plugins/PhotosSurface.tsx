@@ -262,6 +262,11 @@ export default function PhotosSurface() {
   const [actionBusy, setActionBusy] = useState(false);
   const mountedRef = useRef(true);
   const prevJobRunningRef = useRef(false);
+  const detailMetaRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    detailMetaRef.current?.scrollTo({ top: 0 });
+  }, [detailData?.photo.id]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1061,7 +1066,7 @@ export default function PhotosSurface() {
                 : '当前筛选条件下没有照片。'}
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7">
               {activeItems.map((photo, idx) => (
                 <div
                   key={photo.id}
@@ -1202,7 +1207,7 @@ export default function PhotosSurface() {
               目前没有待复核的疑似废片。
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {trashReviewData.items.map(photo => {
                 const checked = selectedTrashIds.has(photo.id);
                 return (
@@ -1556,9 +1561,9 @@ export default function PhotosSurface() {
 
       {/* Photo Detail Modal (top-right X close only, no duplicate bottom close button) */}
       <Dialog open={detailOpen} onOpenChange={setDetailOpen}>
-        <DialogPopup className="max-w-4xl">
-          <DialogHeader>
-            <DialogTitle className="pr-8 truncate text-base">
+        <DialogPopup className="max-h-[88dvh] max-w-6xl overflow-hidden md:h-[min(86dvh,820px)]">
+          <DialogHeader className="shrink-0 border-b pb-3 pe-12">
+            <DialogTitle className="truncate text-base">
               {detailData?.photo.fileName || '照片详情'}
             </DialogTitle>
             <DialogDescription className="truncate text-xs">
@@ -1567,22 +1572,22 @@ export default function PhotosSurface() {
           </DialogHeader>
 
           {detailLoading || !detailData ? (
-            <div className="flex items-center justify-center py-16 text-sm text-muted-foreground">
+            <div className="flex flex-1 items-center justify-center py-16 text-sm text-muted-foreground">
               <Spinner className="mr-2 size-4" />
               <span>加载照片详情…</span>
             </div>
           ) : (
-            <div className="grid max-h-[75vh] gap-4 overflow-y-auto px-6 pb-6 md:grid-cols-[1.2fr_1fr]">
-              {/* Preview Image */}
-              <div className="space-y-2">
-                <div className="overflow-hidden rounded-xl border bg-muted/40">
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto overscroll-contain px-6 py-4 md:grid-cols-[minmax(0,1.25fr)_minmax(320px,1fr)] md:overflow-hidden">
+              {/* Preview Image (pinned full-height on desktop so right-pane scrolling never clips image) */}
+              <div className="flex flex-col gap-2.5 md:min-h-0 md:overflow-hidden">
+                <div className="flex min-h-56 items-center justify-center overflow-hidden rounded-xl border bg-muted/40 p-2 md:min-h-0 md:flex-1">
                   <img
                     src={detailData.photo.previewUrl}
                     alt={detailData.photo.caption || detailData.photo.fileName}
-                    className="max-h-[52vh] w-full object-contain"
+                    className="max-h-[50dvh] max-w-full rounded-md object-contain md:max-h-full"
                   />
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   <a
                     href={detailData.photo.originalUrl}
                     download={detailData.photo.fileName}
@@ -1613,8 +1618,12 @@ export default function PhotosSurface() {
                 </div>
               </div>
 
-              {/* Metadata & AI Annotations */}
-              <div className="space-y-3 text-xs">
+              {/* Metadata & AI Annotations (scrolls independently on desktop) */}
+              <div
+                ref={detailMetaRef}
+                data-testid="photo-detail-meta"
+                className="space-y-3 text-xs md:min-h-0 md:overflow-y-auto md:overscroll-contain md:pe-2"
+              >
                 <div className="flex flex-wrap items-center gap-1.5">
                   {detailData.photo.isSensitive && <Badge variant="error">敏感隐私图</Badge>}
                   {detailData.photo.trashFlag !== 'none' && !detailData.photo.manualKeep && (

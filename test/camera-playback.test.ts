@@ -10,6 +10,7 @@ import {
   locateRecording,
   playbackPeriods,
   type PlaybackSlot,
+  resolveAdjacentPlaybackClip,
   resolveEffectiveClipTime,
   resolveSlotSelection,
   shouldPreloadNextClip,
@@ -249,4 +250,54 @@ test('isStandbySlotReady requires matching loadedSrc, domSrc, and readyState >= 
 test('formatClipClockRange formats start and end clock range cleanly', () => {
   assert.equal(formatClipClockRange(clip('18-50-01', 599), 60), '18:50:01 – 19:00:00');
   assert.equal(formatClipClockRange(clip('19-30-00', 177), 60), '19:30:00 – 19:32:57');
+});
+
+test('resolveAdjacentPlaybackClip steps chronologically for raw clips and by list order for saved clips', () => {
+  const newestFirstRaw = [
+    clip('14-05-00'),
+    clip('10-01-00'),
+    clip('10-00-00'),
+  ];
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: newestFirstRaw, active: newestFirstRaw[2]!, bucket: 'raw', direction: -1 }),
+    null,
+  );
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: newestFirstRaw, active: newestFirstRaw[2]!, bucket: 'raw', direction: 1 })?.filename,
+    '10-01-00.mp4',
+  );
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: newestFirstRaw, active: newestFirstRaw[1]!, bucket: 'raw', direction: 1 })?.filename,
+    '14-05-00.mp4',
+  );
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: newestFirstRaw, active: newestFirstRaw[0]!, bucket: 'raw', direction: -1 })?.filename,
+    '10-01-00.mp4',
+  );
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: newestFirstRaw, active: newestFirstRaw[0]!, bucket: 'raw', direction: 1 }),
+    null,
+  );
+
+  const savedItems = [
+    clip('15-00-00', 60, { bucket: 'saved' }),
+    clip('12-00-00', 60, { bucket: 'saved' }),
+    clip('09-00-00', 60, { bucket: 'saved' }),
+  ];
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: savedItems, active: savedItems[0]!, bucket: 'saved', direction: -1 }),
+    null,
+  );
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: savedItems, active: savedItems[0]!, bucket: 'saved', direction: 1 })?.filename,
+    '12-00-00.mp4',
+  );
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: savedItems, active: savedItems[1]!, bucket: 'saved', direction: -1 })?.filename,
+    '15-00-00.mp4',
+  );
+  assert.equal(
+    resolveAdjacentPlaybackClip({ items: savedItems, active: savedItems[2]!, bucket: 'saved', direction: 1 }),
+    null,
+  );
 });

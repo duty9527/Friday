@@ -235,3 +235,22 @@ export function formatClipClockRange(clip: Clip, fallbackSec: number): string {
   const dur = Math.max(1, Math.round(clip.durationSec ?? fallbackSec));
   return `${playbackClock(start)} – ${playbackClock(start + dur)}`;
 }
+
+export function resolveAdjacentPlaybackClip<T extends Clip & { relPath: string }>(params: {
+  items: readonly T[];
+  active: Pick<T, 'relPath'> | null;
+  bucket: 'raw' | 'saved';
+  direction: -1 | 1;
+}): T | null {
+  const { items, active, bucket, direction } = params;
+  if (!active || items.length === 0) return null;
+  if (bucket === 'raw') {
+    const ordered = chronologicalRawClips(items);
+    const idx = ordered.findIndex(item => item.relPath === active.relPath);
+    if (idx < 0) return null;
+    return ordered[idx + direction] ?? null;
+  }
+  const idx = items.findIndex(item => item.relPath === active.relPath);
+  if (idx < 0) return null;
+  return items[idx + direction] ?? null;
+}

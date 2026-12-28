@@ -8,6 +8,7 @@ import {
   playbackClock,
   playbackPeriods,
   type PlaybackSlot,
+  resolveAdjacentPlaybackClip,
   resolveEffectiveClipTime,
   resolveSlotSelection,
   shouldPreloadNextClip,
@@ -52,7 +53,7 @@ import {
   VideoIcon,
   WifiIcon,
 } from 'lucide-react';
-import { type ChangeEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -517,12 +518,12 @@ export default function CameraSurface() {
   const [fitFrame, setFitFrame] = useState(false);
   const hideControlsTimer = useRef<number | undefined>(undefined);
 
-  const revealControls = () => {
+  const revealControls = useCallback(() => {
     if (!fullscreen) return;
     setShowControls(true);
     window.clearTimeout(hideControlsTimer.current);
     hideControlsTimer.current = window.setTimeout(() => setShowControls(false), 2500);
-  };
+  }, [fullscreen]);
 
   useEffect(() => {
     const syncFullscreen = () => {
@@ -545,6 +546,8 @@ export default function CameraSurface() {
   } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<RecordingItemView | null>(null);
   const [inspectOpen, setInspectOpen] = useState(false);
+  const inspectOpenRef = useRef(inspectOpen);
+  inspectOpenRef.current = inspectOpen;
   const slotVideoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
   const activeSlotRef = useRef<0 | 1>(0);
@@ -761,7 +764,7 @@ export default function CameraSurface() {
         setActiveRec(null);
         setJumpTime('');
         seekOffset.current = 0;
-        playOnReady.current = true;
+        playOnReady.current = !inspectOpenRef.current;
       }
       setBusyAction('recordings');
       try {
@@ -778,7 +781,7 @@ export default function CameraSurface() {
           setRecItems(items);
           setData(prev => prev ? { ...prev, recordings: { ...prev.recordings, dates: res.data!.dates } } : prev);
           if (!activeRec || !items.some(i => i.relPath === activeRec.relPath && i.bucket === activeRec.bucket)) {
-            playOnReady.current = true;
+            playOnReady.current = !inspectOpenRef.current;
           }
           setActiveRec(prev => {
             if (prev && res.data!.items.some(i => i.relPath === prev.relPath && i.bucket === prev.bucket)) {
@@ -1629,24 +1632,55 @@ export default function CameraSurface() {
     }
   }, []);
 
+  const pauseBackgroundPlayback = useCallback(() => {
+    playOnReady.current = false;
+    for (const slot of [0, 1] as const) {
+      const el = slotVideoRefs.current[slot];
+      if (el) {
+        el.pause();
+        el.muted = true;
+      }
+    }
+    setPaused(true);
+  }, []);
+
   const attemptPlay = useCallback((video: HTMLVideoElement, slot: 0 | 1) => {
+    if (inspectOpenRef.current) {
+      video.pause();
+      video.muted = true;
+      setPaused(true);
+      return Promise.resolve();
+    }
     const source = video.currentSrc;
     video.muted = slot === activeSlotRef.current ? mutedRef.current : true;
     return video.play().catch(async error => {
-      if (slot !== activeSlotRef.current || video !== slotVideoRefs.current[slot] || video.currentSrc !== source || error.name === 'AbortError') return;
+      if (inspectOpenRef.current || slot !== activeSlotRef.current || video !== slotVideoRefs.current[slot] || video.currentSrc !== source || error.name === 'AbortError') return;
       if (error.name === 'NotAllowedError' && !video.muted) {
         video.muted = true;
         mutedRef.current = true;
         setMuted(true);
         try {
+          if (inspectOpenRef.current) return;
           await video.play();
           return;
         } catch { /* Show the manual control if muted playback is also blocked. */ }
       }
-      if (slot === activeSlotRef.current && video === slotVideoRefs.current[slot] && video.currentSrc === source) {
+      if (!inspectOpenRef.current && slot === activeSlotRef.current && video === slotVideoRefs.current[slot] && video.currentSrc === source) {
         setPaused(video.paused);
       }
     });
+  }, []);
+
+  useEffect(() => {
+    inspectOpenRef.current = inspectOpen;
+    if (inspectOpen) {
+      pauseBackgroundPlayback();
+    }
+  }, [inspectOpen, pauseBackgroundPlayback]);
+
+  useEffect(() => () => {
+    slotVideoRefs.current[0]?.pause();
+    slotVideoRefs.current[1]?.pause();
   }, []);
 
   useEffect(() => {
@@ -1663,9 +1697,9 @@ export default function CameraSurface() {
   useEffect(() => {
     for (const slot of [0, 1] as const) {
       const el = slotVideoRefs.current[slot];
-      if (el) el.muted = slot === activeSlot ? muted : true;
+      if (el) el.muted = slot === activeSlot && !inspectOpen ? muted : true;
     }
-  }, [muted, activeSlot, videoSlots]);
+  }, [muted, activeSlot, videoSlots, inspectOpen]);
 
   // Keep slots synced when activeRec is changed externally (e.g. loadRecordings initial pick / date switch)
   useEffect(() => {
@@ -1730,9 +1764,8 @@ export default function CameraSurface() {
       setVideoSlots(nextSlots);
     };
 
-    if (tab !== 'recordings') {
-      slotVideoRefs.current[0]?.pause();
-      slotVideoRefs.current[1]?.pause();
+    if (tab !== 'recordings' || inspectOpen) {
+      pauseBackgroundPlayback();
       clearStandbySlot();
       return;
     }
@@ -1756,9 +1789,10 @@ export default function CameraSurface() {
     } else if (recStatus === 'playing' || !activeRec || recBucket !== 'raw' || !nextClip || nextClip.recordingActive) {
       clearStandbySlot();
     }
-  }, [tab, recBucket, activeSlot, recStatus, activeRec, nextClip, releaseVideoElement]);
+  }, [tab, recBucket, activeSlot, recStatus, activeRec, nextClip, inspectOpen, pauseBackgroundPlayback, releaseVideoElement]);
 
   const selectRecording = useCallback((item: RecordingItemView, forceRefresh = false, offset = 0, stayPaused = false) => {
+    const shouldStayPaused = stayPaused || inspectOpenRef.current;
     const clampedOffset = Math.max(0, offset);
     previewRef.current = null;
     setPreview(null);
@@ -1799,7 +1833,7 @@ export default function CameraSurface() {
       setActiveRec(item);
 
       if (nextVideo) {
-        nextVideo.muted = muted;
+        nextVideo.muted = inspectOpenRef.current ? true : mutedRef.current;
         nextVideo.playbackRate = playbackRate;
         if (nextVideo.readyState >= 1) {
           const maxSafe = Number.isFinite(nextVideo.duration) && nextVideo.duration > 0.5
@@ -1821,7 +1855,7 @@ export default function CameraSurface() {
         seekOffset.current = clampedOffset;
       }
 
-      if (stayPaused) {
+      if (shouldStayPaused) {
         playOnReady.current = false;
         nextVideo?.pause();
         setPaused(true);
@@ -1857,7 +1891,7 @@ export default function CameraSurface() {
       } else {
         seekOffset.current = clampedOffset;
       }
-      if (stayPaused) {
+      if (shouldStayPaused) {
         playOnReady.current = false;
         video?.pause();
         setPaused(true);
@@ -1879,11 +1913,11 @@ export default function CameraSurface() {
     videoSlotsRef.current = res.slots;
     setVideoSlots(res.slots);
     standbyFailedRef.current = false;
-    playOnReady.current = !stayPaused;
+    playOnReady.current = !shouldStayPaused;
     seekOffset.current = clampedOffset;
     setActiveRec(item);
     setRecStatus('loading');
-  }, [attemptPlay, muted, playbackRate, releaseVideoElement]);
+  }, [attemptPlay, playbackRate, releaseVideoElement]);
 
   const applyClipMarkState = useCallback((relPath: string, marked: boolean, markedAt: number | null) => {
     setRecItems(prev => prev.map(entry => (
@@ -2070,18 +2104,18 @@ export default function CameraSurface() {
     void loadRecordings(recBucket, recDate);
   };
 
-  const seekPeriod = (second: number) => {
+  const seekPeriod = useCallback((second: number) => {
     previewRef.current = null;
     setPreview(null);
     const video = getActiveVideo();
     if (!period) {
-      if (activeRec?.bucket === 'saved' && video) video.currentTime = second;
+      if (activeRecRef.current?.bucket === 'saved' && video) video.currentTime = second;
       return;
     }
     const target = Math.max(period.start, Math.min(period.end - 1, second));
-    const hit = locateRecording(recItems, target, segmentSeconds);
+    const hit = locateRecording(recItemsRef.current, target, segmentSeconds);
     if (!hit) return;
-    if (video && video.readyState >= 1 && hit.clip.relPath === activeRec?.relPath) {
+    if (video && video.readyState >= 1 && hit.clip.relPath === activeRecRef.current?.relPath) {
       const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
         ? Math.max(0, video.duration - 0.5)
         : hit.offset;
@@ -2093,17 +2127,18 @@ export default function CameraSurface() {
     } else {
       selectRecording(hit.clip, false, hit.offset, Boolean(video?.paused && !video.ended));
     }
-  };
+  }, [getActiveVideo, period, segmentSeconds, selectRecording]);
 
-  const togglePlayback = () => {
+  const togglePlayback = useCallback(() => {
+    if (inspectOpenRef.current) return;
     const video = getActiveVideo();
     if (!video) return;
     playOnReady.current = false;
-    if (video.paused) void video.play().catch(() => setPaused(true));
+    if (video.paused) void attemptPlay(video, activeSlotRef.current);
     else video.pause();
-  };
+  }, [attemptPlay, getActiveVideo]);
 
-  const seekRecordingBy = (deltaSec: number) => {
+  const seekRecordingBy = useCallback((deltaSec: number) => {
     const el = getActiveVideo();
     const curClip = videoSlotsRef.current[activeSlotRef.current].clip ?? activeRecRef.current;
     if (!curClip) return;
@@ -2114,69 +2149,143 @@ export default function CameraSurface() {
       videoReadyState: el?.readyState ?? 0,
       videoSeeking: Boolean(el?.seeking),
     });
-    if (period && curClip.bucket === 'raw') return seekPeriod(startSecond(curClip) + effective + deltaSec);
+    if (period && curClip.bucket === 'raw') {
+      seekPeriod(startSecond(curClip) + effective + deltaSec);
+      return;
+    }
     if (!el) return;
     const maxDur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
     const targetSec = Math.max(0, Math.min(maxDur, effective + deltaSec));
     logicalClipTimeRef.current = targetSec;
     pendingSeekRef.current = targetSec;
     el.currentTime = targetSec;
-  };
+  }, [getActiveVideo, period, seekPeriod]);
+
+  const togglePlaybackFullscreen = useCallback(() => {
+    if (!document.fullscreenEnabled) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    } else {
+      void playerPanel.current?.requestFullscreen().catch(() => undefined);
+    }
+  }, []);
+
+  const stepAdjacentClip = useCallback((direction: -1 | 1) => {
+    const curClip = videoSlotsRef.current[activeSlotRef.current].clip ?? activeRecRef.current;
+    const target = resolveAdjacentPlaybackClip({
+      items: recItemsRef.current,
+      active: curClip,
+      bucket: recBucket,
+      direction,
+    });
+    if (target) {
+      selectRecording(target, false, 0, false);
+    }
+  }, [recBucket, selectRecording]);
 
   useEffect(() => {
-    if (tab === 'recordings') {
+    if (tab === 'recordings' && !inspectOpenRef.current) {
       playOnReady.current = true;
       playbackArea.current?.focus({ preventScroll: true });
     }
   }, [tab]);
 
-  // Support B shortcut anywhere in normal recordings tab (even if focus isn't inside playbackArea)
+  // Unified global playback keyboard shortcuts matching CameraInspectDialog
   useEffect(() => {
     if (tab !== 'recordings' || inspectOpen) return;
     const onWindowKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
         return;
       }
-      if (event.key.toLowerCase() !== 'b' || event.repeat) return;
+      if (document.querySelector('[role="alertdialog"]')) return;
       const target = event.target;
-      if (
-        target instanceof HTMLElement &&
-        (target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"]'))
-      ) {
+      if (target instanceof HTMLElement) {
+        const ownerDialog = playbackArea.current?.closest('[role="dialog"]');
+        const targetDialog = target.closest('[role="dialog"], [role="alertdialog"]');
+        if (targetDialog && targetDialog !== ownerDialog) return;
+        if (target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"], [role="alertdialog"]')) {
+          return;
+        }
+      }
+
+      const lower = event.key.toLowerCase();
+      if (lower === 'b' && !event.repeat) {
+        const rel = videoSlotsRef.current[activeSlotRef.current].clip?.relPath || activeRecRef.current?.relPath;
+        const current = rel
+          ? (recItemsRef.current.find(i => i.relPath === rel) ?? videoSlotsRef.current[activeSlotRef.current].clip ?? activeRecRef.current)
+          : null;
+        if (!current || current.bucket !== 'raw') return;
+        event.preventDefault();
+        event.stopPropagation();
+        revealControls();
+        void handleToggleMark(current);
         return;
       }
-      const rel = videoSlotsRef.current[activeSlotRef.current].clip?.relPath || activeRecRef.current?.relPath;
-      const current = rel
-        ? (recItemsRef.current.find(i => i.relPath === rel) ?? videoSlotsRef.current[activeSlotRef.current].clip ?? activeRecRef.current)
-        : null;
-      if (!current || current.bucket !== 'raw') return;
-      event.preventDefault();
-      event.stopPropagation();
-      void handleToggleMark(current);
+
+      if (!activeRecRef.current) return;
+
+      if (lower === 'f' && !event.repeat && document.fullscreenEnabled) {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePlaybackFullscreen();
+        return;
+      }
+
+      if ((event.code === 'Space' || event.key === ' ') && !event.repeat) {
+        if (target instanceof HTMLElement && target.closest('button, a, [role="button"]')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        revealControls();
+        togglePlayback();
+        return;
+      }
+
+      if (event.key === 'Enter' && !event.repeat) {
+        if (target !== playbackArea.current && target !== playerPanel.current && !(target instanceof HTMLVideoElement)) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        revealControls();
+        togglePlayback();
+        return;
+      }
+
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        event.stopPropagation();
+        revealControls();
+        seekRecordingBy(event.key === 'ArrowLeft' ? -10 : 10);
+        return;
+      }
+
+      if (event.key === '[' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        event.stopPropagation();
+        revealControls();
+        stepAdjacentClip(-1);
+        return;
+      }
+
+      if (event.key === ']' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        event.stopPropagation();
+        revealControls();
+        stepAdjacentClip(1);
+      }
     };
     window.addEventListener('keydown', onWindowKeyDown, true);
     return () => window.removeEventListener('keydown', onWindowKeyDown, true);
-  }, [tab, inspectOpen, handleToggleMark]);
-
-  const handlePlaybackKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (inspectOpen || !activeRec || event.defaultPrevented || event.nativeEvent.isComposing ||
-        event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const target = event.target;
-    // The plugin itself lives in a dialog. Exclude only nested dialogs and portalled controls.
-    if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target) ||
-        target.closest('[role="dialog"], [role="alertdialog"]') !== event.currentTarget.closest('[role="dialog"], [role="alertdialog"]') ||
-        target.isContentEditable || target.closest('input:not([type="range"]), textarea, select, [role="combobox"]')) return;
-    const toggle = event.code === 'Space' || event.key === ' ' || event.key === 'Enter';
-    if (!toggle && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-    if (toggle && target.closest('button, a, [role="button"]')) return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (toggle) {
-      if (!event.repeat) togglePlayback();
-    } else {
-      seekRecordingBy(event.key === 'ArrowLeft' ? -10 : 10);
-    }
-  };
+  }, [
+    tab,
+    inspectOpen,
+    handleToggleMark,
+    revealControls,
+    seekRecordingBy,
+    stepAdjacentClip,
+    togglePlayback,
+    togglePlaybackFullscreen,
+  ]);
 
   if (loading && !data) {
     return (
@@ -2739,7 +2848,6 @@ export default function CameraSurface() {
       {tab === 'recordings' && (
         <div
           ref={playbackArea}
-          onKeyDownCapture={handlePlaybackKey}
           tabIndex={-1}
           className="grid min-h-0 flex-1 gap-3 outline-none lg:grid-cols-[minmax(0,1fr)_312px] lg:overflow-hidden"
           onClick={event => {
@@ -2753,7 +2861,7 @@ export default function CameraSurface() {
             ref={playerPanel}
             tabIndex={-1}
             aria-label="录像播放器"
-            aria-keyshortcuts="ArrowLeft ArrowRight Space Enter"
+            aria-keyshortcuts="ArrowUp ArrowDown BracketLeft BracketRight ArrowLeft ArrowRight Space KeyF KeyB"
             onPointerMove={fullscreen ? revealControls : undefined}
             onPointerDown={fullscreen ? revealControls : undefined}
             onKeyDown={fullscreen ? revealControls : undefined}
@@ -2801,8 +2909,8 @@ export default function CameraSurface() {
                       size="xs"
                       variant="default"
                       onClick={() => {
-                        slotVideoRefs.current[0]?.pause();
-                        slotVideoRefs.current[1]?.pause();
+                        inspectOpenRef.current = true;
+                        pauseBackgroundPlayback();
                         setInspectOpen(true);
                       }}
                     >
@@ -2907,12 +3015,18 @@ export default function CameraSurface() {
                           slotVideoRefs.current[slot] = el;
                         }}
                         src={slotSrc || undefined}
-                        muted={isActive ? muted : true}
+                        muted={isActive && !inspectOpen ? muted : true}
                         preload="auto"
                         playsInline
                         aria-hidden={!isActive}
                         tabIndex={isActive ? undefined : -1}
-                        onPlay={() => {
+                        onPlay={e => {
+                          if (inspectOpenRef.current) {
+                            e.currentTarget.pause();
+                            e.currentTarget.muted = true;
+                            setPaused(true);
+                            return;
+                          }
                           if (slot !== activeSlotRef.current) return;
                           setPaused(false);
                         }}
@@ -2944,7 +3058,7 @@ export default function CameraSurface() {
                         onLoadedMetadata={e => {
                           if (slot !== activeSlotRef.current) return;
                           const video = e.currentTarget;
-                          video.muted = mutedRef.current;
+                          video.muted = inspectOpenRef.current ? true : mutedRef.current;
                           video.playbackRate = playbackRate;
                           const maxSafe = Number.isFinite(video.duration) && video.duration > 0.5
                             ? Math.max(0, video.duration - 0.5)
@@ -2978,15 +3092,20 @@ export default function CameraSurface() {
                             slotLoadedSrcRef.current[slot] = expectedSrc;
                           }
                           if (slot !== activeSlotRef.current) return;
-                          video.muted = mutedRef.current;
+                          video.muted = inspectOpenRef.current ? true : mutedRef.current;
                           setRecStatus('playing');
+                          if (inspectOpenRef.current) {
+                            video.pause();
+                            setPaused(true);
+                            return;
+                          }
                           // Consume once per source: buffering must not undo a manual pause.
                           if (!playOnReady.current) return;
                           playOnReady.current = false;
                           void attemptPlay(video, slot);
                         }}
                         onPlaying={() => {
-                          if (slot !== activeSlotRef.current) return;
+                          if (inspectOpenRef.current || slot !== activeSlotRef.current) return;
                           setRecStatus('playing');
                         }}
                         onError={() => {
@@ -2997,7 +3116,7 @@ export default function CameraSurface() {
                           setRecStatus('error');
                         }}
                         onEnded={() => {
-                          if (slot !== activeSlotRef.current) return;
+                          if (inspectOpenRef.current || slot !== activeSlotRef.current) return;
                           if (recBucket === 'raw' && nextClip) {
                             selectRecording(nextClip);
                           }
@@ -3070,9 +3189,9 @@ export default function CameraSurface() {
                 {(period || activeRec.bucket === 'saved') && (
                   <div className="flex flex-col gap-1 text-xs tabular-nums">
                     <div className="flex flex-wrap items-center gap-2">
-                      <Button size="xs" onClick={togglePlayback}>{paused ? '播放' : '暂停'}</Button>
+                      <Button size="xs" title="空格 播放/暂停" onClick={togglePlayback}>{paused ? '播放' : '暂停'}</Button>
                       <strong className="text-primary">{playbackClock(preview ?? (period ? position : elapsed))}</strong>
-                      <span className="flex-1 text-muted-foreground">拖动查看整个时段</span>
+                      <span className="flex-1 truncate text-muted-foreground">拖动进度 · ↑/↓ 切片段 · ←/→ ±10s · F 全屏</span>
                       <Button size="xs" variant="ghost" onClick={() => setMuted(v => !v)}>{muted ? '取消静音' : '静音'}</Button>
                       {fullscreen && (
                         <Button size="xs" variant="ghost" onClick={() => setFitFrame(v => !v)}>
@@ -3080,10 +3199,7 @@ export default function CameraSurface() {
                         </Button>
                       )}
                       {document.fullscreenEnabled && (
-                        <Button size="xs" variant="ghost" onClick={() => {
-                          if (document.fullscreenElement) void document.exitFullscreen();
-                          else void playerPanel.current?.requestFullscreen();
-                        }}>{fullscreen ? '退出全屏' : '切换全屏'}</Button>
+                        <Button size="xs" variant="ghost" title="快捷键 F 切换全屏" onClick={togglePlaybackFullscreen}>{fullscreen ? '退出全屏' : '切换全屏'}</Button>
                       )}
                     </div>
                     <input type="range" aria-label="整个时段进度" className="h-6 w-full cursor-pointer accent-primary"

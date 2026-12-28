@@ -122,6 +122,8 @@ export function CameraInspectDialog({
     [chronological],
   );
 
+  const openRef = useRef(open);
+  openRef.current = open;
   const stageRef = useRef<HTMLDivElement>(null);
   const slotVideoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
   const activeSlotRef = useRef<0 | 1>(0);
@@ -187,20 +189,27 @@ export function CameraInspectDialog({
   }, []);
 
   const attemptPlay = useCallback((video: HTMLVideoElement, slot: 0 | 1) => {
+    if (!openRef.current) {
+      video.pause();
+      video.muted = true;
+      setPaused(true);
+      return Promise.resolve();
+    }
     const source = video.currentSrc;
     video.muted = slot === activeSlotRef.current ? mutedRef.current : true;
     return video.play().catch(async error => {
-      if (slot !== activeSlotRef.current || video !== slotVideoRefs.current[slot] || video.currentSrc !== source || error.name === 'AbortError') return;
+      if (!openRef.current || slot !== activeSlotRef.current || video !== slotVideoRefs.current[slot] || video.currentSrc !== source || error.name === 'AbortError') return;
       if (error.name === 'NotAllowedError' && !video.muted) {
         video.muted = true;
         mutedRef.current = true;
         setMuted(true);
         try {
+          if (!openRef.current) return;
           await video.play();
           return;
         } catch { /* Show manual play control if muted playback is also blocked. */ }
       }
-      if (slot === activeSlotRef.current && video === slotVideoRefs.current[slot] && video.currentSrc === source) {
+      if (openRef.current && slot === activeSlotRef.current && video === slotVideoRefs.current[slot] && video.currentSrc === source) {
         setPaused(video.paused);
       }
     });
@@ -781,7 +790,13 @@ export function CameraInspectDialog({
                       playsInline
                       aria-hidden={!isActive}
                       tabIndex={isActive ? undefined : -1}
-                      onPlay={() => {
+                      onPlay={e => {
+                        if (!openRef.current) {
+                          e.currentTarget.pause();
+                          e.currentTarget.muted = true;
+                          setPaused(true);
+                          return;
+                        }
                         if (slot !== activeSlotRef.current) return;
                         setPaused(false);
                       }}
@@ -839,6 +854,11 @@ export function CameraInspectDialog({
                         if (expectedSrc && video.getAttribute('src') === expectedSrc && video.readyState >= 2) {
                           slotLoadedSrcRef.current[slot] = expectedSrc;
                         }
+                        if (!openRef.current) {
+                          video.pause();
+                          video.muted = true;
+                          return;
+                        }
                         if (slot !== activeSlotRef.current) return;
                         video.muted = mutedRef.current;
                         setRecStatus('playing');
@@ -858,7 +878,7 @@ export function CameraInspectDialog({
                         setRecStatus('error');
                       }}
                       onEnded={() => {
-                        if (slot !== activeSlotRef.current) return;
+                        if (!openRef.current || slot !== activeSlotRef.current) return;
                         if (activeIndex + 1 < chronological.length) {
                           selectIndex(activeIndex + 1, 0, false);
                         } else {
