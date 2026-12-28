@@ -27,8 +27,9 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.dng': 'image/x-adobe-dng',
 };
 
-const BROWSER_NATIVE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+const BROWSER_NATIVE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
 const DIRECT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
+const FULL_TRANSCODE_MAX_EDGE = 4096;
 
 export class PhotosMediaError extends Error {
   constructor(readonly status: number, message: string) {
@@ -361,8 +362,32 @@ export async function servePhotosMedia(
     const source = await resolveOriginalSource(paths, row);
     if (!source) throw new PhotosMediaError(404, 'Photo source file missing');
     const ext = extname(source.filePath).toLowerCase();
+    const inlineView = url.searchParams.get('inline') === '1';
+
+    if (inlineView && !BROWSER_NATIVE_EXTS.has(ext)) {
+      const fullCandidate = resolve(paths.previewsDir, `${photoId.slice(0, 2)}/${photoId}.full.jpg`);
+      let resolvedFull = await resolveContainedRegularFile(paths.previewsDir, fullCandidate);
+      if (!resolvedFull) {
+        const ok = await convertJpegOnDemand(source.filePath, fullCandidate, FULL_TRANSCODE_MAX_EDGE, 92);
+        if (ok) {
+          resolvedFull = await resolveContainedRegularFile(paths.previewsDir, fullCandidate);
+        }
+      }
+      if (!resolvedFull) {
+        const previewCandidate = resolve(paths.previewsDir, `${photoId.slice(0, 2)}/${photoId}.jpg`);
+        resolvedFull = await resolveContainedRegularFile(paths.previewsDir, previewCandidate);
+      }
+      if (!resolvedFull) {
+        const thumbRel = row.thumb_rel_path || `${photoId.slice(0, 2)}/${photoId}.jpg`;
+        resolvedFull = await resolveContainedRegularFile(paths.thumbsDir, resolve(paths.thumbsDir, thumbRel));
+      }
+      if (!resolvedFull) throw new PhotosMediaError(404, 'Original image unavailable for browser preview');
+      await streamFileResponse(incoming, response, resolvedFull.filePath, resolvedFull.size, 'image/jpeg');
+      return;
+    }
+
     const mime = IMAGE_MIME_BY_EXT[ext] ?? 'application/octet-stream';
-    const download = url.searchParams.get('download') === '1';
+    const download = !inlineView && url.searchParams.get('download') === '1';
     const info = await stat(source.filePath);
     await streamFileResponse(
       incoming,

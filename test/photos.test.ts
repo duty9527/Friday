@@ -380,6 +380,13 @@ test('photos-media HMAC signing, verification, and HTTP thumb/preview/original s
     const origResp = await fetch(`${base}${photo.originalUrl}`);
     assert.equal(origResp.status, 200);
     assert.match(origResp.headers.get('content-disposition') || '', /attachment/);
+
+    assert.ok(photo.viewOriginalUrl, 'photo view must include inline viewOriginalUrl');
+    const inlineOrigResp = await fetch(`${base}${photo.viewOriginalUrl}`);
+    assert.equal(inlineOrigResp.status, 200);
+    assert.match(inlineOrigResp.headers.get('content-type') || '', /^image\/jpeg/);
+    assert.equal(inlineOrigResp.headers.get('content-disposition'), null);
+    assert.ok((await inlineOrigResp.arrayBuffer()).byteLength > 0);
   } finally {
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     rmSync(ws.root, { recursive: true, force: true });

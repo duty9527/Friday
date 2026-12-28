@@ -216,6 +216,7 @@ function decoratePhotoView(photo, cfg, secret) {
     thumbUrl: `/media/photos/thumb/${photo.id}.jpg?exp=${expSec}&sig=${thumbSig}`,
     previewUrl: `/media/photos/preview/${photo.id}.jpg?exp=${expSec}&sig=${previewSig}`,
     originalUrl: `/media/photos/original/${photo.id}?exp=${expSec}&sig=${origSig}&download=1`,
+    viewOriginalUrl: `/media/photos/original/${photo.id}?exp=${expSec}&sig=${origSig}&inline=1`,
   };
 }
 
@@ -1396,7 +1397,8 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           trash_flag = excluded.trash_flag,
           is_sensitive = excluded.is_sensitive,
           manual_keep = excluded.manual_keep,
-          manual_override = 1
+          manual_override = 1,
+          error = NULL
       `).run(
         photoId,
         nextCategory ?? '其他',

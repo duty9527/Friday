@@ -9,6 +9,7 @@ import {
   ImagesIcon,
   LayersIcon,
   MapPinIcon,
+  Maximize2Icon,
   PlayIcon,
   RefreshCwIcon,
   RotateCcwIcon,
@@ -21,8 +22,10 @@ import {
   TagIcon,
   Trash2Icon,
   XIcon,
+  ZoomInIcon,
 } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PhotoLightboxDialog, type LightboxPhotoItem } from './PhotoLightboxDialog';
 import { ConfirmActionDialog } from '@/components/shared/ConfirmActionDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -81,6 +84,7 @@ interface PhotoItemView {
   thumbUrl: string;
   previewUrl: string;
   originalUrl: string;
+  viewOriginalUrl?: string;
   matchScore?: number;
   vectorSimilarity?: number | null;
   matchReasons?: string[];
@@ -212,6 +216,7 @@ export default function PhotosSurface() {
   const [selectedYear, setSelectedYear] = useState<string>('all');
   const [sortOrder, setSortOrder] = useState<string>('taken_desc');
   const [sensitiveOnly, setSensitiveOnly] = useState(false);
+  const [failedOnly, setFailedOnly] = useState(false);
   const [pageOffset, setPageOffset] = useState(0);
   const [galleryData, setGalleryData] = useState<PhotoListPayload>({ total: 0, limit: PAGE_SIZE, offset: 0, items: [] });
   const [galleryLoading, setGalleryLoading] = useState(false);
@@ -244,12 +249,14 @@ export default function PhotosSurface() {
   const [cfgEnableHdOcr, setCfgEnableHdOcr] = useState(true);
   const [savingCfg, setSavingCfg] = useState(false);
 
-  // Detail modal
+  // Detail modal & original-image lightbox
   const [detailOpen, setDetailOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailData, setDetailData] = useState<PhotoDetailPayload | null>(null);
   const [editCategory, setEditCategory] = useState('');
   const [detailBusy, setDetailBusy] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [lightboxPhoto, setLightboxPhoto] = useState<LightboxPhotoItem | null>(null);
 
   // Confirm soft-trash dialog
   const [pendingTrashConfirm, setPendingTrashConfirm] = useState<{
@@ -321,7 +328,8 @@ export default function PhotosSurface() {
     setGalleryLoading(true);
     try {
       const res = await callPhotos<PhotoListPayload>('list', {
-        category: selectedCategory,
+        category: failedOnly ? 'all' : selectedCategory,
+        status: failedOnly ? 'error' : undefined,
         year: selectedYear,
         sort: sortOrder,
         sensitiveOnly,
@@ -337,7 +345,7 @@ export default function PhotosSurface() {
     } finally {
       if (mountedRef.current) setGalleryLoading(false);
     }
-  }, [authExpired, callPhotos, pageOffset, selectedCategory, selectedYear, sensitiveOnly, sortOrder]);
+  }, [authExpired, callPhotos, failedOnly, pageOffset, selectedCategory, selectedYear, sensitiveOnly, sortOrder]);
 
   const loadTrashReview = useCallback(async () => {
     if (authExpired) return;
@@ -702,6 +710,32 @@ export default function PhotosSurface() {
   const totalPages = Math.max(1, Math.ceil(galleryData.total / PAGE_SIZE));
   const currentPage = Math.floor(pageOffset / PAGE_SIZE) + 1;
 
+  const lightboxNavItems = useMemo(() => {
+    if (activeTab === 'trash-review') return trashReviewData.items;
+    if (activeTab === 'settings') return trashBinData.items;
+    return activeItems;
+  }, [activeItems, activeTab, trashBinData.items, trashReviewData.items]);
+
+  const lightboxIndex = useMemo(
+    () => (lightboxPhoto ? lightboxNavItems.findIndex(item => item.id === lightboxPhoto.id) : -1),
+    [lightboxNavItems, lightboxPhoto],
+  );
+
+  const openPhotoLightbox = useCallback((photo: LightboxPhotoItem) => {
+    setLightboxPhoto(photo);
+    setLightboxOpen(true);
+  }, []);
+
+  const stepLightbox = useCallback((delta: -1 | 1) => {
+    if (lightboxIndex < 0) return;
+    const next = lightboxNavItems[lightboxIndex + delta];
+    if (!next) return;
+    setLightboxPhoto(next);
+    if (detailOpen) {
+      void openPhotoDetail(next.id);
+    }
+  }, [detailOpen, lightboxIndex, lightboxNavItems, openPhotoDetail]);
+
   const categoryOptions = useMemo(
     () => dashboard?.config.categories ?? [],
     [dashboard?.config.categories],
@@ -957,10 +991,11 @@ export default function PhotosSurface() {
             <Button
               type="button"
               size="xs"
-              variant={selectedCategory === 'all' && !sensitiveOnly ? 'default' : 'outline'}
+              variant={selectedCategory === 'all' && !sensitiveOnly && !failedOnly ? 'default' : 'outline'}
               onClick={() => {
                 setSelectedCategory('all');
                 setSensitiveOnly(false);
+                setFailedOnly(false);
                 setPageOffset(0);
               }}
             >
@@ -971,10 +1006,11 @@ export default function PhotosSurface() {
                 key={cat.name}
                 type="button"
                 size="xs"
-                variant={selectedCategory === cat.name && !sensitiveOnly ? 'default' : 'outline'}
+                variant={selectedCategory === cat.name && !sensitiveOnly && !failedOnly ? 'default' : 'outline'}
                 onClick={() => {
                   setSelectedCategory(cat.name);
                   setSensitiveOnly(false);
+                  setFailedOnly(false);
                   setPageOffset(0);
                 }}
               >
@@ -985,21 +1021,39 @@ export default function PhotosSurface() {
             <Button
               type="button"
               size="xs"
-              variant={selectedCategory === 'unclassified' && !sensitiveOnly ? 'default' : 'outline'}
+              variant={selectedCategory === 'unclassified' && !sensitiveOnly && !failedOnly ? 'default' : 'outline'}
               onClick={() => {
                 setSelectedCategory('unclassified');
                 setSensitiveOnly(false);
+                setFailedOnly(false);
                 setPageOffset(0);
               }}
             >
               未分类 ({stats?.pending ?? 0})
             </Button>
+            {(stats?.failed ?? 0) > 0 && (
+              <Button
+                type="button"
+                size="xs"
+                variant={failedOnly ? 'destructive' : 'outline'}
+                onClick={() => {
+                  setFailedOnly(prev => !prev);
+                  setSensitiveOnly(false);
+                  setSelectedCategory('all');
+                  setPageOffset(0);
+                }}
+              >
+                <AlertTriangleIcon className="size-3" />
+                <span>识别失败 ({stats?.failed})</span>
+              </Button>
+            )}
             <Button
               type="button"
               size="xs"
               variant={sensitiveOnly ? 'destructive' : 'outline'}
               onClick={() => {
                 setSensitiveOnly(prev => !prev);
+                setFailedOnly(false);
                 setSelectedCategory('all');
                 setPageOffset(0);
               }}
@@ -1580,14 +1634,36 @@ export default function PhotosSurface() {
             <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto overscroll-contain px-6 py-4 md:grid-cols-[minmax(0,1.25fr)_minmax(320px,1fr)] md:overflow-hidden">
               {/* Preview Image (pinned full-height on desktop so right-pane scrolling never clips image) */}
               <div className="flex flex-col gap-2.5 md:min-h-0 md:overflow-hidden">
-                <div className="flex min-h-56 items-center justify-center overflow-hidden rounded-xl border bg-muted/40 p-2 md:min-h-0 md:flex-1">
-                  <img
-                    src={detailData.photo.previewUrl}
-                    alt={detailData.photo.caption || detailData.photo.fileName}
-                    className="max-h-[50dvh] max-w-full rounded-md object-contain md:max-h-full"
-                  />
+                <div className="group relative flex min-h-56 items-center justify-center overflow-hidden rounded-xl border bg-muted/40 p-2 md:min-h-0 md:flex-1">
+                  <button
+                    type="button"
+                    aria-label="点击查看原图并缩放"
+                    title="点击查看原图（支持滚轮缩放、拖拽、全屏）"
+                    onClick={() => openPhotoLightbox(detailData.photo)}
+                    className="flex h-full min-h-0 w-full cursor-zoom-in items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <img
+                      src={detailData.photo.previewUrl}
+                      alt={detailData.photo.caption || detailData.photo.fileName}
+                      className="max-h-[50dvh] max-w-full rounded-md object-contain md:max-h-full"
+                    />
+                  </button>
+                  <span className="pointer-events-none absolute right-2.5 bottom-2.5 inline-flex items-center gap-1 rounded-md bg-black/65 px-2 py-1 text-[11px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+                    <ZoomInIcon className="size-3" />
+                    <span>点击查看大图</span>
+                  </span>
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  <Button
+                    id="photo-detail-view-original"
+                    type="button"
+                    size="xs"
+                    variant="default"
+                    onClick={() => openPhotoLightbox(detailData.photo)}
+                  >
+                    <Maximize2Icon className="size-3.5" />
+                    <span>查看原图</span>
+                  </Button>
                   <a
                     href={detailData.photo.originalUrl}
                     download={detailData.photo.fileName}
@@ -1653,12 +1729,22 @@ export default function PhotosSurface() {
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={detailBusy || editCategory === (detailData.photo.category || '其他')}
+                    disabled={detailBusy || (detailData.photo.aiStatus === 'done' && editCategory === (detailData.photo.category || '其他'))}
                     onClick={() => void saveCategoryOverride()}
                   >
                     保存分类
                   </Button>
                 </div>
+
+                {detailData.photo.aiStatus === 'error' && detailData.photo.error && (
+                  <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-destructive">
+                    <div className="mb-1 flex items-center gap-1 font-medium">
+                      <AlertTriangleIcon className="size-3.5 shrink-0" />
+                      <span>AI 识别失败原因</span>
+                    </div>
+                    <p className="break-words leading-relaxed">{detailData.photo.error}</p>
+                  </div>
+                )}
 
                 {detailData.photo.caption && (
                   <div className="rounded-lg border bg-muted/20 p-2.5">
@@ -1802,6 +1888,18 @@ export default function PhotosSurface() {
           )}
         </DialogPopup>
       </Dialog>
+
+      {/* Original Image Fullscreen Zoom/Pan Viewer */}
+      <PhotoLightboxDialog
+        open={lightboxOpen}
+        onOpenChange={setLightboxOpen}
+        photo={lightboxPhoto}
+        hasPrev={lightboxIndex > 0}
+        hasNext={lightboxIndex >= 0 && lightboxIndex + 1 < lightboxNavItems.length}
+        onPrev={() => stepLightbox(-1)}
+        onNext={() => stepLightbox(1)}
+        positionLabel={lightboxIndex >= 0 ? `${lightboxIndex + 1} / ${lightboxNavItems.length}` : undefined}
+      />
 
       {/* Soft-Trash Confirmation Dialog */}
       <ConfirmActionDialog
