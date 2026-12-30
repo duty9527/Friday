@@ -1089,26 +1089,12 @@ finally:
 });
 
 test('5. CS80 scene classifiers & inbound preview formatter accurately distinguish mutating actions from readonly queries', () => {
-  assert.deepEqual(classifyPluginCs80Scene('tv-ir', 'press', { key: 'ok' })?.scene, 'operating_tv');
-  assert.equal(classifyPluginCs80Scene('tv-ir', 'status', {}), undefined);
-  assert.equal(classifyPluginCs80Scene('tv-ir', 'press', { key: 'ok', dryRun: true }), undefined);
-
-  assert.deepEqual(classifyPluginCs80Scene('tv-agent', 'open_app', { app: 'bili' })?.scene, 'operating_tv');
-  assert.deepEqual(classifyPluginCs80Scene('tv-agent', 'volume', { level: 30 })?.scene, 'operating_tv');
-  assert.equal(classifyPluginCs80Scene('tv-agent', 'volume', {}), undefined);
-  assert.equal(classifyPluginCs80Scene('tv-agent', 'cast', { op: 'info' }), undefined);
-  assert.deepEqual(classifyPluginCs80Scene('tv-agent', 'cast', { op: 'play', url: 'http://x' })?.scene, 'operating_tv');
-
   assert.deepEqual(classifyPluginCs80Scene('miot', 'set', { device: '客厅灯', on: true })?.scene, 'operating_xiaoai');
-  assert.deepEqual(classifyPluginCs80Scene('miot', 'set', { device: '客厅电视', on: false })?.scene, 'operating_tv');
   assert.equal(classifyPluginCs80Scene('miot', 'devices', { live: true }), undefined);
   assert.equal(classifyPluginCs80Scene('miot', 'cook', { op: 'status' }), undefined);
   assert.deepEqual(classifyPluginCs80Scene('miot', 'cook', { op: 'start', tempC: 180 })?.scene, 'operating_xiaoai');
 
   assert.deepEqual(classifyFastpathCs80Scene({ text: '打开客厅灯', platform: 'xiaoai' }, { handled: true, plugin: 'miot', action: 'set' })?.scene, 'operating_xiaoai');
-  assert.deepEqual(classifyFastpathCs80Scene({ text: '确认', platform: 'xiaoai' }, { handled: true, plugin: 'tv-ir', action: 'press' })?.scene, 'operating_tv');
-  assert.equal(classifyFastpathCs80Scene({ text: '', sessionState: { event: 'assistant_reply' } }, { handled: true, plugin: 'tv-ir', action: 'press' }), undefined);
-  assert.equal(classifyFastpathCs80Scene({ text: '退出遥控', platform: 'xiaoai' }, { handled: true, plugin: 'tv-ir', action: 'tv_remote_exit' })?.phase, 'end');
 
   assert.deepEqual(classifyBashCommandCs80Scene('lp -d Office_HP /tmp/report.pdf')?.scene, 'printing');
   assert.deepEqual(classifyBashCommandCs80Scene('cd /tmp && lpr out.ps')?.scene, 'printing');
@@ -1133,25 +1119,6 @@ test('5. CS80 scene classifiers & inbound preview formatter accurately distingui
   assert.equal(classifyPluginCs80Scene('health-scale', 'measure-status', {}), undefined);
   assert.equal(classifyPluginCs80Scene('health-scale', 'measure-stop', {})?.phase, 'end');
 
-  // Fastpath classifications including assistant_reply tv_remote_enter and exit
-  assert.deepEqual(
-    classifyFastpathCs80Scene(
-      { text: '', platform: 'xiaoai', sessionState: { event: 'assistant_reply' } },
-      { handled: true, plugin: 'tv-ir', action: 'tv_remote_enter', sessionState: { tvRemoteActive: true } },
-    )?.scene,
-    'operating_tv',
-  );
-  assert.equal(
-    classifyFastpathCs80Scene({ text: '退出遥控', platform: 'xiaoai' }, { handled: true, plugin: 'tv-ir', action: 'tv_remote_exit' })?.phase,
-    'end',
-  );
-  assert.equal(
-    classifyFastpathCs80Scene(
-      { text: '确认', platform: 'xiaoai' },
-      { handled: true, plugin: 'tv-ir', action: 'tv_remote_key', sessionState: { tvRemoteActive: true }, data: { steps: [{ label: '左', count: 2 }] } },
-    )?.holdSec,
-    64,
-  );
   assert.deepEqual(classifyFastpathCs80Scene({ text: '同步牙刷', platform: 'xiaoai' }, { handled: true, plugin: 'laifen', action: 'sync' })?.scene, 'managing_laifen');
   assert.deepEqual(classifyFastpathCs80Scene({ text: '体重秤测试模式', platform: 'xiaoai' }, { handled: true, plugin: 'health-scale', action: 'measure-start', data: { timeoutSec: 45 } })?.scene, 'weighing_scale');
 

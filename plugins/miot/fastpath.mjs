@@ -853,7 +853,7 @@ export async function handleMiotVoiceFastpath(request, context = {}, runActionFn
   if (sessionState?.event === 'assistant_reply') {
     return { handled: false };
   }
-  if (sessionState?.tvRemoteActive || sessionState?.continuous) {
+  if (sessionState?.continuous) {
     return { handled: false };
   }
 

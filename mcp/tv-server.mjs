@@ -1,0 +1,1096 @@
+#!/usr/bin/env node
+/**
+ * Friday Built-in TV MCP Server (stdio JSON-RPC 2.0)
+ *
+ * Bridges standard MCP tool calls (`mcp__tv__*`) directly to:
+ *   1. On-TV FridayTvAgent v2.0.0 HTTP daemon (`http://<tvHost>:8989`, `X-TV-Token` auth):
+ *      - Native AudioManager exact volume & mute
+ *      - Native MediaSessionManager + AudioManager playback awareness & transport control
+ *      - Event-driven DPAD/OK/Back/Home key & sequence injection
+ *      - Invisible IME bridge for Chinese/Unicode text input (auto-restoring user IME)
+ *      - Accessibility UI tree, node click/focus/scroll, app launch & JPEG screenshot
+ *   2. Optional XiaoAI LX06 IR emitter over SSH (`ubus call ir_agent play`) ONLY for
+ *      physical power-on/off when TV is asleep/offline and IR-only keys (`menu`, `source`).
+ *
+ * Zero external npm dependencies; all secrets stay in `<home>/mcp/tv/config.json` (0600)
+ * and are never returned in tool outputs or logs.
+ */
+
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export const SERVER_INFO = Object.freeze({
+  name: 'friday-tv-mcp',
+  version: '1.0.0',
+});
+
+const SUPPORTED_PROTOCOL_VERSIONS = new Set([
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+]);
+const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+
+const DEFAULT_AGENT_PORT = 8989;
+const PROBE_TIMEOUT_MS = 2_000;
+const AGENT_TIMEOUT_MS = 8_000;
+const SSH_TIMEOUT_MS = 8_000;
+const DEFAULT_IR_FREQ_HZ = 38_000;
+const MAX_SEQUENCE_PRESSES = 20;
+
+export const BUILTIN_APP_ALIASES = Object.freeze({
+  'com.bili.tv.bili_tv_app': ['bili', 'bilibili', 'b站', '哔哩哔哩', 'bilitv'],
+  'org.smarttube.stable': ['youtube', '油管', 'smarttube', 'yt'],
+  'com.spocky.projengmenu': ['home', '桌面', '主页', 'projectivy'],
+});
+
+/** Xiaomi / Redmi TV 20-bit 4-PPM IR presets (Device 0x86, Power 0x3C). */
+export const IR_PRESET_KEYS = Object.freeze({
+  power: { device: 0x3c, func: 0xcc, frames: 4, label: '电源' },
+  power_alt: { device: 0x86, func: 0x03, frames: 4, label: '备用电源' },
+  menu: { device: 0x86, func: 0x04, frames: 2, label: '菜单' },
+  up: { device: 0x86, func: 0x05, frames: 2, label: '上' },
+  down: { device: 0x86, func: 0x06, frames: 2, label: '下' },
+  back: { device: 0x86, func: 0x07, frames: 2, label: '返回' },
+  home: { device: 0x86, func: 0x08, frames: 2, label: '主页' },
+  left: { device: 0x86, func: 0x0b, frames: 2, label: '左' },
+  right: { device: 0x86, func: 0x0c, frames: 2, label: '右' },
+  ok: { device: 0x86, func: 0x0d, frames: 2, label: '确认' },
+  vol_up: { device: 0x86, func: 0x0e, frames: 2, label: '音量+' },
+  vol_down: { device: 0x86, func: 0x0f, frames: 2, label: '音量-' },
+});
+
+const NATIVE_AGENT_KEYS = new Set([
+  'up', 'down', 'left', 'right', 'ok', 'back', 'home', 'recents',
+  'vol_up', 'vol_down', 'mute', 'unmute',
+  'play', 'pause', 'play_pause', 'stop', 'next', 'previous',
+]);
+
+const IR_ONLY_KEYS = new Set(['power', 'power_alt', 'menu', 'source']);
+
+const TV_KEY_ALIASES = new Map([
+  ['up', 'up'], ['dpad_up', 'up'], ['上', 'up'], ['向上', 'up'], ['往上', 'up'], ['上键', 'up'], ['方向上', 'up'],
+  ['down', 'down'], ['dpad_down', 'down'], ['下', 'down'], ['向下', 'down'], ['往下', 'down'], ['下键', 'down'], ['方向下', 'down'],
+  ['left', 'left'], ['dpad_left', 'left'], ['左', 'left'], ['向左', 'left'], ['往左', 'left'], ['左键', 'left'], ['方向左', 'left'],
+  ['right', 'right'], ['dpad_right', 'right'], ['右', 'right'], ['向右', 'right'], ['往右', 'right'], ['右键', 'right'], ['方向右', 'right'],
+  ['ok', 'ok'], ['enter', 'ok'], ['center', 'ok'], ['dpad_center', 'ok'], ['select', 'ok'],
+  ['确认', 'ok'], ['确定', 'ok'], ['点击', 'ok'], ['选中', 'ok'], ['回车', 'ok'], ['点一下', 'ok'],
+  ['back', 'back'], ['return', 'back'], ['esc', 'back'], ['返回', 'back'], ['后退', 'back'], ['退回', 'back'], ['上一页', 'back'], ['上一步', 'back'],
+  ['home', 'home'], ['主页', 'home'], ['首页', 'home'], ['桌面', 'home'], ['回主页', 'home'], ['回首页', 'home'], ['回桌面', 'home'],
+  ['recents', 'recents'], ['recent', 'recents'], ['多任务', 'recents'], ['最近应用', 'recents'],
+  ['vol_up', 'vol_up'], ['volume_up', 'vol_up'], ['vol+', 'vol_up'], ['音量+', 'vol_up'], ['音量加', 'vol_up'], ['加音量', 'vol_up'], ['大声点', 'vol_up'], ['大声一点', 'vol_up'], ['调大音量', 'vol_up'],
+  ['vol_down', 'vol_down'], ['volume_down', 'vol_down'], ['vol-', 'vol_down'], ['音量-', 'vol_down'], ['音量减', 'vol_down'], ['减音量', 'vol_down'], ['小声点', 'vol_down'], ['小声一点', 'vol_down'], ['调小音量', 'vol_down'],
+  ['mute', 'mute'], ['静音', 'mute'],
+  ['unmute', 'unmute'], ['取消静音', 'unmute'],
+  ['play', 'play'], ['resume', 'play'], ['播放', 'play'], ['继续播放', 'play'], ['恢复播放', 'play'],
+  ['pause', 'pause'], ['暂停', 'pause'],
+  ['play_pause', 'play_pause'], ['播放暂停', 'play_pause'],
+  ['stop', 'stop'], ['停止', 'stop'], ['停止播放', 'stop'],
+  ['next', 'next'], ['下一集', 'next'], ['下一首', 'next'], ['下一个', 'next'],
+  ['previous', 'previous'], ['prev', 'previous'], ['上一集', 'previous'], ['上一首', 'previous'], ['上一个', 'previous'],
+  ['menu', 'menu'], ['菜单', 'menu'], ['设置', 'menu'], ['选项', 'menu'],
+  ['power', 'power'], ['电源', 'power'], ['开关', 'power'], ['开关机', 'power'], ['待机', 'power'],
+  ['power_alt', 'power_alt'], ['备用电源', 'power_alt'],
+  ['source', 'source'], ['信号源', 'source'], ['输入源', 'source'], ['hdmi', 'source'],
+]);
+
+export const TOOL_DEFINITIONS = [
+  {
+    name: 'status',
+    description: 'Check TV online/awake state, active foreground app/focus, native AudioManager volume/mute, real playback state (isPlaying/audioActive/mediaTitle), and IME bridge readiness.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeApps: {
+          type: 'boolean',
+          description: 'Include full list of installed launchable TV apps (default false).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'power',
+    description: 'Idempotently power the TV on, off, or toggle. Checks :8989 awake state first to avoid turning an already-on TV off; uses LX06 IR power frame when toggling hardware power.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        state: {
+          type: 'string',
+          enum: ['on', 'off', 'toggle'],
+          description: 'Desired power state: "on", "off", or "toggle".',
+        },
+      },
+      required: ['state'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'volume',
+    description: 'Read or set TV volume and mute via native Android AudioManager (exact integer level, percentage, relative delta, or mute toggle). Calling with no arguments returns current volume.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        level: { type: 'integer', minimum: 0, maximum: 100, description: 'Exact integer volume level (0..maxVolume, typically 0..100).' },
+        percent: { type: 'integer', minimum: 0, maximum: 100, description: 'Target volume percentage (0..100).' },
+        delta: { type: 'integer', minimum: -30, maximum: 30, description: 'Relative volume step delta (e.g. +5 or -5).' },
+        mute: { type: 'boolean', description: 'Set true to mute or false to unmute.' },
+        showUi: { type: 'boolean', description: 'Show on-screen volume bar (default true).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'media',
+    description: 'Read real TV playback status or send native MediaSession transport commands (play, pause, play_pause, stop, next, previous, fast_forward, rewind, seek).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          enum: ['status', 'play', 'pause', 'play_pause', 'stop', 'next', 'previous', 'fast_forward', 'rewind', 'seek'],
+          description: 'Playback action (default "status").',
+        },
+        positionSec: { type: 'number', minimum: 0, description: 'Target playback position in seconds (used with command="seek").' },
+        deltaSec: { type: 'number', description: 'Relative seek offset in seconds (positive=forward, negative=rewind).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'open_app',
+    description: 'Launch a TV app by Chinese/English alias (e.g. 影视仓, B站, YouTube, 直播, 桌面) or Android package name, waiting until it reaches foreground. Pass listApps=true to list installed apps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        app: { type: 'string', description: 'App alias, display name, or Android package name.' },
+        listApps: { type: 'boolean', description: 'Set true to return installed launchable apps and aliases without launching.' },
+        waitForegroundMs: { type: 'integer', minimum: 0, maximum: 8000, description: 'Event-driven foreground wait timeout in ms (default 4000).' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Post-foreground settle delay in ms (default 350).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'keys',
+    description: 'Send one or more TV remote keys (e.g. ["down*2","ok"] or ["back"]) via native event-driven injection on :8989 (returns updated focus/foreground state), or via LX06 IR for menu/source/useIr.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        keys: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: 'Ordered list of keys (strings like "down", "down*2", "ok", "back", "home", "menu" or objects {key, count?, waitChangeMs?, delayMs?}).',
+          items: {
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                properties: {
+                  key: { type: 'string' },
+                  count: { type: 'integer', minimum: 1, maximum: 20 },
+                  waitChangeMs: { type: 'integer', minimum: 0, maximum: 5000 },
+                  delayMs: { type: 'integer', minimum: 0, maximum: 5000 },
+                },
+                required: ['key'],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        waitChangeMs: { type: 'integer', minimum: 0, maximum: 5000, description: 'Event-driven wait for UI/focus change after each key (default 900ms for ok/back/home, 450ms for directional keys).' },
+        intervalMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Interval between consecutive presses in ms (default 140).' },
+        stopOnNoChange: { type: 'boolean', description: 'Stop sequence early if a step causes no UI/focus change (default false).' },
+        useIr: { type: 'boolean', description: 'Force sending via LX06 IR instead of native :8989 agent (default false).' },
+      },
+      required: ['keys'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ui_tree',
+    description: 'Inspect the current TV Accessibility UI tree (foreground package, focused node, clickable/editable/text nodes with ids and bounds) before navigating or clicking.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        maxNodes: { type: 'integer', minimum: 10, maximum: 300, description: 'Maximum nodes to return (default 120).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'act',
+    description: 'Perform a UI action on the TV: click (by node id, clickText, or x/y), focus (by id), set_text (Chinese/Unicode input via invisible IME bridge, auto-restoring user IME), scroll, global action, open_uri, or wake.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['click', 'focus', 'set_text', 'scroll', 'global', 'open_uri', 'wake'],
+          description: 'Action type.',
+        },
+        id: { type: 'string', description: 'Node id from ui_tree (for click/focus/set_text/scroll).' },
+        clickText: { type: 'string', description: 'Convenience for action="click": matches a node in current ui_tree by text or content description and clicks it.' },
+        x: { type: 'integer', description: 'Screen X coordinate for action="click".' },
+        y: { type: 'integer', description: 'Screen Y coordinate for action="click".' },
+        text: { type: 'string', description: 'Text to input for action="set_text" (supports Chinese via IME bridge).' },
+        submit: { type: 'boolean', description: 'Press search/enter after set_text (default false).' },
+        clear: { type: 'boolean', description: 'Clear existing text before set_text (default true).' },
+        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Scroll direction for action="scroll".' },
+        name: { type: 'string', description: 'Global action name for action="global" (back, home, recents, notifications, power_dialog).' },
+        uri: { type: 'string', description: 'Deep-link URI for action="open_uri".' },
+        package: { type: 'string', description: 'Optional target Android package for action="open_uri".' },
+        waitChangeMs: { type: 'integer', minimum: 0, maximum: 5000, description: 'Wait up to N ms for UI change after action (default 1000).' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'screenshot',
+    description: 'Capture a live JPEG screenshot of the TV screen (returns both metadata and the image block) when ui_tree lacks labels or visual confirmation is needed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        maxWidth: { type: 'integer', minimum: 320, maximum: 1920, description: 'Max output width in pixels (default 960).' },
+        quality: { type: 'integer', minimum: 30, maximum: 95, description: 'JPEG quality 30..95 (default 72).' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+function clampInt(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function errMsg(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function normalizeTvKey(raw) {
+  const cleaned = String(raw ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!cleaned) return undefined;
+  return TV_KEY_ALIASES.get(cleaned);
+}
+
+export function parseKeySequence(rawKeys) {
+  if (!Array.isArray(rawKeys) || rawKeys.length === 0) {
+    return { error: 'keys must be a non-empty array' };
+  }
+  const steps = [];
+  let totalPresses = 0;
+  for (const item of rawKeys) {
+    let rawKey = '';
+    let count = 1;
+    let waitChangeMs;
+    let delayMs;
+    if (typeof item === 'string') {
+      const m = /^(.+?)(?:\*|×|x)(\d+)$/i.exec(item.trim());
+      if (m) {
+        rawKey = m[1].trim();
+        count = clampInt(m[2], 1, 1, MAX_SEQUENCE_PRESSES);
+      } else {
+        rawKey = item.trim();
+      }
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      rawKey = String(item.key ?? '').trim();
+      if (item.count !== undefined) count = clampInt(item.count, 1, 1, MAX_SEQUENCE_PRESSES);
+      if (item.waitChangeMs !== undefined) waitChangeMs = clampInt(item.waitChangeMs, 0, 0, 5000);
+      if (item.delayMs !== undefined) delayMs = clampInt(item.delayMs, 0, 0, 5000);
+    } else {
+      return { error: `Invalid key step: ${String(item)}` };
+    }
+    const canonical = normalizeTvKey(rawKey);
+    if (!canonical) {
+      return { error: `Unsupported TV key "${rawKey}"` };
+    }
+    totalPresses += count;
+    if (totalPresses > MAX_SEQUENCE_PRESSES) {
+      return { error: `Total key presses cannot exceed ${MAX_SEQUENCE_PRESSES}` };
+    }
+    steps.push({
+      key: canonical,
+      count,
+      ...(waitChangeMs !== undefined ? { waitChangeMs } : {}),
+      ...(delayMs !== undefined ? { delayMs } : {}),
+    });
+  }
+  return { steps, totalPresses };
+}
+
+/**
+ * Encodes a Xiaomi / Redmi TV 20-bit 4-PPM IR frame sequence into microsecond pulses.
+ */
+export function encodeXiaomiIrFrame(deviceByte, funcByte, frames = 2) {
+  const d = Number(deviceByte) & 0xff;
+  const f = Number(funcByte) & 0xff;
+  const repeat = clampInt(frames, 2, 1, 16);
+  const checksum = ((d >> 4) & 0xf) ^ (d & 0xf) ^ ((f >> 4) & 0xf) ^ (f & 0xf);
+  const value20 = (d << 12) | (f << 4) | (checksum & 0xf);
+  const singleFrame = [1000, 570];
+  for (let shift = 18; shift >= 0; shift -= 2) {
+    const sym = (value20 >> shift) & 0x3;
+    singleFrame.push(600, 570 + sym * 300);
+  }
+  singleFrame.push(600, 10510);
+  const pulses = [];
+  for (let i = 0; i < repeat; i++) {
+    pulses.push(...singleFrame);
+  }
+  return {
+    code: pulses.join(','),
+    hex20: `0x${value20.toString(16).toUpperCase().padStart(5, '0')}`,
+    frames: repeat,
+  };
+}
+
+export function resolveHomeDir(explicitHome) {
+  const explicit = explicitHome?.trim();
+  if (explicit) return resolve(explicit);
+  const fridayEnv = process.env.FRIDAY_HOME?.trim();
+  if (fridayEnv) return resolve(fridayEnv);
+  const legacyEnv = process.env.SUPER_AGENT_HOME?.trim();
+  if (legacyEnv) return resolve(legacyEnv);
+  const fridayDefault = resolve(homedir(), '.friday');
+  if (existsSync(fridayDefault)) return fridayDefault;
+  const legacyDefault = resolve(homedir(), '.super-agent');
+  if (existsSync(legacyDefault)) return legacyDefault;
+  return fridayDefault;
+}
+
+export function loadTvMcpConfig(homeDir) {
+  const resolvedHome = resolveHomeDir(homeDir);
+  const configPath = join(resolvedHome, 'mcp', 'tv', 'config.json');
+  let disk = {};
+  if (existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        disk = parsed;
+      }
+    } catch {
+      // Fall back to defaults + env overrides if config file is temporarily unreadable
+    }
+  }
+  const tvHost = (process.env.FRIDAY_TV_HOST?.trim() || String(disk.tvHost ?? '').trim());
+  const tvToken = (process.env.FRIDAY_TV_TOKEN?.trim() || String(disk.tvToken ?? '').trim());
+  const agentPort = clampInt(process.env.FRIDAY_TV_PORT ?? disk.agentPort, DEFAULT_AGENT_PORT, 1, 65535);
+  const irSshTarget = (process.env.FRIDAY_TV_IR_SSH?.trim() || String(disk.irSshTarget ?? disk.sshTarget ?? '').trim());
+  const customAliases = (disk.appAliases && typeof disk.appAliases === 'object' && !Array.isArray(disk.appAliases))
+    ? disk.appAliases
+    : {};
+  const mergedAliases = { ...BUILTIN_APP_ALIASES };
+  for (const [pkg, names] of Object.entries(customAliases)) {
+    if (typeof pkg === 'string' && pkg.trim() && Array.isArray(names)) {
+      const cleanNames = names.filter(n => typeof n === 'string' && n.trim()).map(n => n.trim());
+      if (cleanNames.length) mergedAliases[pkg.trim()] = cleanNames;
+    }
+  }
+  return {
+    homeDir: resolvedHome,
+    configPath,
+    tvHost,
+    tvToken,
+    agentPort,
+    irSshTarget,
+    appAliases: mergedAliases,
+  };
+}
+
+function parseSshTarget(rawSpec) {
+  const cleaned = String(rawSpec ?? '').trim();
+  if (!cleaned) return undefined;
+  const withoutScheme = cleaned.replace(/^ssh:\/\//i, '').split('?')[0].split(',')[0].trim();
+  const eqIdx = withoutScheme.indexOf('=');
+  const hostSpec = eqIdx > 0 ? withoutScheme.slice(eqIdx + 1).trim() : withoutScheme;
+  const atIdx = hostSpec.lastIndexOf('@');
+  const user = atIdx > 0 ? hostSpec.slice(0, atIdx).trim() : 'root';
+  const hostPort = atIdx > 0 ? hostSpec.slice(atIdx + 1).trim() : hostSpec;
+  const colonIdx = hostPort.lastIndexOf(':');
+  let host = hostPort;
+  let port = 22;
+  if (colonIdx > 0 && !hostPort.endsWith(']')) {
+    const maybePort = Number.parseInt(hostPort.slice(colonIdx + 1), 10);
+    if (Number.isFinite(maybePort) && maybePort >= 1 && maybePort <= 65535) {
+      host = hostPort.slice(0, colonIdx);
+      port = maybePort;
+    }
+  }
+  host = host.trim();
+  if (!host || !/^[A-Za-z0-9._-]+$/.test(host) || !/^[A-Za-z0-9._-]+$/.test(user)) {
+    throw new Error(`Invalid SSH target "${cleaned}"`);
+  }
+  return { user, host, port };
+}
+
+async function defaultSshExec(targetSpec, remoteCommand, timeoutMs = SSH_TIMEOUT_MS) {
+  const target = parseSshTarget(targetSpec);
+  if (!target) {
+    throw new Error('LX06 IR SSH target is not configured (set irSshTarget in mcp/tv/config.json)');
+  }
+  const sshArgs = [
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=5',
+    '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', 'HostKeyAlgorithms=+ssh-rsa',
+    '-o', 'PubkeyAcceptedAlgorithms=+ssh-rsa',
+    '-p', String(target.port),
+    `${target.user}@${target.host}`,
+    remoteCommand,
+  ];
+  const { stdout, stderr } = await execFileAsync('ssh', sshArgs, {
+    timeout: timeoutMs,
+    maxBuffer: 512 * 1024,
+  });
+  return { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
+}
+
+async function sendIrKey(cfg, keyName, deps) {
+  const preset = IR_PRESET_KEYS[keyName];
+  if (!preset) {
+    throw new Error(`IR preset not available for key "${keyName}"`);
+  }
+  const encoded = encodeXiaomiIrFrame(preset.device, preset.func, preset.frames);
+  const payload = JSON.stringify({ freq: DEFAULT_IR_FREQ_HZ, code: encoded.code });
+  const cmd = `ubus -t 3 call ir_agent play ${shellQuote(payload)}`;
+  const sshExec = deps.sshExec ?? defaultSshExec;
+  const { stdout } = await sshExec(cfg.irSshTarget, cmd, SSH_TIMEOUT_MS);
+  let parsed;
+  try {
+    const m = /\{[\s\S]*\}/.exec(stdout);
+    parsed = m ? JSON.parse(m[0]) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  return {
+    ok: parsed?.code === undefined ? true : parsed.code === 0,
+    via: 'lx06_ir',
+    key: keyName,
+    label: preset.label,
+    hex20: encoded.hex20,
+    frames: encoded.frames,
+    ...(parsed ? { ubus: parsed } : {}),
+  };
+}
+
+async function tvHttpRequest(cfg, path, { method = 'GET', body, timeoutMs = AGENT_TIMEOUT_MS } = {}, deps = {}) {
+  if (!cfg.tvHost) {
+    throw new Error(`TV host not configured. Set tvHost & tvToken in ${cfg.configPath}`);
+  }
+  const url = `http://${cfg.tvHost}:${cfg.agentPort}${path}`;
+  const headers = {};
+  if (cfg.tvToken) headers['X-TV-Token'] = cfg.tvToken;
+  let payload;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const fetchFn = deps.fetchFn ?? globalThis.fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchFn(url, {
+      method,
+      headers,
+      ...(payload !== undefined ? { body: payload } : {}),
+      signal: controller.signal,
+    });
+    const rawText = await response.text();
+    let json;
+    try {
+      json = JSON.parse(rawText);
+    } catch {
+      json = undefined;
+    }
+    if (!response.ok) {
+      const reason = json?.error || `HTTP ${response.status}`;
+      throw new Error(`TV agent ${method} ${path} failed (${response.status}): ${reason}`);
+    }
+    return json ?? { ok: true, raw: rawText };
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(`TV agent ${method} ${path} timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeStatus(cfg, deps) {
+  try {
+    const data = await tvHttpRequest(cfg, '/status', { method: 'GET', timeoutMs: PROBE_TIMEOUT_MS }, deps);
+    return { online: true, data };
+  } catch (err) {
+    return { online: false, error: errMsg(err) };
+  }
+}
+
+function summarizeStatus(probe, cfg, includeApps = false) {
+  if (!probe.online) {
+    return {
+      online: false,
+      awake: false,
+      error: probe.error,
+      tvHost: cfg.tvHost || null,
+      irFallbackConfigured: Boolean(cfg.irSshTarget),
+      appAliases: cfg.appAliases,
+    };
+  }
+  const d = probe.data ?? {};
+  const apps = Array.isArray(d.apps) ? d.apps : [];
+  return {
+    online: true,
+    version: d.version,
+    awake: Boolean(d.awake),
+    a11yBound: Boolean(d.a11yBound),
+    imeBridgeReady: Boolean(d.imeBridgeReady),
+    packageName: d.packageName ?? '',
+    className: d.className ?? '',
+    focusedText: d.focusedText ?? '',
+    focusedViewId: d.focusedViewId ?? '',
+    volume: d.volume,
+    maxVolume: d.maxVolume,
+    volumePercent: d.volumePercent,
+    muted: Boolean(d.muted),
+    audioActive: Boolean(d.audioActive),
+    playbackState: d.playbackState ?? 'none',
+    isPlaying: Boolean(d.isPlaying),
+    ...(d.mediaPackage ? { mediaPackage: d.mediaPackage } : {}),
+    ...(d.mediaTitle ? { mediaTitle: d.mediaTitle } : {}),
+    ...(d.mediaSubtitle ? { mediaSubtitle: d.mediaSubtitle } : {}),
+    appsCount: apps.length,
+    ...(includeApps ? { apps } : {}),
+    appAliases: cfg.appAliases,
+    irFallbackConfigured: Boolean(cfg.irSshTarget),
+  };
+}
+
+function resolveAppPackage(rawApp, cfg, installedApps = []) {
+  const query = String(rawApp ?? '').trim();
+  if (!query) return undefined;
+  const lower = query.toLowerCase();
+
+  // 1. Exact package match in aliases or installed apps
+  if (cfg.appAliases[query]) return { packageName: query, matchedBy: 'alias_package' };
+  for (const app of installedApps) {
+    const pkg = String(app?.packageName ?? app?.package ?? '');
+    if (pkg && pkg.toLowerCase() === lower) {
+      return { packageName: pkg, label: app?.label ?? pkg, matchedBy: 'installed_package' };
+    }
+  }
+
+  // 2. Configured/built-in alias match
+  for (const [pkg, aliases] of Object.entries(cfg.appAliases)) {
+    if (aliases.some(a => a.toLowerCase() === lower || lower.includes(a.toLowerCase()))) {
+      return { packageName: pkg, matchedBy: 'alias' };
+    }
+  }
+
+  // 3. Installed app label exact or substring match
+  for (const app of installedApps) {
+    const label = String(app?.label ?? '').trim();
+    const pkg = String(app?.packageName ?? app?.package ?? '').trim();
+    if (label && pkg && label.toLowerCase() === lower) {
+      return { packageName: pkg, label, matchedBy: 'label_exact' };
+    }
+  }
+  for (const app of installedApps) {
+    const label = String(app?.label ?? '').trim();
+    const pkg = String(app?.packageName ?? app?.package ?? '').trim();
+    if (label && pkg && (label.toLowerCase().includes(lower) || lower.includes(label.toLowerCase()))) {
+      return { packageName: pkg, label, matchedBy: 'label_partial' };
+    }
+  }
+
+  // 4. Looks like a dotted Android package name
+  if (/^[a-zA-Z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/.test(query)) {
+    return { packageName: query, matchedBy: 'raw_package' };
+  }
+  return undefined;
+}
+
+function compactTreeNode(node) {
+  const out = {};
+  if (node.id !== undefined) out.id = node.id;
+  if (node.text) out.text = String(node.text).slice(0, 120);
+  if (node.desc && node.desc !== node.text) out.desc = String(node.desc).slice(0, 120);
+  if (node.viewId) out.viewId = node.viewId;
+  if (node.bounds) out.bounds = node.bounds;
+  if (node.focused) out.focused = true;
+  if (node.selected) out.selected = true;
+  if (node.clickable) out.clickable = true;
+  if (node.editable) out.editable = true;
+  if (node.scrollable) out.scrollable = true;
+  return out;
+}
+
+function findNodeByText(nodes, needle) {
+  const q = needle.trim().toLowerCase();
+  if (!q || !Array.isArray(nodes)) return undefined;
+  const textOf = n => `${n?.text ?? ''} ${n?.desc ?? ''}`.trim().toLowerCase();
+  return nodes.find(n => String(n?.text ?? '').trim().toLowerCase() === q || String(n?.desc ?? '').trim().toLowerCase() === q)
+    ?? nodes.find(n => textOf(n).includes(q));
+}
+
+export async function executeTvTool(name, rawArgs, deps = {}) {
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+  const cfg = deps.config ?? loadTvMcpConfig(deps.homeDir);
+  const sleepFn = deps.sleepFn ?? (ms => delay(ms));
+
+  switch (name) {
+    case 'status': {
+      const probe = await probeStatus(cfg, deps);
+      return {
+        content: [{ type: 'text', text: JSON.stringify(summarizeStatus(probe, cfg, Boolean(args.includeApps)), null, 2) }],
+      };
+    }
+
+    case 'power': {
+      const state = String(args.state ?? '').trim().toLowerCase();
+      if (!['on', 'off', 'toggle'].includes(state)) {
+        return { isError: true, content: [{ type: 'text', text: 'power requires state: "on" | "off" | "toggle"' }] };
+      }
+      const before = await probeStatus(cfg, deps);
+      const isAwake = before.online && Boolean(before.data?.awake);
+
+      if (state === 'on' && isAwake) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, noop: true, state: 'on', detail: 'TV is already on and awake', awake: true, online: true }, null, 2) }],
+        };
+      }
+      if (state === 'off' && !isAwake) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, noop: true, state: 'off', detail: 'TV is already off or asleep', awake: false, online: before.online }, null, 2) }],
+        };
+      }
+
+      // If turning on while HTTP agent is already awake-reachable in sleep mode, try wake first if IR is unconfigured.
+      if (state === 'on' && before.online && !isAwake && !cfg.irSshTarget) {
+        const wakeRes = await tvHttpRequest(cfg, '/act', { method: 'POST', body: { action: 'wake' } }, deps);
+        await sleepFn(600);
+        const after = await probeStatus(cfg, deps);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: Boolean(wakeRes.ok), via: 'agent_wake', requested: state, beforeAwake: isAwake, afterOnline: after.online, afterAwake: Boolean(after.data?.awake) }, null, 2) }],
+        };
+      }
+
+      if (!cfg.irSshTarget) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Cannot toggle hardware TV power: irSshTarget is not configured in mcp/tv/config.json' }],
+        };
+      }
+
+      const irRes = await sendIrKey(cfg, 'power', deps);
+      await sleepFn(deps.powerVerifyDelayMs ?? 1800);
+      const after = await probeStatus(cfg, deps);
+      const afterAwake = after.online && Boolean(after.data?.awake);
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: irRes.ok,
+            requested: state,
+            via: irRes.via,
+            beforeOnline: before.online,
+            beforeAwake: isAwake,
+            afterOnline: after.online,
+            afterAwake,
+            ...(after.online ? { packageName: after.data?.packageName ?? '' } : {}),
+          }, null, 2),
+        }],
+      };
+    }
+
+    case 'volume': {
+      const hasMutation = args.level !== undefined || args.percent !== undefined || args.delta !== undefined || args.mute !== undefined;
+      if (!hasMutation) {
+        const media = await tvHttpRequest(cfg, '/media', { method: 'GET' }, deps);
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: Boolean(media.ok),
+              volume: media.volume,
+              maxVolume: media.maxVolume,
+              volumePercent: media.volumePercent,
+              muted: Boolean(media.muted),
+            }, null, 2),
+          }],
+        };
+      }
+      const body = { action: 'set_volume', showUi: args.showUi !== false };
+      if (args.level !== undefined) body.level = clampInt(args.level, 0, 0, 100);
+      if (args.percent !== undefined) body.percent = clampInt(args.percent, 0, 0, 100);
+      if (args.delta !== undefined) body.delta = clampInt(args.delta, 0, -30, 30);
+      if (args.mute !== undefined) body.mute = Boolean(args.mute);
+      const res = await tvHttpRequest(cfg, '/act', { method: 'POST', body }, deps);
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case 'media': {
+      const command = String(args.command ?? 'status').trim().toLowerCase();
+      if (command === 'status') {
+        const media = await tvHttpRequest(cfg, '/media', { method: 'GET' }, deps);
+        return { content: [{ type: 'text', text: JSON.stringify(media, null, 2) }] };
+      }
+      const body = { action: 'media', op: command };
+      if (args.positionSec !== undefined && Number.isFinite(Number(args.positionSec))) {
+        body.positionMs = Math.max(0, Math.round(Number(args.positionSec) * 1000));
+      }
+      if (args.deltaSec !== undefined && Number.isFinite(Number(args.deltaSec))) {
+        body.deltaMs = Math.round(Number(args.deltaSec) * 1000);
+      }
+      const res = await tvHttpRequest(cfg, '/act', { method: 'POST', body }, deps);
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case 'open_app': {
+      const statusProbe = await probeStatus(cfg, deps);
+      const installedApps = statusProbe.online && Array.isArray(statusProbe.data?.apps) ? statusProbe.data.apps : [];
+      if (args.listApps || String(args.app ?? '').trim().toLowerCase() === 'list') {
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: statusProbe.online,
+              appAliases: cfg.appAliases,
+              installedApps,
+            }, null, 2),
+          }],
+        };
+      }
+      const resolved = resolveAppPackage(args.app, cfg, installedApps);
+      if (!resolved) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              error: `Could not resolve TV app "${String(args.app ?? '')}". Call open_app({ listApps: true }) to inspect installed apps.`,
+              appAliases: cfg.appAliases,
+            }, null, 2),
+          }],
+        };
+      }
+      const waitForegroundMs = clampInt(args.waitForegroundMs, 4000, 0, 8000);
+      const settleMs = clampInt(args.settleMs, 350, 0, 2000);
+      const res = await tvHttpRequest(cfg, '/act', {
+        method: 'POST',
+        body: {
+          action: 'launch_app',
+          package: resolved.packageName,
+          waitForegroundMs,
+          settleMs,
+        },
+        timeoutMs: Math.max(AGENT_TIMEOUT_MS, waitForegroundMs + settleMs + 3000),
+      }, deps);
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({ ...res, resolvedPackage: resolved.packageName, matchedBy: resolved.matchedBy }, null, 2),
+        }],
+      };
+    }
+
+    case 'keys': {
+      const parsed = parseKeySequence(args.keys);
+      if (parsed.error) {
+        return { isError: true, content: [{ type: 'text', text: parsed.error }] };
+      }
+      const useIr = Boolean(args.useIr);
+      const hasIrOnly = parsed.steps.some(step => IR_ONLY_KEYS.has(step.key));
+      const allNative = !useIr && parsed.steps.every(step => NATIVE_AGENT_KEYS.has(step.key));
+
+      if (allNative) {
+        if (parsed.steps.length === 1) {
+          const only = parsed.steps[0];
+          const defaultWait = ['ok', 'back', 'home', 'recents'].includes(only.key) ? 900 : 450;
+          const waitChangeMs = only.waitChangeMs ?? clampInt(args.waitChangeMs, defaultWait, 0, 5000);
+          const intervalMs = clampInt(args.intervalMs, 140, 0, 2000);
+          const res = await tvHttpRequest(cfg, '/act', {
+            method: 'POST',
+            body: {
+              action: 'key',
+              key: only.key,
+              count: only.count,
+              intervalMs,
+              waitChangeMs,
+            },
+            timeoutMs: Math.max(AGENT_TIMEOUT_MS, only.count * intervalMs + waitChangeMs + 3000),
+          }, deps);
+          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        }
+
+        const intervalMs = clampInt(args.intervalMs, 150, 0, 2000);
+        const body = {
+          action: 'sequence',
+          keys: parsed.steps,
+          intervalMs,
+          stopOnNoChange: Boolean(args.stopOnNoChange),
+          ...(args.waitChangeMs !== undefined ? { waitChangeMs: clampInt(args.waitChangeMs, 800, 0, 5000) } : {}),
+        };
+        const res = await tvHttpRequest(cfg, '/act', {
+          method: 'POST',
+          body,
+          timeoutMs: Math.max(AGENT_TIMEOUT_MS, parsed.totalPresses * 1500 + 3000),
+        }, deps);
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      }
+
+      // Mixed or IR-forced / IR-only sequence: execute step by step routing each step appropriately.
+      if ((useIr || hasIrOnly) && !cfg.irSshTarget) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Requested IR key requires irSshTarget configured in mcp/tv/config.json' }],
+        };
+      }
+      const results = [];
+      const intervalMs = clampInt(args.intervalMs, 240, 50, 2000);
+      for (const step of parsed.steps) {
+        for (let i = 0; i < step.count; i++) {
+          if (useIr || IR_ONLY_KEYS.has(step.key)) {
+            results.push(await sendIrKey(cfg, step.key, deps));
+          } else {
+            const waitChangeMs = step.waitChangeMs ?? clampInt(args.waitChangeMs, 450, 0, 5000);
+            results.push(await tvHttpRequest(cfg, '/act', {
+              method: 'POST',
+              body: { action: 'key', key: step.key, count: 1, waitChangeMs },
+            }, deps));
+          }
+          if (step.delayMs || intervalMs) {
+            await sleepFn(step.delayMs ?? intervalMs);
+          }
+        }
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: results.every(r => r.ok !== false), steps: results }, null, 2) }] };
+    }
+
+    case 'ui_tree': {
+      const maxNodes = clampInt(args.maxNodes, 120, 10, 300);
+      const tree = await tvHttpRequest(cfg, `/tree?maxNodes=${maxNodes}`, { method: 'GET' }, deps);
+      const nodes = Array.isArray(tree.nodes) ? tree.nodes.map(compactTreeNode) : [];
+      const focused = nodes.find(n => n.focused);
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: Boolean(tree.ok),
+            awake: Boolean(tree.awake),
+            a11yBound: Boolean(tree.a11yBound),
+            packageName: tree.packageName ?? '',
+            className: tree.className ?? '',
+            windowCount: tree.windowCount ?? 0,
+            ...(focused ? { focused } : {}),
+            nodeCount: nodes.length,
+            nodes,
+            ...(tree.error ? { error: tree.error } : {}),
+          }, null, 2),
+        }],
+      };
+    }
+
+    case 'act': {
+      const action = String(args.action ?? '').trim().toLowerCase();
+      if (!['click', 'focus', 'set_text', 'scroll', 'global', 'open_uri', 'wake'].includes(action)) {
+        return { isError: true, content: [{ type: 'text', text: `Unsupported act action "${action}"` }] };
+      }
+      const waitChangeMs = clampInt(args.waitChangeMs, 1000, 0, 5000);
+      const body = { action, waitChangeMs };
+
+      if (action === 'click') {
+        if (typeof args.clickText === 'string' && args.clickText.trim() && !args.id) {
+          const tree = await tvHttpRequest(cfg, '/tree?maxNodes=180', { method: 'GET' }, deps);
+          const hit = findNodeByText(tree.nodes, args.clickText);
+          if (!hit) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: `No UI node matched clickText "${args.clickText}" in current screen (${tree.packageName ?? 'unknown'}). Call ui_tree or screenshot to inspect.` }],
+            };
+          }
+          if (hit.id !== undefined) {
+            body.id = String(hit.id);
+          } else if (hit.bounds && typeof hit.bounds === 'object') {
+            body.x = Math.round(((hit.bounds.left ?? 0) + (hit.bounds.right ?? 0)) / 2);
+            body.y = Math.round(((hit.bounds.top ?? 0) + (hit.bounds.bottom ?? 0)) / 2);
+          }
+        } else {
+          if (args.id !== undefined) body.id = String(args.id);
+          if (args.x !== undefined && args.y !== undefined) {
+            body.x = Math.round(Number(args.x));
+            body.y = Math.round(Number(args.y));
+          }
+        }
+      } else if (action === 'focus') {
+        if (!args.id) return { isError: true, content: [{ type: 'text', text: 'focus requires id' }] };
+        body.id = String(args.id);
+      } else if (action === 'set_text') {
+        if (typeof args.text !== 'string') return { isError: true, content: [{ type: 'text', text: 'set_text requires text string' }] };
+        if (args.id !== undefined) body.id = String(args.id);
+        body.text = args.text;
+        body.submit = Boolean(args.submit);
+        body.clear = args.clear !== false;
+        body.useIme = true;
+      } else if (action === 'scroll') {
+        if (args.id !== undefined) body.id = String(args.id);
+        body.direction = String(args.direction ?? 'down').trim().toLowerCase();
+      } else if (action === 'global') {
+        if (!args.name) return { isError: true, content: [{ type: 'text', text: 'global requires name (back|home|recents|notifications|power_dialog)' }] };
+        body.name = String(args.name).trim().toLowerCase();
+      } else if (action === 'open_uri') {
+        if (!args.uri) return { isError: true, content: [{ type: 'text', text: 'open_uri requires uri' }] };
+        body.uri = String(args.uri).trim();
+        if (args.package) body.package = String(args.package).trim();
+      }
+
+      const res = await tvHttpRequest(cfg, '/act', {
+        method: 'POST',
+        body,
+        timeoutMs: Math.max(AGENT_TIMEOUT_MS, waitChangeMs + 4000),
+      }, deps);
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+    }
+
+    case 'screenshot': {
+      const maxWidth = clampInt(args.maxWidth, 960, 320, 1920);
+      const quality = clampInt(args.quality, 72, 30, 95);
+      const shot = await tvHttpRequest(cfg, `/screenshot?maxWidth=${maxWidth}&quality=${quality}`, { method: 'GET', timeoutMs: 10_000 }, deps);
+      if (!shot.ok || typeof shot.base64 !== 'string' || !shot.base64) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ ok: false, error: shot.error || 'Screenshot unavailable' }, null, 2) }],
+        };
+      }
+      const { base64, ...meta } = shot;
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify(meta, null, 2) },
+          { type: 'image', data: base64, mimeType: shot.mimeType || 'image/jpeg' },
+        ],
+      };
+    }
+
+    default:
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `Unknown TV MCP tool "${name}"` }],
+      };
+  }
+}
+
+/**
+ * Handles one decoded MCP JSON-RPC 2.0 message and returns a response object (or null for notifications).
+ */
+export async function handleJsonRpcMessage(msg, deps = {}) {
+  if (!msg || typeof msg !== 'object') {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+  }
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+  const method = msg.method;
+
+  // Notifications have no id and expect no reply.
+  if (!hasId) {
+    return null;
+  }
+
+  try {
+    switch (method) {
+      case 'initialize': {
+        const requested = typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : DEFAULT_PROTOCOL_VERSION;
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: SERVER_INFO,
+            instructions: 'Local smart TV control via on-TV :8989 HTTP agent (volume, media, apps, event-driven keys, UI tree, IME text input, screenshot) with LX06 IR power fallback. Read skill "tv-control" for operation rules.',
+          },
+        };
+      }
+      case 'ping':
+        return { jsonrpc: '2.0', id: msg.id, result: {} };
+      case 'tools/list':
+        return { jsonrpc: '2.0', id: msg.id, result: { tools: TOOL_DEFINITIONS } };
+      case 'tools/call': {
+        const toolName = typeof msg.params?.name === 'string' ? msg.params.name : '';
+        const toolArgs = msg.params?.arguments ?? {};
+        const result = await executeTvTool(toolName, toolArgs, deps);
+        return { jsonrpc: '2.0', id: msg.id, result };
+      }
+      default:
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: `Method not found: ${String(method)}` },
+        };
+    }
+  } catch (err) {
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        isError: true,
+        content: [{ type: 'text', text: errMsg(err) }],
+      },
+    };
+  }
+}
+
+function parseCliHome(argv) {
+  const idx = argv.indexOf('--home');
+  if (idx >= 0 && argv[idx + 1]) return argv[idx + 1];
+  return undefined;
+}
+
+function runStdioServer() {
+  const homeDir = parseCliHome(process.argv.slice(2));
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const send = obj => {
+    process.stdout.write(`${JSON.stringify(obj)}\n`);
+  };
+
+  rl.on('line', line => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+    void handleJsonRpcMessage(parsed, { homeDir }).then(reply => {
+      if (reply) send(reply);
+    });
+  });
+
+  rl.on('close', () => {
+    process.exit(0);
+  });
+}
+
+const isMain = process.argv[1] && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
+if (isMain) {
+  runStdioServer();
+}

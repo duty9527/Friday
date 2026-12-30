@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BUILTIN_PLUGINS_DIR = resolve(REPO_ROOT, 'plugins');
 const MAX_PLUGIN_CALL_DEPTH = 4;
-const DEFAULT_MEMBER_ALLOWED_PLUGINS: ReadonlySet<string> = new Set(['miot', 'tv-ir', 'tv-agent', 'music']);
+const DEFAULT_MEMBER_ALLOWED_PLUGINS: ReadonlySet<string> = new Set(['miot', 'music']);
 
 export type { PluginRuntimeMode };
 
@@ -494,7 +494,7 @@ function readHostDecisionCredentials(homeDir: string): { apiKey: string; baseUrl
   }
 }
 
-const TRUSTED_BUILTIN_VISION_PLUGINS: ReadonlySet<string> = new Set(['tv-agent', 'camera', 'photos']);
+const TRUSTED_BUILTIN_VISION_PLUGINS: ReadonlySet<string> = new Set(['camera', 'photos']);
 
 function isTrustedBuiltinVisionPlugin(manifest: PluginManifest): boolean {
   if (!manifest.isBuiltin || !TRUSTED_BUILTIN_VISION_PLUGINS.has(manifest.name)) return false;

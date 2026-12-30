@@ -34,7 +34,7 @@ export type {
 
 export type MessageState = 'queued' | 'processing' | 'streaming' | 'completed' | 'interrupted' | 'failed';
 export type DeliveryTier = 'L0' | 'L1' | 'L2';
-export type RouteKind = 'new_work' | 'followup' | 'related_work' | 'inspect' | 'stop' | 'resume' | 'recall' | 'search_memory' | 'save_memory' | 'note' | 'diary' | 'blog' | 'weibo' | 'timer' | 'plugin' | 'send_file' | 'switch_channel' | 'reply';
+export type RouteKind = 'new_work' | 'followup' | 'related_work' | 'inspect' | 'stop' | 'resume' | 'recall' | 'search_memory' | 'save_memory' | 'note' | 'diary' | 'blog' | 'weibo' | 'timer' | 'plugin' | 'skill' | 'send_file' | 'switch_channel' | 'reply';
 export type SessionLinkKind =
   | 'task_link'
   | 'msg_link'

@@ -503,7 +503,7 @@ export function classifyCategory({ urn = '', model = '' } = {}) {
 function classifyChannel({ connectType, category, urn }) {
   if (connectType === 0 || category === 'router') return 'router';
   if (connectType === 16) return 'bt_mesh';
-  if (connectType === 15) return /:television:/.test(urn) ? 'tv_agent' : 'xiaoai_nlp';
+  if (connectType === 15) return /:television:/.test(urn) ? 'unknown' : 'xiaoai_nlp';
   if (connectType === 8) return 'miio_udp';
   return 'unknown';
 }
@@ -1146,10 +1146,6 @@ function makeCtx(args, deps) {
       homeDir: paths.homeDir,
       signal: safeDeps.signal,
     }));
-  const tvRun = safeDeps.tvAgentRunner
-    ?? (typeof safeDeps.callPlugin === 'function'
-      ? (action, tvArgs) => safeDeps.callPlugin('tv-agent', action, tvArgs)
-      : (action, tvArgs) => defaultTvAgentRunner(action, tvArgs, paths, safeDeps));
   const sleepFn = typeof safeDeps.sleepFn === 'function'
     ? safeDeps.sleepFn
     : (ms => delay(ms, undefined, safeDeps.signal ? { signal: safeDeps.signal } : undefined));
@@ -1177,19 +1173,8 @@ function makeCtx(args, deps) {
       sshText,
       ...opts,
     })),
-    tvRun,
     snapshot: undefined,
   };
-}
-
-function defaultTvAgentRunner(action, args, paths = {}, deps = {}) {
-  return import('../tv-agent/index.mjs').then(mod =>
-    mod.runAction(action, args, {
-      homeDir: paths.homeDir,
-      signal: deps.signal,
-      callPlugin: deps.callPlugin,
-    }),
-  );
 }
 
 function extractTar(tarBuffer, destDir) {
@@ -1730,11 +1715,6 @@ async function handleGet(ctx) {
       const s = await fryerStatus(ctx, device);
       return success('空气炸锅状态', describeFryer(s), { device: base, live: true, fryer: s });
     }
-    if (device.controlChannel === 'tv_agent') {
-      const res = await ctx.tvRun('status', {});
-      const { apps: _apps, ...rest } = (res?.data && typeof res.data === 'object') ? res.data : {};
-      return (res?.ok === false ? failure : success)('电视状态', res?.message ?? '电视状态已读取', { device: base, live: true, tv: rest });
-    }
     if (device.controlChannel === 'xiaoai_nlp') {
       return success('米家设备状态', `${name} 是红外虚拟设备，无法读取真实运行状态；可用 set 发送控制指令。`, { device: base, live: false, note: 'ir_virtual_device' });
     }
@@ -1998,20 +1978,7 @@ async function handleSet(ctx) {
 
   try {
     if (!device.controllable) {
-      return failure('米家设备控制失败', `${name} 不可控制（${device.controlChannel === 'router' ? '路由器仅作中枢' : '未知连接类型'}）。`, { device: base });
-    }
-
-    // ---- TV (tv-agent) ----
-    if (device.controlChannel === 'tv_agent') {
-      if (onValue === undefined && !wantToggle) {
-        return failure('电视控制失败', `电视仅支持电源控制：请传 on:true / on:false / toggle:true。音量、应用等请使用 tv-agent 插件。`, { device: base });
-      }
-      const state = wantToggle ? 'toggle' : (onValue ? 'on' : 'off');
-      if (dryRun) {
-        return success('米家设备控制（预演）', `将调用 tv-agent power state=${state}`, { dryRun: true, transport: 'tv_agent', plan: { action: 'power', args: { state } }, device: base });
-      }
-      const res = await ctx.tvRun('power', { state });
-      return (res?.ok === false ? failure : success)('电视电源', res?.message ?? `电视电源 ${state} 已执行`, { transport: 'tv_agent', state, tv: res?.data, device: base });
+      return failure('米家设备控制失败', `${name} 不可控制（${device.controlChannel === 'router' ? '路由器仅作中枢' : device.category === 'tv' ? '电视请直接通过 TV MCP 工具（mcp__tv__*）控制' : '未知连接类型'}）。`, { device: base });
     }
 
     // ---- IR AC / other IR devices (XiaoAI NLP) ----

@@ -11,10 +11,12 @@ import {
   createLsToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  DefaultResourceLoader,
   ModelRuntime,
   SessionManager,
   SettingsManager,
   type AgentSession,
+  type LoadExtensionsResult,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { obj, opt, str } from '@earendil-works/pi-schema';
@@ -38,7 +40,9 @@ import type { ModelTier, ModelTierConfig, WorkerProfile } from '../view.js';
 import { ANTIGRAVITY_PROVIDER_ID, AgyAgentPort } from './agy-runtime.js';
 import { buildAgentSystemPrompts, resourceLoader, type Role } from './prompts.js';
 import { isHostEventUserMessage, transformAgentContextMessages } from './router-diet.js';
+import { createFridayMcpSessionBundle } from '../mcp.js';
 import { assessHighRiskBashCommand } from '../orchestrator/safety-guard.js';
+import { discoverSkills } from '../skills.js';
 
 export interface AgentTool {
   name: string;
@@ -66,6 +70,8 @@ export interface AgentOptions {
   nativeTool?: (event: { id: string; name: string; phase: 'start' | 'end'; error?: boolean; interrupted?: boolean }) => void;
   approvedCommandHashes?: ReadonlySet<string>;
   segmentHandoffProvider?: () => string | undefined;
+  allowedSkills?: ReadonlySet<string>;
+  allowedMcpServers?: ReadonlySet<string>;
 }
 export interface AgentPort {
   sessionFile?: string;
@@ -698,6 +704,18 @@ export class SdkAgent implements AgentPort {
 
   close() {
     this.unsubscribe();
+    try {
+      this.session.agent.abort();
+    } catch {
+      // Ignore abort errors on teardown.
+    }
+    const runner = this.session.extensionRunner;
+    if (runner?.hasHandlers('session_shutdown')) {
+      void runner.emit({ type: 'session_shutdown', reason: 'quit' }).catch(() => {}).finally(() => {
+        this.session.dispose();
+      });
+      return;
+    }
     this.session.dispose();
   }
 }
@@ -1190,7 +1208,20 @@ export async function realFactory(home: string, config: {
       }));
       if (native) customTools.push(...nativeDefinitions(cwd, options));
       if (readonlyTools) customTools.push(...readonlyDefinitions(cwd));
-      const { systemPrompt, promptSuffix } = buildAgentSystemPrompts({ home, role, native, profile: options?.profile });
+      const { systemPrompt, promptSuffix } = buildAgentSystemPrompts({
+        home,
+        role,
+        native,
+        profile: options?.profile,
+        allowedSkills: options?.allowedSkills,
+      });
+      const enableSkillsAndMcp = role === 'router' || native;
+      const loadedSkills = enableSkillsAndMcp
+        ? discoverSkills(home, { allowedSkills: options?.allowedSkills })
+        : undefined;
+      const mcpBundle = enableSkillsAndMcp
+        ? createFridayMcpSessionBundle(home, { allowedServers: options?.allowedMcpServers })
+        : undefined;
       if (options?.restore && !hasPersistedRestore && !isEphemeralRole) {
         console.warn('[sdk-runtime] ignoring unpersisted checkpoint session file; starting fresh session');
       }
@@ -1216,6 +1247,36 @@ export async function realFactory(home: string, config: {
             ),
           );
       const sessionModel = role === 'router' ? prepareRouterSessionModel(selectedModel) : selectedModel;
+      const settingsManager = SettingsManager.inMemory({
+        retry: {
+          enabled: config.retry?.enabled ?? true,
+          maxRetries: config.retry?.maxRetries ?? 3,
+          baseDelayMs: config.retry?.baseDelayMs ?? 2000,
+          maxAgentDelayMs: config.retry?.maxAgentDelayMs ?? 30000,
+        },
+        compaction: { enabled: role !== 'router' && role !== 'distiller' && role !== 'verifier' },
+      });
+      let extensionsResult: LoadExtensionsResult | undefined;
+      if (mcpBundle) {
+        const extLoader = new DefaultResourceLoader({
+          cwd,
+          agentDir: sdkDir,
+          settingsManager,
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+          disabledBuiltinExtensions: ['mcp', 'codemode', 'tool-search'],
+          extensionFactories: mcpBundle.extensionFactories,
+        });
+        await extLoader.reload();
+        extensionsResult = extLoader.getExtensions();
+      }
+      const toolPatterns = [
+        ...customTools.map(tool => tool.name),
+        ...(mcpBundle ? mcpBundle.allowedToolPatterns : []),
+      ];
       const { session } = await createAgentSession({
         cwd,
         agentDir: sdkDir,
@@ -1224,25 +1285,38 @@ export async function realFactory(home: string, config: {
         thinkingLevel: effectiveThinkingLevel,
         resourceLoader: resourceLoader(
           role === 'router'
-            ? () => `${buildAgentSystemPrompts({ home, role, native, profile: options?.profile }).systemPrompt}${promptSuffix}`
+            ? () => `${buildAgentSystemPrompts({ home, role, native, profile: options?.profile, allowedSkills: options?.allowedSkills }).systemPrompt}${promptSuffix}`
             : `${systemPrompt}${promptSuffix}`,
+          {
+            ...(loadedSkills ? { skills: loadedSkills } : {}),
+            ...(extensionsResult ? { extensions: extensionsResult } : {}),
+          },
         ),
-        tools: customTools.map(tool => tool.name),
+        tools: toolPatterns,
         customTools,
         sessionManager: manager,
-        settingsManager: SettingsManager.inMemory({
-          retry: {
-            enabled: config.retry?.enabled ?? true,
-            maxRetries: config.retry?.maxRetries ?? 3,
-            baseDelayMs: config.retry?.baseDelayMs ?? 2000,
-            maxAgentDelayMs: config.retry?.maxAgentDelayMs ?? 30000,
-          },
-          compaction: { enabled: role !== 'router' && role !== 'distiller' && role !== 'verifier' },
-        }),
+        settingsManager,
       });
-      const active = session.getActiveToolNames().sort();
-      const allowed = customTools.map(tool => tool.name).sort();
-      if (JSON.stringify(active) !== JSON.stringify(allowed)) {
+      if (mcpBundle) {
+        await session.bindExtensions({
+          mode: 'print',
+          onError: err => {
+            console.warn(`[mcp:${err.extensionPath}] ${err.error}`);
+          },
+        });
+      }
+      const active = session.getActiveToolNames();
+      const baseAllowed = new Set(customTools.map(tool => tool.name));
+      const mcpPatterns = mcpBundle?.allowedToolPatterns ?? [];
+      const matchesMcpPattern = (name: string) => mcpPatterns.some(
+        pattern => (pattern.endsWith('*') ? name.startsWith(pattern.slice(0, -1)) : name === pattern),
+      );
+      const unexpectedActive = active.filter(name => !baseAllowed.has(name) && !matchesMcpPattern(name));
+      const missingBase = [...baseAllowed].filter(name => !active.includes(name));
+      if (unexpectedActive.length > 0 || missingBase.length > 0) {
+        if (session.extensionRunner?.hasHandlers('session_shutdown')) {
+          await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }).catch(() => {});
+        }
         session.dispose();
         throw new Error('SDK tool allowlist validation failed');
       }

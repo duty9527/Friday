@@ -71,7 +71,7 @@ import {
 const DEFAULT_CONTINUOUS_IDLE_TTL_MS = 60_000;
 const DEFAULT_CONTINUOUS_CAPTURE_WAIT_MS = 10_000;
 const DEFAULT_CONTINUOUS_MAX_UTTERANCE_MS = 2_800;
-const MEMBER_ALLOWED_PLUGINS = new Set(['miot', 'tv-ir', 'tv-agent', 'music']);
+const MEMBER_ALLOWED_PLUGINS = new Set(['miot', 'music']);
 
 interface FastpathSessionEntry {
   pluginName?: string;
@@ -280,12 +280,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   ): boolean {
     const entered = this.kwsMonitor?.enterFollowUpCapture(channelId, targetId, options) ?? false;
     if (entered) {
-      const tvEntry = this.getActiveFastpathSession(channelId, targetId);
-      if (tvEntry?.state.tvRemoteActive) {
-        this.syncCs80TvRemoteScene(tvEntry);
-      } else {
-        this.notifyCs80Voice({ phase: 'listening', keyword: '连续对话', followUp: true });
-      }
+      this.notifyCs80Voice({ phase: 'listening', keyword: '连续对话', followUp: true });
     }
     return entered;
   }
@@ -521,10 +516,6 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         },
         onTranscribing: async (event) => {
           if (this.isContinuousFastpathActive(event.channel.id, event.target.id)) {
-            const tvEntry = this.getActiveFastpathSession(event.channel.id, event.target.id);
-            if (tvEntry?.state.tvRemoteActive) {
-              this.syncCs80TvRemoteScene(tvEntry);
-            }
             return;
           }
           this.notifyCs80Voice({ phase: 'transcribing', keyword: event.keyword });
@@ -689,7 +680,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         } catch (err) {
           if (continuous) {
             const active = this.fastpathSessions.get(`${channel.id}:${targetId}`);
-            if (active?.state.tvRemoteActive) {
+            if (active?.state.continuous) {
               active.expiresAt = Date.now() + active.idleTtlMs;
               this.scheduleFastpathExpiryWatch(channel.id, targetId, active);
             }
@@ -701,7 +692,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       if (this.ctx.isClosing() || this.hasNewerSpeakerUserMessage(msg) || !sshTarget || !this.kwsMonitor) {
         if (!this.ctx.isClosing() && continuous) {
           const active = this.fastpathSessions.get(`${channel.id}:${targetId}`);
-          if (active?.state.tvRemoteActive) {
+          if (active?.state.continuous) {
             active.expiresAt = Date.now() + active.idleTtlMs;
             this.scheduleFastpathExpiryWatch(channel.id, targetId, active);
           }
@@ -899,7 +890,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       } catch (error) {
         if (!this.ctx.isClosing() && sshTarget) {
           const active = this.fastpathSessions.get(key);
-          if (active?.state.tvRemoteActive) {
+          if (active?.state.continuous) {
             active.expiresAt = Date.now() + active.idleTtlMs;
             this.scheduleFastpathExpiryWatch(channel.id, sshTarget.id, active);
           } else if (!keepOpen && !this.isContinuousFastpathActive(channelId, sshTarget.id)) {
@@ -911,7 +902,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       if (this.ctx.isClosing() || !sshTarget) {
         if (!this.ctx.isClosing() && keepOpen) {
           const active = this.fastpathSessions.get(key);
-          if (active?.state.tvRemoteActive) {
+          if (active?.state.continuous) {
             active.expiresAt = Date.now() + active.idleTtlMs;
             this.scheduleFastpathExpiryWatch(channel.id, targetId, active);
           }
@@ -957,30 +948,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     this.clearFastpathExpiryTimer(key);
     const prev = this.fastpathSessions.get(key);
     this.fastpathSessions.delete(key);
-    if (prev?.state.tvRemoteActive) {
-      this.syncCs80TvRemoteScene(undefined);
-    }
     return prev;
-  }
-
-  private syncCs80TvRemoteScene(entry: FastpathSessionEntry | undefined, caption?: string): void {
-    if (this.ctx.isClosing()) return;
-    const opts = { skipWhenMocked: Boolean(this.deps?.sshRunner) };
-    if (entry?.state.tvRemoteActive) {
-      const remainingSec = Math.max(4, Math.ceil((entry.expiresAt - Date.now()) / 1000) + 4);
-      pushCs80Scene(
-        {
-          scene: 'operating_tv',
-          phase: 'start',
-          caption: caption || entry.lastCaption || '电视遥控模式 · 请直接说按键指令',
-          holdSec: remainingSec,
-          force: true,
-        },
-        opts,
-      );
-    } else {
-      pushCs80Scene({ scene: 'operating_tv', phase: 'end', tailSec: 0 }, opts);
-    }
   }
 
   private expireFastpathSessionIfNeeded(channelId: string, targetId: string): FastpathSessionEntry | undefined {
@@ -993,17 +961,19 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     return entry;
   }
 
-  private announceTvRemoteTimeoutExit(channelId: string, targetId: string): void {
-    this.syncCs80TvRemoteScene(undefined);
+  private announceContinuousTimeoutExit(channelId: string, targetId: string, entry: FastpathSessionEntry): void {
     this.notifyCs80Voice({ phase: 'idle' });
     if (this.ctx.isClosing()) return;
-    this.enqueueDirectSpeech(channelId, targetId, '已退出电视遥控模式。');
+    const expirySpeech = typeof entry.state.expirySpeech === 'string' ? entry.state.expirySpeech.trim() : '';
+    if (expirySpeech) {
+      this.enqueueDirectSpeech(channelId, targetId, expirySpeech);
+    }
   }
 
   private scheduleFastpathExpiryWatch(channelId: string, targetId: string, entry: FastpathSessionEntry): void {
     const key = `${channelId}:${targetId}`;
     this.clearFastpathExpiryTimer(key);
-    if (this.ctx.isClosing() || !entry.state.tvRemoteActive) return;
+    if (this.ctx.isClosing() || !entry.state.continuous) return;
     const graceMs = Math.min(2_000, Math.max(350, Math.round(entry.idleTtlMs * 0.25)));
     const delayMs = Math.max(350, entry.expiresAt - Date.now() + graceMs);
     const timer = setTimeout(() => {
@@ -1011,8 +981,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         this.fastpathExpiryTimers.delete(key);
       }
       const expired = this.expireFastpathSessionIfNeeded(channelId, targetId);
-      if (expired?.state.tvRemoteActive) {
-        this.announceTvRemoteTimeoutExit(channelId, targetId);
+      if (expired?.state.continuous) {
+        this.announceContinuousTimeoutExit(channelId, targetId, expired);
       }
     }, delayMs);
     timer.unref?.();
@@ -1034,7 +1004,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   private isContinuousFastpathActive(channelId: string, targetId: string): boolean {
     const entry = this.getActiveFastpathSession(channelId, targetId);
     if (!entry) return false;
-    return Boolean(entry.state.continuous || entry.state.tvRemoteActive);
+    return Boolean(entry.state.continuous);
   }
 
   private async armContinuousCapture(
@@ -1044,12 +1014,12 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
   ): Promise<boolean> {
     if (this.ctx.isClosing() || !this.kwsMonitor) return false;
     const expired = this.expireFastpathSessionIfNeeded(channelId, sshTarget.id);
-    if (expired?.state.tvRemoteActive) {
-      this.announceTvRemoteTimeoutExit(channelId, sshTarget.id);
+    if (expired?.state.continuous) {
+      this.announceContinuousTimeoutExit(channelId, sshTarget.id, expired);
       return false;
     }
     const entry = this.getActiveFastpathSession(channelId, sshTarget.id);
-    if (!entry || (!entry.state.continuous && !entry.state.tvRemoteActive)) return false;
+    if (!entry || !entry.state.continuous) return false;
 
     const remainingMs = entry.expiresAt - Date.now();
     if (remainingMs <= 0) {
@@ -1109,22 +1079,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         : {}),
     };
     this.fastpathSessions.set(key, savedEntry);
-    if (savedEntry.state.tvRemoteActive) {
+    if (savedEntry.state.continuous) {
       this.scheduleFastpathExpiryWatch(channelId, targetId, savedEntry);
-      const rawSteps = Array.isArray(dataObj?.steps) ? dataObj.steps : [];
-      const stepLabels = rawSteps
-        .map((s) => {
-          const rec = asRecord(s);
-          const lbl = typeof rec?.label === 'string' ? rec.label.trim() : '';
-          const cnt = Number(rec?.count ?? 1);
-          return lbl ? (cnt > 1 ? `${lbl}${cnt}下` : lbl) : '';
-        })
-        .filter(Boolean)
-        .join('、');
-      if (stepLabels) {
-        savedEntry.lastCaption = `电视遥控模式 · 已按${stepLabels}`;
-      }
-      this.syncCs80TvRemoteScene(savedEntry, savedEntry.lastCaption);
     } else {
       this.clearFastpathExpiryTimer(key);
     }
@@ -1132,12 +1088,9 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
 
   private touchContinuousFastpathSession(channelId: string, targetId: string): void {
     const entry = this.fastpathSessions.get(`${channelId}:${targetId}`);
-    if (!entry || (!entry.state.continuous && !entry.state.tvRemoteActive)) return;
+    if (!entry || !entry.state.continuous) return;
     entry.expiresAt = Date.now() + entry.idleTtlMs;
-    if (entry.state.tvRemoteActive) {
-      this.scheduleFastpathExpiryWatch(channelId, targetId, entry);
-      this.syncCs80TvRemoteScene(entry);
-    }
+    this.scheduleFastpathExpiryWatch(channelId, targetId, entry);
   }
 
   private async runAssistantReplyHook(
@@ -1180,11 +1133,11 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     const sessionKey = `${channel.id}:${targetId}`;
     const prevEntry = this.getActiveFastpathSession(channel.id, targetId);
     // [[LISTEN]] follow-up capture without explicit wake word belongs to Router's active dialog
-    // unless a continuous plugin fastpath session (e.g., tv-ir) is already active.
+    // unless a continuous plugin fastpath session is already active.
     if (inbound.explicitWake === false && !prevEntry) {
       return undefined;
     }
-    const wasContinuous = Boolean(prevEntry?.state.continuous || prevEntry?.state.tvRemoteActive);
+    const wasContinuous = Boolean(prevEntry?.state.continuous);
     const sshTarget = resolveSshTarget(channel, targetId);
 
     const request: VoiceFastpathRequest = {
@@ -1611,8 +1564,8 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     explicitWake?: boolean;
   }): Promise<void> {
     const expired = this.expireFastpathSessionIfNeeded(event.channel.id, event.target.id);
-    if (expired?.state.tvRemoteActive) {
-      this.announceTvRemoteTimeoutExit(event.channel.id, event.target.id);
+    if (expired?.state.continuous) {
+      this.announceContinuousTimeoutExit(event.channel.id, event.target.id, expired);
       return;
     }
     if ((event.reason === 'cancel' || event.reason === 'timeout') && !this.isContinuousFastpathActive(event.channel.id, event.target.id)) {
@@ -2141,7 +2094,7 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
         ok: fastRes.ok ?? true,
         result: speech,
         ...(persisted ? { persisted: true } : {}),
-        ...(fastRes.sessionState?.tvRemoteActive ? { endCall: true } : {}),
+        ...(fastRes.sessionState?.endLiveCall ? { endCall: true } : {}),
       };
     }
 

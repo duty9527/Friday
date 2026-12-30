@@ -153,7 +153,8 @@ async function installTestTvFastpathPlugin(
   reg.set(key, async (req) => {
     const activeState = () => ({
       continuous: true,
-      tvRemoteActive: true,
+      expirySpeech: '已退出连续模式。',
+      endLiveCall: true,
       idleTtlMs: cfg.idleTtlMs,
       captureWaitMs: cfg.captureWaitMs,
     });
@@ -181,7 +182,7 @@ async function installTestTvFastpathPlugin(
         action: 'tv_enter',
       };
     }
-    if (!req.sessionState?.tvRemoteActive) {
+    if (!req.sessionState?.continuous) {
       return { handled: false };
     }
     if (clean === '退出遥控') {
@@ -1972,7 +1973,7 @@ test('XiaoAI TV Remote Mode: zero-LLM deterministic keys, empty/timeout/noise ca
       pushSamples(0, 6400); // > 120ms entry discard + 200ms capture wait
       await until(() => !coordinator.im.getXiaoaiKwsStatus('xiaoai-tv', 'lx06')?.capturing);
       await until(() => offLedCount() > shutLedsBeforeExpiry);
-      await until(() => ttsCommands().some(c => c.includes('已退出电视遥控模式')));
+      await until(() => ttsCommands().some(c => c.includes('已退出连续模式')));
       assert.equal(routerChatCalls, 0);
 
       // 9. Explicit wake word + non-TV query ("你好星期五，今天天气怎么样") exits TV remote mode & routes to Router

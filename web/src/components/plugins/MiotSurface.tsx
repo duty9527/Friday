@@ -545,10 +545,6 @@ export default function MiotSurface() {
                           <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAndReload('set', { did: dev.did, temperature: 26 }, `设定 26℃…`, 'live')}>26℃</Button>
                           <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAndReload('set', { did: dev.did, on: false }, `关闭 ${dev.fullName}…`, 'live')}>关机</Button>
                         </>
-                      ) : dev.controlChannel === 'tv_agent' ? (
-                        <Button size="xs" variant="outline" disabled={busy} onClick={() => void runAndReload('set', { did: dev.did, toggle: true }, `切换 ${dev.fullName} 电源…`, 'live')}>
-                          电源切换
-                        </Button>
                       ) : (
                         <span className="text-[11px] text-muted-foreground">{dev.controllable ? '仅查看' : '只读节点'}</span>
                       )}

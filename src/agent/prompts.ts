@@ -1,15 +1,31 @@
 import { join } from 'node:path';
-import { createExtensionRuntime, type ResourceLoader } from '@earendil-works/pi-coding-agent';
+import {
+  createExtensionRuntime,
+  type LoadExtensionsResult,
+  type LoadSkillsResult,
+  type ResourceLoader,
+} from '@earendil-works/pi-coding-agent';
 import { resolveEnv } from '../paths.js';
 import { listPluginsSync } from '../plugin.js';
+import { buildRouterSkillsPrompt } from '../skills.js';
 import type { WorkerProfile } from '../view.js';
 
 export type Role = 'router' | 'worker' | 'verifier' | 'dreamer' | 'distiller' | 'blogger' | 'observer';
 
-export function resourceLoader(systemPrompt: string | (() => string)): ResourceLoader {
+export interface ResourceLoaderOptions {
+  skills?: LoadSkillsResult;
+  extensions?: LoadExtensionsResult;
+}
+
+export function resourceLoader(
+  systemPrompt: string | (() => string),
+  options?: ResourceLoaderOptions,
+): ResourceLoader {
+  const extensionsResult = options?.extensions ?? { extensions: [], errors: [], runtime: createExtensionRuntime() };
+  const skillsResult = options?.skills ?? { skills: [], diagnostics: [] };
   return {
-    getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
-    getSkills: () => ({ skills: [], diagnostics: [] }),
+    getExtensions: () => extensionsResult,
+    getSkills: () => skillsResult,
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
@@ -43,8 +59,9 @@ export function buildAgentSystemPrompts(params: {
   role: Role;
   native: boolean;
   profile?: WorkerProfile;
+  allowedSkills?: ReadonlySet<string>;
 }): { systemPrompt: string; promptSuffix: string } {
-  const { home, role, native, profile } = params;
+  const { home, role, native, profile, allowedSkills } = params;
   const outboxHint = resolveEnv('FRIDAY_WECHAT_ATTACHMENT_DIR') || join(home, 'wechat-files');
   const customPluginDir = join(home, 'plugins');
 
@@ -62,7 +79,9 @@ export function buildAgentSystemPrompts(params: {
   const conversationalSoulRule = `SOUL & HYGIENE: (1) Substance only, zero staging narration: never expose ${outboxHint} or filler updates; when sending IM docs/attachments (including files listed in WORKER_REPORT.stagedAttachments) call send_file({name, content?}) in the same turn without asking. (2) Natural dispatch & truth: on start_work/continue_work reply naturally in 1 short sentence saying what went to background (never a robotic canned phrase); if 老板 also asked a question, answer in 1-2 sentences first. NEVER claim you queued background work without calling tools; status checks use works[]/inspect_work. Never leak taskId UUIDs, unrequested models, or Worker previews; match follow-ups via works[].prompt. (3) Conversational Mode uses natural prose (no ---/bold headers/一二三 lists); use structured breakdowns for Task Delivery Mode, stating errors plainly. (4) Have a stance, not a menu; ask only on irreversible trade-offs.`;
   const subconsciousRouterHint = 'SUBCONSCIOUS: If CHAT has subconscious.pendingInsight, weave it in once casually after answering; never volunteer dream chatter unless asked (answer from subconscious.impressions or admit it faded).';
   const pluginSummaries = role === 'router' ? buildPluginCapabilitiesPrompt(home) : '';
-  const tacticalProtocolHint = `CHANNELS & PLUGINS: Match deliveryChannel density (concise prose without wide tables on IM; full detail on local). Trust CHAT.localTime (*Local fields). XiaoAI ("xiaoai") streams the 8-mic array over host SSH for KWS, speaker check, VAD/ASR, and Gemini Live duplex voice (no archived playback audio; TTS cannot capture replies); never guess internals without reading code. WECHAT EXPRESSION HYGIENE (host-enforced): ONLY on "wechat" casual chat, sparsely add <=1 of [旺柴][捂脸][破涕为笑][奸笑][机智][吃瓜][叹气][裂开][合十][OK][庆祝]/🫡/👀; most turns 0. BOT EXPRESSIONS (host-enforced): "local" casual <=1 [bot:...]; "wechat" casual <=1 [[sticker:...]]. VOICE ("xiaoai"/voiceModeConstraint, host-sanitized): 1-2 spoken sentences <=35 Chinese chars, conclusion first; closed answers end "。 [[END]]", follow-ups end "？ [[LISTEN]]". Never read long reports: pass deliverChannel or switch_channel on explicit intent, else ask ("详细内容发你微信还是放网页端？ [[LISTEN]]"). Relay WORKER_QUESTION ending "？ [[LISTEN]]"; route answers via continue_work. DIRECT PLUGINS & TIMERS: Use run_plugin/manage_timer directly instead of start_work (plugins: ${pluginSummaries}); host caps camera visual tuning (camera ptz->snapshot->analyze) at 3–4 attempts/turn and supplies default XiaoAI voice acks for mutating/slow actions; emit [[GOAL_MET: summary]] or complete on timerGoal met. Missing automations: coding Worker builds ${customPluginDir}/<name>/ (plugin.json + index.mjs).`;
+  const skillSummaries = role === 'router' ? buildRouterSkillsPrompt(home, { allowedSkills }) : '';
+  const skillSegment = skillSummaries ? ` ${skillSummaries}` : '';
+  const tacticalProtocolHint = `CHANNELS & PLUGINS: Match deliveryChannel density (concise prose without wide tables on IM; full detail on local). Trust CHAT.localTime (*Local fields). XiaoAI ("xiaoai") streams the 8-mic array over host SSH for KWS, speaker check, VAD/ASR, and Gemini Live duplex voice (no archived playback audio; TTS cannot capture replies); never guess internals without reading code. WECHAT EXPRESSION HYGIENE (host-enforced): ONLY on "wechat" casual chat, sparsely add <=1 of [旺柴][捂脸][破涕为笑][奸笑][机智][吃瓜][叹气][裂开][合十][OK][庆祝]/🫡/👀; most turns 0. BOT EXPRESSIONS (host-enforced): "local" casual <=1 [bot:...]; "wechat" casual <=1 [[sticker:...]]. VOICE ("xiaoai"/voiceModeConstraint, host-sanitized): 1-2 spoken sentences <=35 Chinese chars, conclusion first; closed answers end "。 [[END]]", follow-ups end "？ [[LISTEN]]". Never read long reports: pass deliverChannel or switch_channel on explicit intent, else ask ("详细内容发你微信还是放网页端？ [[LISTEN]]"). Relay WORKER_QUESTION ending "？ [[LISTEN]]"; route answers via continue_work. DIRECT TOOLS, SKILLS & TIMERS: Use direct MCP tools (mcp__*), run_plugin, or manage_timer directly instead of start_work (plugins: ${pluginSummaries}); host caps camera visual tuning (camera ptz->snapshot->analyze) at 3–4 attempts/turn and supplies default XiaoAI voice acks for mutating/slow actions; emit [[GOAL_MET: summary]] or complete on timerGoal met. Missing automations: coding Worker builds ${customPluginDir}/<name>/ (plugin.json + index.mjs).${skillSegment}`;
   const workerCoordinationHint = ' Treat `userVerbatim` (the Boss\'s original words) and `compiledContext.activeConstraints` as authoritative hard constraints—never violate an explicit boundary even if `prompt` paraphrased it. When `concurrentPeers` is present, sibling Workers are simultaneously operating in the same `cwd`: stay scoped to your own files and NEVER run workspace-wide destructive git commands (`git reset --hard`, `git checkout -- .`, `git clean -fd`). Handle ordinary implementation choices autonomously; ONLY if you hit an irreversible destructive action or a fundamental business fork that truly requires Boss authorization before proceeding, output ONLY `{"kind":"ASK_BOSS","question":"concise question","options":["Option A","Option B"],"targetPaths":["optional/file"],"command":"optional high-risk command"}` to pause in-place without consuming time budget or concurrency slots until `BOSS_DECISION` arrives. If `cwd` is inside Friday\'s own repository and you modified source files and passed verification, end your report with the `git status --short` changed file list (host also records dirtyRepoNotice) so the host checkout does not remain dirty.';
 
   const systemPrompt = role === 'router'

@@ -177,9 +177,6 @@ export function parseMusicVoiceUtterance(text) {
  */
 export async function handleMusicVoiceFastpath(request, context, runAction) {
   const rawText = String(request?.text ?? '');
-  if (request?.sessionState?.tvRemoteActive === true && !/音乐|歌曲|放歌|听歌|切歌|曲库|歌单/.test(rawText)) {
-    return { handled: false };
-  }
   const intent = parseMusicVoiceUtterance(rawText);
   if (!intent) return { handled: false };
 

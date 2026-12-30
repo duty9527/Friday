@@ -6,18 +6,27 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { handleAppleVoiceFastpath } from '../plugins/apple-devices/fastpath.mjs';
 import { handleMiotVoiceFastpath } from '../plugins/miot/fastpath.mjs';
-import { handleTvIrVoiceFastpath } from '../plugins/tv-ir/voice-fastpath.mjs';
 import { offlineFactory, type AgentFactory } from '../src/agent.js';
 import { runAction as runMusicAction, stopAllMusicWatchers } from '../plugins/music/index.mjs';
 import { Coordinator } from '../src/coordinator.js';
 import { createRouterTools, createRouterTurnScope } from '../src/orchestrator/router-tools.js';
 import { resolvePluginDataDir } from '../src/paths.js';
-import { resolveVoiceActionAckText, shouldEmitVoiceActionAck } from '../src/xiaoai/action-ack.js';
+import {
+  resolveMcpVoiceActionAckText,
+  resolveVoiceActionAckText,
+  shouldEmitVoiceActionAck,
+} from '../src/xiaoai/action-ack.js';
 
 test('1. action-ack classifies device-control/write vs read-only fast queries and sanitizes custom ack', () => {
-  assert.equal(shouldEmitVoiceActionAck('tv-agent', 'power', { state: 'off' }), true);
-  assert.equal(resolveVoiceActionAckText('tv-agent', 'power', { state: 'off' }), '好的，开始关闭电视。');
-  assert.equal(resolveVoiceActionAckText('tv-agent', 'power', { state: 'on' }), '好的，开始打开电视。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__power', { state: 'off' }), '好的，开始关闭电视。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__power', { state: 'on' }), '好的，开始打开电视。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__volume', { level: 15 }), '好的，正在调节电视音量。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__volume', {}), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__status', {}), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__ui_tree', {}), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__media', { command: 'status' }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__media', { command: 'pause' }), '好的，正在控制电视播放。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__open_app', { app: '影视仓' }), '好的，开始打开电视应用。');
   assert.equal(resolveVoiceActionAckText('miot', 'set', { power: false }), '好的，开始关闭设备。');
   assert.equal(resolveVoiceActionAckText('netlea', 'power', { power: true }), '好的，开始打开鱼缸灯。');
   assert.equal(resolveVoiceActionAckText('camera', 'snapshot', {}), '好的，马上拍一张看看。');
@@ -40,37 +49,15 @@ test('1. action-ack classifies device-control/write vs read-only fast queries an
 
   // Custom ack is sanitized and used for eligible actions
   assert.equal(
-    resolveVoiceActionAckText('tv-agent', 'power', { state: 'off' }, '**好的**，开始关闭客厅电视 [[END]]'),
-    '好的，开始关闭客厅电视。',
+    resolveVoiceActionAckText('miot', 'set', { power: false }, '**好的**，开始关闭客厅灯 [[END]]'),
+    '好的，开始关闭客厅灯。',
   );
 });
 
 test('2. voice fastpaths emit pre-action ack before awaiting slow control actions and skip ack on read-only queries', async () => {
   const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-fastpath-ack-'));
   try {
-    // 2a. tv-ir power off calls emitAck BEFORE tv-agent power resolves
-    const tvTimeline: string[] = [];
-    const tvRes = await handleTvIrVoiceFastpath(
-      { text: '关闭电视', channelId: 'xiaoai-1', platform: 'xiaoai' },
-      {
-        homeDir: home,
-        dataDir: resolvePluginDataDir(home, 'tv-ir'),
-        emitAck: (text: string) => {
-          tvTimeline.push(`ack:${text}`);
-        },
-        callPlugin: async (_plugin: string, action?: string, args?: Record<string, unknown>) => {
-          tvTimeline.push(`call:${action}:${String(args?.state ?? '')}`);
-          await delay(30);
-          tvTimeline.push('done:tv-agent');
-          return { ok: true, message: '电视已经关机。', data: { powerState: 'standby_or_off' } };
-        },
-      },
-    );
-    assert.equal(tvRes.handled, true);
-    assert.equal(tvRes.speech, '电视已经关机。');
-    assert.deepEqual(tvTimeline, ['ack:好的，开始关闭电视。', 'call:power:off', 'done:tv-agent']);
-
-    // 2b. miot fastpath emits ack on control ("打开客厅灯"), skips ack on query ("客厅灯开着吗")
+    // 2a. miot fastpath emits ack on control ("打开客厅灯"), skips ack on query ("客厅灯开着吗")
     const miotDataDir = resolvePluginDataDir(home, 'miot');
     const miotDevices = [{ did: 'd1', name: '客厅灯', room: '客厅', category: 'light', online: true, isOn: true }];
     const miotControlTimeline: string[] = [];

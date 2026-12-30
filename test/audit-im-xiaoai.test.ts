@@ -479,8 +479,8 @@ test('XiaoaiChannelAdapter reschedules TV remote expiry watch on newer user mess
     const reply1 = store.conversation.create({ id: `m-${++seq}`, replyTo: msg1.id, role: 'assistant', text: '好的', status: 'completed', mode: 'offline', paths: [], origin } as any);
 
     adapter.fastpathSessions.set('xa-audit:lx06', {
-      pluginName: 'tv-ir',
-      state: { continuous: true, tvRemoteActive: true, idleTtlMs: 10_000 },
+      pluginName: 'test-continuous',
+      state: { continuous: true, idleTtlMs: 10_000 },
       idleTtlMs: 10_000,
       expiresAt: Date.now() + 10_000,
     });

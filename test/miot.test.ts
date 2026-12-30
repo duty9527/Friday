@@ -762,8 +762,8 @@ test('8. parseHubSnapshot classifies all 10 realistic devices (category, categor
 
   const tv = byDid.get('ir.190000001');
   assert.equal(tv.category, 'tv');
-  assert.equal(tv.controlChannel, 'tv_agent');
-  assert.equal(tv.controllable, true);
+  assert.equal(tv.controlChannel, 'unknown');
+  assert.equal(tv.controllable, false);
 
   const livingAc = byDid.get('ir.190000002');
   const bedAc = byDid.get('ir.190000003');
@@ -869,8 +869,8 @@ test('12. devices action filters by room, category (灯 includes 水草补光灯
     assert.deepEqual(outlets.data.devices.map((d: any) => d.name).sort(), ['水草补光灯', '阳台夜灯']);
 
     const controllable = await runAction('devices', { controllableOnly: true, live: false }, h.deps);
-    assert.equal(controllable.data.count, 9);
-    assert.equal(controllable.data.devices.some((d: any) => d.category === 'router'), false);
+    assert.equal(controllable.data.count, 8);
+    assert.equal(controllable.data.devices.some((d: any) => d.category === 'router' || d.category === 'tv'), false);
   });
 });
 
@@ -1266,39 +1266,17 @@ test('25. IR AC rejects toggle:true, disambiguates bare "空调" with 设备指�
   });
 });
 
-test('26. TV get & set delegate to tvAgentRunner for status and power (on/off/toggle) and support dryRun', async () => {
+test('26. TV devices in MIoT hub are read-only and direct users to TV MCP tools', async () => {
   await withTmp(async dir => {
     const h = createMockHarness({ dir });
 
-    const tvDry = await runAction('set', { device: '电视', on: true, dryRun: true }, h.deps);
-    assert.equal(tvDry.ok, true);
-    assert.equal(tvDry.data.dryRun, true);
-    assert.equal(h.tvCalls.length, 0);
-
-    const tvOn = await runAction('set', { device: '电视', on: true }, h.deps);
-    assert.equal(tvOn.ok, true);
-    assert.equal(tvOn.data.transport, 'tv_agent');
-    assert.equal(tvOn.data.state, 'on');
-
-    const tvOff = await runAction('set', { device: '电视', on: false }, h.deps);
-    assert.equal(tvOff.ok, true);
-    assert.equal(tvOff.data.state, 'off');
-
-    const tvTog = await runAction('set', { device: '电视', toggle: true }, h.deps);
-    assert.equal(tvTog.ok, true);
-    assert.equal(tvTog.data.state, 'toggle');
+    const tvSet = await runAction('set', { device: '电视', on: true }, h.deps);
+    assert.equal(tvSet.ok, false);
+    assert.match(tvSet.message, /TV MCP/);
 
     const tvGet = await runAction('get', { device: '电视' }, h.deps);
     assert.equal(tvGet.ok, true);
-    assert.equal(tvGet.data.tv.powerState, 'online');
-    assert.equal(tvGet.data.tv.apps, undefined);
-
-    assert.deepEqual(h.tvCalls, [
-      { action: 'power', args: { state: 'on' } },
-      { action: 'power', args: { state: 'off' } },
-      { action: 'power', args: { state: 'toggle' } },
-      { action: 'status', args: {} },
-    ]);
+    assert.equal(tvGet.data.live, false);
   });
 });
 
@@ -1785,7 +1763,7 @@ test('35. runPluginInProcess & runPlugin execute miot in-process without child_p
   });
 });
 
-test('36. DEFAULT_CONFIG is neutral/empty, buildAcInstructions supports 16..31°C consistently, and TV delegates via callPlugin("tv-agent")', async () => {
+test('36. DEFAULT_CONFIG is neutral/empty and buildAcInstructions supports 16..31°C consistently', async () => {
   assert.equal(DEFAULT_CONFIG.routerSsh, '');
   assert.equal(DEFAULT_CONFIG.speakerSsh, '');
   assert.deepEqual(DEFAULT_CONFIG.protectedDevices, []);
@@ -1803,22 +1781,6 @@ test('36. DEFAULT_CONFIG is neutral/empty, buildAcInstructions supports 16..31°
     () => buildAcInstructions({ name: '空调', room_name: '卧室' }, { temperature: 'abc' }),
     /16-31/,
   );
-
-  await withTmp(async dir => {
-    const h = createMockHarness({ dir });
-    const tvCalls: Array<{ plugin: string; action: string; args: Record<string, unknown> }> = [];
-    const depsWithCallPlugin = {
-      ...h.deps,
-      tvAgentRunner: undefined,
-      callPlugin: async (plugin: string, action: string, args: Record<string, unknown>) => {
-        tvCalls.push({ plugin, action, args });
-        return { ok: true, message: '电视在线', data: { online: true } };
-      },
-    };
-    const tvGet = await runAction('get', { device: '客厅电视' }, depsWithCallPlugin);
-    assert.equal(tvGet.ok, true);
-    assert.deepEqual(tvCalls[0], { plugin: 'tv-agent', action: 'status', args: {} });
-  });
 });
 
 test('37. handleVoiceFastpath executes AC (16..31°C), fryer, switches, enforces protectedDevices, and yields for TV commands', async () => {
@@ -1855,15 +1817,15 @@ test('37. handleVoiceFastpath executes AC (16..31°C), fryer, switches, enforces
     assert.equal((blocked.data as any)?.reason, 'protected_device');
     assert.equal(h.sshBinCalls.length, sshCountBefore);
 
-    // Yields on TV commands or while TV remote continuous mode is active
+    // Yields on TV commands or while a continuous voice fastpath session is active
     const yieldTv = await handleVoiceFastpath({ text: '打开电视' }, ctx);
     assert.equal(yieldTv.handled, false);
 
-    const yieldRemote = await handleVoiceFastpath({
+    const yieldContinuous = await handleVoiceFastpath({
       text: '打开卧室灯',
-      sessionState: { tvRemoteActive: true },
+      sessionState: { continuous: true },
     }, ctx);
-    assert.equal(yieldRemote.handled, false);
+    assert.equal(yieldContinuous.handled, false);
 
     // Yields on UI/media phrases, unknown non-device targets (using disk hub-cache without SSH), and DEVICE_NOT_FOUND
     const yieldHistory = await handleVoiceFastpath({ text: '打开历史记录。' }, { pluginDataDir: ctx.pluginDataDir });

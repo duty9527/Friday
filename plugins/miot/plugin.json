@@ -1,7 +1,7 @@
 {
   "name": "miot",
   "title": "全屋米家控制 & BE6500 Pro Mesh 中枢 / 极客版",
-  "description": "通过小米 BE6500 Pro 路由器中枢（SSH 读取 central 设备库 devInfo.db / hot_data_v2.db 与 MIPS 总线）管理蓝牙 Mesh 中枢网关、米家自动化极客版规则/日志/变量、本地手动场景与全屋智能设备：① 蓝牙 Mesh 灯/开关/插座经中枢 MIPS 总线（local/bt/rpcReq）单控与批量开关；② 极客版自动化规则（autoLocal_service）查询、启停、创建定时联动、变量读写、执行日志查看及官方 8086 画布入口发现；③ 本地米家场景（automation_service）解码与触发；④ Wi-Fi 设备（空气炸锅）局域网 MiIO 直控，红外空调经小爱 mibrain 静默执行，电视委托 tv-agent。所有 token 仅保存于本机 0600 缓存，绝不出现在输出中。",
+  "description": "通过小米 BE6500 Pro 路由器中枢（SSH 读取 central 设备库 devInfo.db / hot_data_v2.db 与 MIPS 总线）管理蓝牙 Mesh 中枢网关、米家自动化极客版规则/日志/变量、本地手动场景与全屋智能设备：① 蓝牙 Mesh 灯/开关/插座经中枢 MIPS 总线（local/bt/rpcReq）单控与批量开关；② 极客版自动化规则（autoLocal_service）查询、启停、创建定时联动、变量读写、执行日志查看及官方 8086 画布入口发现；③ 本地米家场景（automation_service）解码与触发；④ Wi-Fi 设备（空气炸锅）局域网 MiIO 直控，红外空调经小爱 mibrain 静默执行。所有 token 仅保存于本机 0600 缓存，绝不出现在输出中。",
   "entry": "index.mjs",
   "runtime": "in-process",
   "voiceFastpath": true,
@@ -47,13 +47,13 @@
     {
       "name": "get",
       "label": "查询单个设备实时状态",
-      "description": "按 device（如 \"卧室灯\"、\"客厅插座\"、\"空气炸锅\"、\"卧室空调\"、\"电视\"）、did 与可选 room 解析设备并读取实时状态：蓝牙 Mesh 灯/插座返回开/关；空气炸锅返回工作状态、目标温度/时长、剩余分钟、故障码；电视委托 tv-agent；红外空调无状态回读。名称匹配多个设备（如仅说“空调”）会报错并列出候选，需补充 room。",
+      "description": "按 device（如 \"卧室灯\"、\"客厅插座\"、\"空气炸锅\"、\"卧室空调\"）、did 与可选 room 解析设备并读取实时状态：蓝牙 Mesh 灯/插座返回开/关；空气炸锅返回工作状态、目标温度/时长、剩余分钟、故障码；红外空调无状态回读；电视控制已迁移至 TV MCP 工具（mcp__tv__*）。名称匹配多个设备（如仅说“空调”）会报错并列出候选，需补充 room。",
       "defaultArgs": { "device": "卧室灯" }
     },
     {
       "name": "set",
-      "label": "控制灯/开关/插座/空调/电视",
-      "description": "设备由 device/did/room 指定。蓝牙 Mesh 灯、开关、插座：on=true|false 或 toggle=true（先读实时状态再取反）；或通用属性写入 siid+piid+value。红外空调（必须区分客厅/卧室）：on、temperature(16-30)、mode(cool/heat/auto/dry/fan)、fanSpeed(auto/low/medium/high)，会组合成带房间前缀的中文指令（如“打开卧室空调”“把卧室空调调到26度”）经 LX06 小爱静默执行，speakReply=true 时朗读回复。电视：on=true|false|toggle 委托 tv-agent 幂等开关机。dryRun=true 仅返回计划不执行。",
+      "label": "控制灯/开关/插座/空调",
+      "description": "设备由 device/did/room 指定。蓝牙 Mesh 灯、开关、插座：on=true|false 或 toggle=true（先读实时状态再取反）；或通用属性写入 siid+piid+value。红外空调（必须区分客厅/卧室）：on、temperature(16-30)、mode(cool/heat/auto/dry/fan)、fanSpeed(auto/low/medium/high)，会组合成带房间前缀的中文指令（如“打开卧室空调”“把卧室空调调到26度”）经 LX06 小爱静默执行，speakReply=true 时朗读回复。dryRun=true 仅返回计划不执行。",
       "defaultArgs": { "device": "卧室灯", "on": true }
     },
     {

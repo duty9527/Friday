@@ -19,7 +19,6 @@ import { renderQrSvgDataUrl } from '../src/qrcode.js';
 import { sanitizePublicReply } from '../src/reply-filter.js';
 import { Store, type ImChannelConfig } from '../src/store.js';
 import { parseXiaoaiMiotUtterance } from '../src/xiaoai-miot-fastpath.js';
-import { parseTvRemoteEntryUtterance, parseTvRemoteInModeUtterance } from '../src/xiaoai-tv-remote.js';
 import { getCloudBases } from '../src/xiaoai/cloud-auth.js';
 import { XiaoaiKwsMonitor, type XiaoaiKwsStreamHandle } from '../src/xiaoai/kws-monitor.js';
 import { ensureXiaoaiSpeakerModel, XiaoaiSpeakerManager } from '../src/xiaoai/speaker-verify.js';
@@ -1165,11 +1164,9 @@ echo "CFG=$stdin_cfg" >> "${postRecords}"
     assert.equal(msgIds.length, 2);
     assert.notEqual(msgIds[0], msgIds[1], 'Identical log lines at different offsets receive distinct msgIds');
 
-    // 7. MiOT & TV-remote shim negation/delayed guards
+    // 7. MiOT shim negation/delayed guards
     assert.equal(parseXiaoaiMiotUtterance('稍后打开客厅灯'), undefined);
     assert.equal(parseXiaoaiMiotUtterance('先不开卧室灯'), undefined);
-    assert.equal(parseTvRemoteEntryUtterance('不要进入遥控电视模式').matched, false);
-    assert.equal(parseTvRemoteInModeUtterance('稍后按确认').kind, 'unrecognized');
     void killCount;
   } finally {
     await rm(home, { recursive: true, force: true });

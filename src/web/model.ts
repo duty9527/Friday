@@ -52,6 +52,7 @@ export function routeLabel(action: Pick<RouteAction, 'kind'>): string {
     weibo: '管理微博主动解析',
     timer: '管理定时任务',
     plugin: '执行功能插件',
+    skill: '读取技能指南',
     send_file: '发送微信附件',
     switch_channel: '切换回复通道',
     reply: '仅回复（未派发后台工作）',
@@ -103,7 +104,7 @@ const WORKER_TOOLS: Record<string, string> = {
   write_to_file: '写入文件', search_web: '网页搜索', read_url_content: '读取网页',
   invoke_subagent: '委派子代理', sed_file: '正则替换文件',
 };
-const ROUTER_TOOLS = new Set(['start_work', 'continue_work', 'inspect_work', 'stop_work', 'resume_work', 'recall_messages', 'search_memory', 'save_memory', 'manage_note', 'manage_diary', 'manage_blog', 'manage_weibo', 'manage_timer', 'run_plugin', 'send_file', 'switch_channel', 'dispatch_worker']);
+const ROUTER_TOOLS = new Set(['start_work', 'continue_work', 'inspect_work', 'stop_work', 'resume_work', 'recall_messages', 'search_memory', 'save_memory', 'manage_note', 'manage_diary', 'manage_blog', 'manage_weibo', 'manage_timer', 'run_plugin', 'read_skill', 'send_file', 'switch_channel', 'dispatch_worker']);
 const NOT_A_STEP = new Set(['visible_text', 'thinking', 'work_linked', 'session_assigned']);
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};

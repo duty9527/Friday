@@ -259,28 +259,6 @@ export function classifyPluginCs80Scene(
     return undefined;
   }
 
-  if (name === 'tv-ir') {
-    if (['press', 'sequence', 'learn'].includes(act)) {
-      return { scene: 'operating_tv', caption: '正在遥控客厅电视…' };
-    }
-    return undefined;
-  }
-
-  if (name === 'tv-agent') {
-    if (act === 'volume') {
-      const mutates = args?.level !== undefined || args?.delta !== undefined || args?.mute !== undefined;
-      return mutates ? { scene: 'operating_tv', caption: '正在调节电视音量…' } : undefined;
-    }
-    if (act === 'cast') {
-      const op = String(args?.op ?? 'info').trim().toLowerCase();
-      return op === 'info' ? undefined : { scene: 'operating_tv', caption: '正在投屏控制电视…' };
-    }
-    if (['power', 'open_app', 'act', 'navigate'].includes(act)) {
-      return { scene: 'operating_tv', caption: '正在遥控客厅电视…' };
-    }
-    return undefined;
-  }
-
   if (name === 'miot') {
     if (act === 'cook') {
       const op = String(args?.op ?? 'status').trim().toLowerCase();
@@ -288,10 +266,6 @@ export function classifyPluginCs80Scene(
       return { scene: 'operating_xiaoai', caption: '正在通过小爱音箱操控家居设备…' };
     }
     if (act === 'set') {
-      const devHint = String(args?.device ?? args?.did ?? args?.name ?? '');
-      if (/电视|tv/i.test(devHint)) {
-        return { scene: 'operating_tv', caption: '正在遥控客厅电视…' };
-      }
       return { scene: 'operating_xiaoai', caption: '正在通过小爱音箱操控家居设备…' };
     }
     if (['action', 'command'].includes(act)) {
@@ -317,17 +291,26 @@ export function classifyPluginCs80Scene(
   return undefined;
 }
 
-function formatTvStepsCaption(steps: unknown): string {
-  if (!Array.isArray(steps) || steps.length === 0) return '';
-  const parts: string[] = [];
-  for (const s of steps) {
-    if (!s || typeof s !== 'object') continue;
-    const label = String((s as { label?: unknown }).label ?? '').trim();
-    const count = Number((s as { count?: unknown }).count ?? 1);
-    if (!label) continue;
-    parts.push(count > 1 ? `${label}${count}下` : label);
+export function classifyMcpToolCs80Scene(
+  toolName: string,
+  args?: Record<string, unknown>,
+): ClassifiedCs80Scene | undefined {
+  const clean = toolName.trim().toLowerCase();
+  if (!clean.startsWith('mcp__tv__')) return undefined;
+  const action = clean.slice('mcp__tv__'.length);
+  if (action === 'status' || action === 'ui_tree' || action === 'screenshot') return undefined;
+  if (action === 'media') {
+    const cmd = String(args?.command ?? 'status').trim().toLowerCase();
+    return cmd === 'status' ? undefined : { scene: 'operating_tv', caption: '正在控制客厅电视播放…' };
   }
-  return parts.join('、');
+  if (action === 'volume') {
+    const mutates = args?.level !== undefined || args?.delta !== undefined || args?.mute !== undefined;
+    return mutates ? { scene: 'operating_tv', caption: '正在调节电视音量…' } : undefined;
+  }
+  if (action === 'power' || action === 'open_app' || action === 'keys' || action === 'act') {
+    return { scene: 'operating_tv', caption: '正在操控客厅电视…' };
+  }
+  return undefined;
 }
 
 export function classifyFastpathCs80Scene(
@@ -346,9 +329,6 @@ export function classifyFastpathCs80Scene(
   const act = String(result.action ?? '').trim().toLowerCase();
 
   if (ev === 'assistant_reply') {
-    if ((plugin === 'tv-ir' || plugin === 'tv-agent') && act === 'tv_remote_enter') {
-      return { scene: 'operating_tv', phase: 'start', holdSec: 64, caption: '电视遥控模式 · 请直接说按键指令' };
-    }
     return undefined;
   }
 
@@ -372,35 +352,7 @@ export function classifyFastpathCs80Scene(
     return undefined;
   }
 
-  if (plugin === 'tv-ir' || plugin === 'tv-agent') {
-    if (act === 'tv_remote_exit') {
-      return { scene: 'operating_tv', phase: 'end', tailSec: 0 };
-    }
-    if (act === 'tv_remote_enter') {
-      return { scene: 'operating_tv', phase: 'start', holdSec: 64, caption: '电视遥控模式 · 请直接说按键指令' };
-    }
-    if (['voice_fastpath_ignored', 'ignored', 'noop', 'status', 'query', 'keys', 'exit', 'cancel'].includes(act)) {
-      return undefined;
-    }
-    const inRemote = Boolean(result.sessionState?.tvRemoteActive);
-    const stepText = formatTvStepsCaption(data?.steps);
-    if (inRemote) {
-      return {
-        scene: 'operating_tv',
-        phase: 'start',
-        holdSec: 64,
-        caption: stepText ? `电视遥控模式 · 已按${stepText}` : '电视遥控模式 · 请直接说按键指令',
-      };
-    }
-    return {
-      scene: 'operating_tv',
-      phase: 'pulse',
-      holdSec: 4.5,
-      caption: stepText ? `电视遥控 · 已按${stepText}` : '正在遥控客厅电视…',
-    };
-  }
-
-  if (['voice_fastpath_ignored', 'ignored', 'noop', 'status', 'query', 'keys', 'exit', 'cancel', 'tv_remote_exit'].includes(act)) {
+  if (['voice_fastpath_ignored', 'ignored', 'noop', 'status', 'query', 'keys', 'exit', 'cancel'].includes(act)) {
     return undefined;
   }
 

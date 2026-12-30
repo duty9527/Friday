@@ -1,0 +1,474 @@
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { buildAgentSystemPrompts, realFactory } from '../src/agent.js';
+import { classifyMcpToolCs80Scene } from '../src/cs80-scene.js';
+import {
+  createFridayMcpSessionBundle,
+  isBuiltinTvMcpConfigured,
+  listEnabledMcpServerNames,
+  loadFridayMcpConfig,
+  MEMBER_ALLOWED_MCP_SERVERS,
+} from '../src/mcp.js';
+import {
+  buildRouterSkillsPrompt,
+  discoverSkills,
+  MEMBER_ALLOWED_SKILLS,
+  readSkillFile,
+} from '../src/skills.js';
+import {
+  encodeXiaomiIrFrame,
+  executeTvTool,
+  handleJsonRpcMessage,
+  normalizeTvKey,
+  parseKeySequence,
+  TOOL_DEFINITIONS,
+} from '../mcp/tv-server.mjs';
+
+async function withTmpHome<T>(prefix: string, fn: (home: string) => Promise<T>): Promise<T> {
+  const home = await mkdtemp(join(await realpath(tmpdir()), prefix));
+  try {
+    return await fn(home);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+test('1. Skills discovery, user override, member allowlist, prompt summary, and sandboxed readSkillFile', async () => {
+  await withTmpHome('friday-skills-', async home => {
+    // Built-in tv-control skill is discovered automatically
+    const base = discoverSkills(home);
+    assert.ok(base.skills.some(s => s.name === 'tv-control'), 'built-in tv-control skill must be discovered');
+
+    const promptSummary = buildRouterSkillsPrompt(home);
+    assert.match(promptSummary, /tv-control:/);
+    assert.ok(promptSummary.length <= 1_600);
+
+    // Full Router prompt includes tv-control skill summary and stays within prompt diet
+    const routerPrompt = buildAgentSystemPrompts({ home, role: 'router', native: false }).systemPrompt;
+    assert.match(routerPrompt, /read_skill/);
+    assert.match(routerPrompt, /tv-control/);
+
+    // Read built-in tv-control SKILL.md
+    const tvSkill = readSkillFile(home, 'tv-control');
+    assert.equal(tvSkill.name, 'tv-control');
+    assert.equal(tvSkill.relativePath, 'SKILL.md');
+    assert.match(tvSkill.content, /mcp__tv__volume/);
+    assert.match(tvSkill.content, /mcp__tv__power/);
+
+    // User skill overrides built-in skill of same name and adds private skills
+    const privateDir = join(home, 'skills', 'owner-secret');
+    await mkdir(privateDir, { recursive: true });
+    await writeFile(join(privateDir, 'SKILL.md'), '---\nname: owner-secret\ndescription: Owner private routine\n---\n# Secret\n');
+    await writeFile(join(privateDir, 'notes.md'), 'extra note');
+
+    const overrideDir = join(home, 'skills', 'tv-control');
+    await mkdir(overrideDir, { recursive: true });
+    await writeFile(join(overrideDir, 'SKILL.md'), '---\nname: tv-control\ndescription: Custom TV override\n---\n# Custom Override\n');
+
+    const merged = discoverSkills(home);
+    assert.equal(merged.skills.find(s => s.name === 'tv-control')?.description, 'Custom TV override');
+    assert.ok(merged.skills.some(s => s.name === 'owner-secret'));
+
+    // Member allowlist exposes only household-safe skills
+    const memberSkills = discoverSkills(home, { allowedSkills: MEMBER_ALLOWED_SKILLS });
+    assert.deepEqual(memberSkills.skills.map(s => s.name), ['tv-control']);
+    assert.throws(() => readSkillFile(home, 'owner-secret', undefined, { allowedSkills: MEMBER_ALLOWED_SKILLS }), /Unknown skill/);
+
+    // Supporting file inside skill dir is readable; traversal & symlink escape are blocked
+    const subFile = readSkillFile(home, 'owner-secret', 'notes.md');
+    assert.equal(subFile.content, 'extra note');
+    assert.throws(() => readSkillFile(home, 'owner-secret', '../tv-control/SKILL.md'), /escapes/);
+    assert.throws(() => readSkillFile(home, 'owner-secret', '/etc/passwd'), /relative path/);
+
+    const outside = join(home, 'outside.txt');
+    await writeFile(outside, 'secret-outside');
+    await symlink(outside, join(privateDir, 'escape.md'));
+    assert.throws(() => readSkillFile(home, 'owner-secret', 'escape.md'), /symlink escapes/);
+  });
+});
+
+test('2. MCP config loader: conditional built-in tv activation, mcp.json overrides, deferred tool_search, and member allowlist', async () => {
+  await withTmpHome('friday-mcp-cfg-', async home => {
+    const savedEnvHost = process.env.FRIDAY_TV_HOST;
+    delete process.env.FRIDAY_TV_HOST;
+    try {
+      // Fresh home without mcp.json or mcp/tv/config.json spawns zero MCP servers
+      assert.equal(isBuiltinTvMcpConfigured(home), false);
+      assert.deepEqual(listEnabledMcpServerNames(home), []);
+      assert.equal(createFridayMcpSessionBundle(home), undefined);
+
+      // Adding <home>/mcp/tv/config.json auto-enables built-in tv MCP server (exposure=direct)
+      await mkdir(join(home, 'mcp', 'tv'), { recursive: true });
+      await writeFile(join(home, 'mcp', 'tv', 'config.json'), JSON.stringify({ tvHost: '192.0.2.182', tvToken: 'tok123' }));
+      assert.equal(isBuiltinTvMcpConfigured(home), true);
+      assert.deepEqual(listEnabledMcpServerNames(home), ['tv']);
+
+      const bundle = createFridayMcpSessionBundle(home);
+      assert.ok(bundle);
+      assert.deepEqual(bundle.serverNames, ['tv']);
+      assert.deepEqual(bundle.allowedToolPatterns, ['mcp__tv__*']);
+      assert.equal(bundle.usesToolSearch, false);
+
+      // User mcp.json can add a deferred server and override built-in tv server
+      await writeFile(join(home, 'mcp.json'), JSON.stringify({
+        mcpServers: {
+          tv: { enabled: false },
+          notes: { command: 'node', args: ['-e', ''], exposure: 'deferred', description: 'Private notes MCP' },
+        },
+      }));
+      const loaded = loadFridayMcpConfig(home);
+      assert.equal(loaded.servers.find(s => s.name === 'tv')?.config.enabled, false);
+      assert.equal(loaded.servers.find(s => s.name === 'notes')?.config.exposure, 'deferred');
+
+      const deferredBundle = createFridayMcpSessionBundle(home);
+      assert.ok(deferredBundle);
+      assert.deepEqual(deferredBundle.serverNames, ['notes']);
+      assert.equal(deferredBundle.usesToolSearch, true);
+      assert.deepEqual(deferredBundle.allowedToolPatterns, ['mcp__notes__*', 'tool_search']);
+
+      // Member allowlist excludes private "notes" MCP server
+      assert.equal(createFridayMcpSessionBundle(home, { allowedServers: MEMBER_ALLOWED_MCP_SERVERS }), undefined);
+    } finally {
+      if (savedEnvHost !== undefined) process.env.FRIDAY_TV_HOST = savedEnvHost;
+    }
+  });
+});
+
+function firstText(res: { content: Array<{ type: string; text?: string }> }): string {
+  const first = res.content[0];
+  assert.ok(first && typeof first.text === 'string', 'expected text content block');
+  return first.text;
+}
+
+test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+IR, volume, media, open_app, keys, ui_tree, act, screenshot', async () => {
+  // Key alias + sequence + Xiaomi 20-bit 4-PPM IR encoding checks
+  assert.equal(normalizeTvKey('确认'), 'ok');
+  assert.equal(normalizeTvKey('下键'), 'down');
+  assert.equal(normalizeTvKey('菜单'), 'menu');
+  const seq = parseKeySequence(['下*2', '确认']);
+  assert.deepEqual(seq.steps, [{ key: 'down', count: 2 }, { key: 'ok', count: 1 }]);
+  const irPower = encodeXiaomiIrFrame(0x3c, 0xcc, 4);
+  assert.equal(irPower.hex20, '0x3CCCF');
+  assert.equal(irPower.frames, 4);
+  assert.ok(irPower.code.startsWith('1000,570,'));
+
+  // JSON-RPC handshake & tools/list
+  const initRes = await handleJsonRpcMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+  }) as { result?: { protocolVersion?: string; serverInfo?: { name?: string } } } | null;
+  assert.equal(initRes?.result?.protocolVersion, '2025-03-26');
+  assert.equal(initRes?.result?.serverInfo?.name, 'friday-tv-mcp');
+  assert.equal(await handleJsonRpcMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
+
+  const listRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) as {
+    result?: { tools?: unknown[] };
+  } | null;
+  assert.equal(listRes?.result?.tools?.length, TOOL_DEFINITIONS.length);
+
+  // Mock HTTP TV Agent v2 + mock LX06 IR SSH
+  const requests: Array<{ path: string; method: string; body?: Record<string, unknown>; token?: string }> = [];
+  const sshCommands: string[] = [];
+  let awake = true;
+  const mockConfig = {
+    homeDir: '/tmp/unused',
+    configPath: '/tmp/unused/config.json',
+    tvHost: '192.0.2.182',
+    tvToken: 'SUPER_SECRET_TV_TOKEN_DO_NOT_LEAK',
+    agentPort: 8989,
+    irSshTarget: 'root@192.0.2.104',
+    appAliases: {
+      'com.huawei.himovceie': ['tvbox', '影视仓'],
+      'com.bili.tv.bili_tv_app': ['bili', 'b站'],
+    },
+  };
+  const deps = {
+    config: mockConfig,
+    sleepFn: async () => {},
+    powerVerifyDelayMs: 0,
+    sshExec: async (_target: string, cmd: string) => {
+      sshCommands.push(cmd);
+      if (cmd.includes('ir_agent play')) awake = !awake;
+      return { stdout: '{"code":0}', stderr: '' };
+    },
+    fetchFn: async (url: string, init?: RequestInit) => {
+      const u = new URL(url);
+      const token = (init?.headers as Record<string, string>)?.['X-TV-Token'];
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ path: `${u.pathname}${u.search}`, method: init?.method ?? 'GET', body, token });
+
+      if (u.pathname === '/status') {
+        return new Response(JSON.stringify({
+          ok: true,
+          version: '2.0.0',
+          awake,
+          a11yBound: true,
+          imeBridgeReady: true,
+          packageName: 'com.huawei.himovceie',
+          focusedText: '历史',
+          volume: 15,
+          maxVolume: 100,
+          volumePercent: 15,
+          muted: false,
+          audioActive: true,
+          playbackState: 'playing',
+          isPlaying: true,
+          apps: [{ packageName: 'com.huawei.himovceie', label: '影视仓' }],
+        }), { status: 200 });
+      }
+      if (u.pathname === '/media') {
+        return new Response(JSON.stringify({ ok: true, volume: 15, maxVolume: 100, volumePercent: 15, muted: false, isPlaying: true }), { status: 200 });
+      }
+      if (u.pathname === '/tree') {
+        return new Response(JSON.stringify({
+          ok: true,
+          awake: true,
+          a11yBound: true,
+          packageName: 'com.huawei.himovceie',
+          nodes: [
+            { id: 'n1', text: '历史记录', clickable: true, focused: true, bounds: { left: 10, top: 20, right: 110, bottom: 80 } },
+            { id: 'n2', text: '搜索', editable: true },
+          ],
+        }), { status: 200 });
+      }
+      if (u.pathname === '/screenshot') {
+        return new Response(JSON.stringify({ ok: true, width: 960, height: 540, mimeType: 'image/jpeg', base64: 'RkFLRV9KUEVH' }), { status: 200 });
+      }
+      if (u.pathname === '/act') {
+        return new Response(JSON.stringify({ ok: true, action: body?.action, changed: true, packageName: 'com.huawei.himovceie' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false, error: 'not found' }), { status: 404 });
+    },
+  };
+
+  // status never leaks token
+  const stRes = await executeTvTool('status', {}, deps);
+  assert.ok(!stRes.isError);
+  const stText = firstText(stRes);
+  assert.ok(!stText.includes('SUPER_SECRET_TV_TOKEN_DO_NOT_LEAK'));
+  const stJson = JSON.parse(stText);
+  assert.equal(stJson.online, true);
+  assert.equal(stJson.isPlaying, true);
+  assert.equal(requests[0]?.token, 'SUPER_SECRET_TV_TOKEN_DO_NOT_LEAK');
+
+  // power("on") when already awake is idempotent noop (0 IR frames sent!)
+  const pwrOnNoop = await executeTvTool('power', { state: 'on' }, deps);
+  assert.equal(JSON.parse(firstText(pwrOnNoop)).noop, true);
+  assert.equal(sshCommands.length, 0);
+
+  // power("off") sends LX06 IR power frame and verifies awake transitioned to false
+  const pwrOff = await executeTvTool('power', { state: 'off' }, deps);
+  const pwrOffJson = JSON.parse(firstText(pwrOff));
+  assert.equal(pwrOffJson.ok, true);
+  assert.equal(pwrOffJson.via, 'lx06_ir');
+  assert.equal(pwrOffJson.afterAwake, false);
+  assert.equal(sshCommands.length, 1);
+  assert.match(sshCommands[0] ?? '', /ubus -t 3 call ir_agent play/);
+  awake = true;
+
+  // volume set & media seek
+  await executeTvTool('volume', { level: 20 }, deps);
+  assert.deepEqual(requests.at(-1)?.body, { action: 'set_volume', showUi: true, level: 20 });
+  await executeTvTool('media', { command: 'seek', positionSec: 95.5 }, deps);
+  assert.deepEqual(requests.at(-1)?.body, { action: 'media', op: 'seek', positionMs: 95500 });
+
+  // open_app resolves Chinese alias -> packageName
+  const appRes = await executeTvTool('open_app', { app: '影视仓' }, deps);
+  assert.equal(JSON.parse(firstText(appRes)).resolvedPackage, 'com.huawei.himovceie');
+  assert.equal(requests.at(-1)?.body?.action, 'launch_app');
+
+  // keys routes native sequence to :8989 and menu to LX06 IR
+  await executeTvTool('keys', { keys: ['下*2', '确认'] }, deps);
+  assert.equal(requests.at(-1)?.body?.action, 'sequence');
+  assert.deepEqual(requests.at(-1)?.body?.keys, [{ key: 'down', count: 2 }, { key: 'ok', count: 1 }]);
+
+  const menuRes = await executeTvTool('keys', { keys: ['menu'] }, deps);
+  assert.equal(JSON.parse(firstText(menuRes)).steps[0].via, 'lx06_ir');
+
+  // act clickText finds node in /tree and posts click with node id
+  await executeTvTool('act', { action: 'click', clickText: '历史记录' }, deps);
+  assert.equal(requests.at(-1)?.body?.action, 'click');
+  assert.equal(requests.at(-1)?.body?.id, 'n1');
+
+  // act set_text enables IME bridge
+  await executeTvTool('act', { action: 'set_text', id: 'n2', text: '觉醒年代', submit: true }, deps);
+  assert.equal(requests.at(-1)?.body?.action, 'set_text');
+  assert.equal(requests.at(-1)?.body?.useIme, true);
+  assert.equal(requests.at(-1)?.body?.text, '觉醒年代');
+
+  // screenshot returns metadata text + MCP image block
+  const shotRes = await executeTvTool('screenshot', { maxWidth: 800, quality: 70 }, deps);
+  assert.equal(shotRes.content.length, 2);
+  const shotMeta = shotRes.content[0] as { type: string; text?: string };
+  const shotImg = shotRes.content[1] as { type: string; mimeType?: string; data?: string };
+  assert.equal(shotMeta.type, 'text');
+  assert.equal(shotImg.type, 'image');
+  assert.equal(shotImg.mimeType, 'image/jpeg');
+  assert.equal(shotImg.data, 'RkFLRV9KUEVH');
+});
+
+test('4. CS80 scene classifier for MCP TV tools distinguishes mutating vs read-only calls', () => {
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__status', {}), undefined);
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__ui_tree', {}), undefined);
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__screenshot', {}), undefined);
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__media', { command: 'status' }), undefined);
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__volume', {}), undefined);
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__volume', { level: 18 })?.scene, 'operating_tv');
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__power', { state: 'on' })?.scene, 'operating_tv');
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__open_app', { app: '影视仓' })?.scene, 'operating_tv');
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__keys', { keys: ['ok'] })?.scene, 'operating_tv');
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__media', { command: 'pause' })?.scene, 'operating_tv');
+});
+
+test('5. Live E2E: realFactory Router connects built-in stdio TV MCP server and executes mcp__tv__volume through SDK tool loop', async () => {
+  await withTmpHome('friday-mcp-e2e-', async home => {
+    const tvToken = 'e2e-test-tv-token-998877';
+    const tvAgentCalls: Array<{ path: string; body?: unknown; token?: string }> = [];
+
+    // 1. Local mock TV Agent HTTP server
+    const tvServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? JSON.parse(raw) : undefined;
+        tvAgentCalls.push({
+          path: req.url ?? '',
+          body,
+          token: typeof req.headers['x-tv-token'] === 'string' ? req.headers['x-tv-token'] : undefined,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, volume: 18, maxVolume: 100, volumePercent: 18, muted: false }));
+      });
+    });
+    await new Promise<void>(resolve => tvServer.listen(0, '127.0.0.1', () => resolve()));
+    const tvPort = (tvServer.address() as { port: number }).port;
+
+    // 2. Local mock OpenAI-compatible SSE model server that calls mcp__tv__volume on turn 1, then replies on turn 2
+    let llmTurns = 0;
+    let seenToolNames: string[] = [];
+    const llmServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          tools?: Array<{ function?: { name?: string } }>;
+        };
+        llmTurns++;
+        if (llmTurns === 1) {
+          seenToolNames = (body.tools ?? []).map(t => t.function?.name ?? '').filter(Boolean);
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          const frames = [
+            {
+              id: 'chatcmpl-1',
+              object: 'chat.completion.chunk',
+              choices: [{
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [{
+                    index: 0,
+                    id: 'call_tv_vol_1',
+                    type: 'function',
+                    function: { name: 'mcp__tv__volume', arguments: '{"level":18}' },
+                  }],
+                },
+                finish_reason: null,
+              }],
+            },
+            {
+              id: 'chatcmpl-1',
+              object: 'chat.completion.chunk',
+              choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            },
+          ];
+          for (const frame of frames) res.write(`data: ${JSON.stringify(frame)}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const frames = [
+          {
+            id: 'chatcmpl-2',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: { role: 'assistant', content: '电视音量已经调到 18 了。' }, finish_reason: null }],
+          },
+          {
+            id: 'chatcmpl-2',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          },
+        ];
+        for (const frame of frames) res.write(`data: ${JSON.stringify(frame)}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+    await new Promise<void>(resolve => llmServer.listen(0, '127.0.0.1', () => resolve()));
+    const llmPort = (llmServer.address() as { port: number }).port;
+
+    let agent: Awaited<ReturnType<Awaited<ReturnType<typeof realFactory>>['create']>> | undefined;
+    try {
+      await mkdir(join(home, 'mcp', 'tv'), { recursive: true });
+      await writeFile(join(home, 'mcp', 'tv', 'config.json'), JSON.stringify({
+        tvHost: '127.0.0.1',
+        agentPort: tvPort,
+        tvToken,
+      }));
+
+      const runtime = await ModelRuntime.create({ authPath: join(home, 'sdk', 'auth.json'), modelsPath: null, refreshOnCreate: false });
+      runtime.registerProvider('fixture', {
+        baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+        api: 'openai-completions',
+        apiKey: 'fixture-key',
+        models: [{
+          id: 'fixture',
+          name: 'fixture',
+          reasoning: false,
+          input: ['text'],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 128_000,
+          maxTokens: 4096,
+        }],
+      });
+
+      const factory = await realFactory(home, {
+        provider: 'fixture',
+        model: 'fixture',
+        apiKey: 'fixture-key',
+        retry: { enabled: false },
+      }, runtime);
+
+      const observedTools: string[] = [];
+      agent = await factory.create('router', 'router-mcp-e2e', [], {
+        onEvent: ev => {
+          if (ev.kind === 'tool_start' && ev.toolName) observedTools.push(ev.toolName);
+        },
+      });
+
+      const reply = await agent.prompt('把电视音量调到18', AbortSignal.timeout(15_000));
+      assert.equal(reply, '电视音量已经调到 18 了。');
+      assert.ok(seenToolNames.includes('mcp__tv__volume'), `expected mcp__tv__volume in model tools, got: ${seenToolNames.join(', ')}`);
+      assert.ok(seenToolNames.includes('mcp__tv__status'));
+      assert.deepEqual(observedTools, ['mcp__tv__volume']);
+      assert.equal(tvAgentCalls.length, 1);
+      assert.equal(tvAgentCalls[0]?.path, '/act');
+      assert.equal(tvAgentCalls[0]?.token, tvToken);
+      assert.deepEqual(tvAgentCalls[0]?.body, { action: 'set_volume', showUi: true, level: 18 });
+    } finally {
+      agent?.close();
+      // Give stdio child a moment to exit cleanly on session_shutdown
+      await new Promise(resolve => setTimeout(resolve, 150));
+      await new Promise<void>(resolve => tvServer.close(() => resolve()));
+      await new Promise<void>(resolve => llmServer.close(() => resolve()));
+    }
+  });
+});

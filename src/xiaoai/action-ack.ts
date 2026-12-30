@@ -66,16 +66,6 @@ export function shouldEmitVoiceActionAck(
     const op = String(args?.op ?? args?.action ?? 'list').trim().toLowerCase();
     return op !== 'list';
   }
-  if (p === 'tv-agent' && a === 'media') {
-    const op = String(args?.op ?? args?.command ?? 'status').trim().toLowerCase();
-    return op !== 'status' && op !== 'info';
-  }
-  if (p === 'tv-agent' && a === 'volume') {
-    return args?.level !== undefined || args?.delta !== undefined || args?.mute !== undefined;
-  }
-  if (p === 'tv-agent' && (a === 'tree' || a === 'screenshot')) {
-    return false;
-  }
   if (p === 'music' && MUSIC_SILENT_ACTIONS.has(a)) {
     return false;
   }
@@ -105,28 +95,6 @@ function buildDefaultVoiceActionAck(
 ): string {
   const p = plugin.trim().toLowerCase();
   const a = action.trim().toLowerCase();
-
-  if (p === 'tv-agent') {
-    if (a === 'power') {
-      const state = String(args?.state ?? '').trim().toLowerCase();
-      if (state === 'off') return '好的，开始关闭电视。';
-      if (state === 'on') return '好的，开始打开电视。';
-      return '好的，开始切换电视电源。';
-    }
-    if (a === 'volume') return '好的，正在调节电视音量。';
-    if (a === 'media') return '好的，正在控制电视播放。';
-    if (a === 'key' || a === 'sequence') return '好的，开始操作电视。';
-    if (a === 'launch' || a === 'open' || a === 'open_app') return '好的，开始打开电视应用。';
-    if (a === 'cast') return '好的，开始投屏到电视。';
-    return '好的，开始操作电视。';
-  }
-
-  if (p === 'tv-ir') {
-    if (a === 'press' && String(args?.key ?? '').trim().toLowerCase() === 'power') {
-      return '好的，开始开关电视。';
-    }
-    return '好的，开始遥控电视。';
-  }
 
   if (p === 'miot') {
     if (a === 'cook') return '好的，开始操作空气炸锅。';
@@ -216,4 +184,35 @@ export function resolveVoiceActionAckText(
     if (sanitized) return sanitized;
   }
   return buildDefaultVoiceActionAck(plugin, action, args);
+}
+
+/**
+ * Resolves a concise XiaoAI pre-action spoken confirmation for mutating MCP tool calls
+ * (e.g. `mcp__tv__power`, `mcp__tv__open_app`), returning undefined for read-only/fast queries.
+ */
+export function resolveMcpVoiceActionAckText(
+  toolName: string,
+  args?: Record<string, unknown>,
+): string | undefined {
+  const clean = toolName.trim().toLowerCase();
+  if (!clean.startsWith('mcp__tv__')) return undefined;
+  const action = clean.slice('mcp__tv__'.length);
+  if (action === 'status' || action === 'ui_tree' || action === 'screenshot') return undefined;
+  if (action === 'media') {
+    const cmd = String(args?.command ?? 'status').trim().toLowerCase();
+    return cmd === 'status' ? undefined : '好的，正在控制电视播放。';
+  }
+  if (action === 'volume') {
+    const mutates = args?.level !== undefined || args?.delta !== undefined || args?.mute !== undefined;
+    return mutates ? '好的，正在调节电视音量。' : undefined;
+  }
+  if (action === 'power') {
+    const state = String(args?.state ?? '').trim().toLowerCase();
+    if (state === 'off') return '好的，开始关闭电视。';
+    if (state === 'on') return '好的，开始打开电视。';
+    return '好的，开始切换电视电源。';
+  }
+  if (action === 'open_app') return '好的，开始打开电视应用。';
+  if (action === 'keys' || action === 'act') return '好的，开始操作电视。';
+  return undefined;
 }

@@ -6,10 +6,12 @@ import type { AgentTool } from '../agent.js';
 import { publicData } from '../conversation.js';
 import { isGeminiDecisionSource } from '../decision.js';
 import type { ImGateway } from '../im.js';
+import { listEnabledMcpServerNames } from '../mcp.js';
 import { resolveEnv } from '../paths.js';
 import { listPluginsSync, listPluginViews, runPlugin, type PluginRunResult } from '../plugin.js';
 import { integer, text } from '../protocol.js';
 import { reconcileRuntimeSessionAfterTool } from '../session.js';
+import { discoverSkills, readSkillFile } from '../skills.js';
 import { formatLocalDate, type Store, type Task } from '../store.js';
 import type { PromptTrace } from '../trace.js';
 import type {
@@ -50,8 +52,8 @@ const BINARY_ATTACHMENT_EXTS = new Set([
   '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
   '.zip', '.gz', '.tar', '.7z', '.rar',
 ]);
-export const READONLY_ROUTER_TOOLS = new Set(['recall_messages', 'search_memory', 'inspect_work']);
-export const MEMBER_ALLOWED_PLUGINS = new Set(['miot', 'tv-ir', 'tv-agent', 'music']);
+export const READONLY_ROUTER_TOOLS = new Set(['recall_messages', 'search_memory', 'inspect_work', 'read_skill']);
+export const MEMBER_ALLOWED_PLUGINS = new Set(['miot', 'music']);
 export const CAMERA_VISUAL_TUNING_ACTIONS = new Set([
   'ptz', 'move', 'preset', 'goto', 'snapshot', 'analyze', 'look', 'inspect',
 ]);
@@ -92,6 +94,7 @@ export function isReadonlyWeiboAction(input: string): boolean {
 
 export interface RouterToolsOptions {
   allowedPlugins?: ReadonlySet<string>;
+  allowedSkills?: ReadonlySet<string>;
   toolNames?: ReadonlySet<string>;
 }
 
@@ -297,14 +300,17 @@ export function buildVoiceTurnHint(
   home: string,
   deliveryChannel: string,
   allowedPlugins?: ReadonlySet<string>,
+  allowedMcpServers?: ReadonlySet<string>,
 ): { voiceModeConstraint?: string } {
   if (deliveryChannel !== 'xiaoai') return {};
   const enabledPlugins = listPluginViews(home)
     .filter(p => p.enabled !== false && (!allowedPlugins || allowedPlugins.has(p.name)) && (p.voiceFastpath || p.promptHint || p.actions.length))
     .map(p => `"${p.name}"${p.promptHint ? `(${p.promptHint})` : p.actions.length ? `[${p.actions.slice(0, 6).join(',')}]` : ''}`);
+  const enabledMcp = listEnabledMcpServerNames(home, { allowedServers: allowedMcpServers });
+  const mcpHint = enabledMcp.length ? `；已接入直接可调 MCP 服务：${enabledMcp.join('、')}（对应 mcp__<server>__* 工具，遇到对应场景可先 read_skill 再直调）` : '';
   const pluginClause = enabledPlugins.length
-    ? `(4) 设备控制、定时提醒或即时查询优先直接调用匹配插件的 run_plugin（避免派发缓慢的 start_work Worker），已知可用插件：${enabledPlugins.join('；')}。闭合确认加 [[END]]，仅需消歧追问时加 [[LISTEN]]。`
-    : '(4) 即时控制或状态查询优先直接调用匹配的 run_plugin，并在闭合确认后加 [[END]]，仅需追问确认时加 [[LISTEN]]。';
+    ? `(4) 设备控制、定时提醒或即时查询优先直接调用匹配的 MCP 工具（mcp__*）或插件 run_plugin（避免派发缓慢的 start_work Worker），已知可用插件：${enabledPlugins.join('；')}${mcpHint}。闭合确认加 [[END]]，仅需消歧追问时加 [[LISTEN]]。`
+    : `(4) 即时控制或状态查询优先直接调用匹配的 MCP 工具或 run_plugin${mcpHint}，并在闭合确认后加 [[END]]，仅需追问确认时加 [[LISTEN]]。`;
   const switchClause = allowedPlugins
     ? '1句话报核心结论'
     : '1句话报核心结论并询问切换到文字端，或按要求调用 switch_channel（若用户已要求或你承诺结果发微信/Telegram，必须在调用 start_work 前同回合先调 switch_channel 绑定目标通道）';
@@ -461,6 +467,7 @@ const ROUTE_TOOL_KINDS: Record<string, RouteKind> = {
   manage_weibo: 'weibo',
   manage_timer: 'timer',
   run_plugin: 'plugin',
+  read_skill: 'skill',
   send_file: 'send_file',
   switch_channel: 'switch_channel',
 };
@@ -560,6 +567,7 @@ export function createRouterTools(
   options?: RouterToolsOptions,
 ): AgentTool[] {
   const allowedPlugins = options?.allowedPlugins;
+  const allowedSkills = options?.allowedSkills;
   const toolNames = options?.toolNames;
   const routeTool = async (name: string, input: string, callId: string, execute: () => Promise<string>): Promise<string> => {
     const turn = host.getTurn();
@@ -1327,6 +1335,32 @@ export function createRouterTools(
         return JSON.stringify({ removed: host.removeTimer(id) });
       }
       throw new Error(`Unknown timer action: ${action}`);
+    },
+  }, {
+    name: 'read_skill',
+    description: 'Read a registered Agent Skill instruction file (SKILL.md or a supporting file inside that skill directory). Input JSON: {"name":"skill-name","path":"optional/relative/file.md"} or {"action":"list"} to list available skills.',
+    execute: async input => {
+      if (host.isClosing()) throw new Error('Service is shutting down');
+      const args = toolInput(input, ['action', 'name', 'path', 'summary']);
+      const action = args.action === undefined ? undefined : text(args.action, 'action', 32).trim();
+      if (action === 'list' || (action === undefined && args.name === undefined)) {
+        const { skills } = discoverSkills(host.home, { allowedSkills });
+        return JSON.stringify({
+          skills: skills
+            .filter(skill => !skill.disableModelInvocation)
+            .map(skill => ({ name: skill.name, description: skill.description })),
+        });
+      }
+      const name = text(args.name, 'name', 64);
+      const relPath = args.path === undefined ? undefined : text(args.path, 'path', 256);
+      const file = readSkillFile(host.home, name, relPath, { allowedSkills });
+      return JSON.stringify({
+        name: file.name,
+        description: file.description,
+        relativePath: file.relativePath,
+        truncated: file.truncated,
+        content: file.content,
+      });
     },
   }, {
     name: 'run_plugin',

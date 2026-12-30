@@ -1050,22 +1050,6 @@ test('music voice fastpath parses playback commands silently and bails out on TV
       assert.equal(silentRes.ok, true);
       assert.equal(silentRes.speech, undefined, `${phrase} must return silent speech=undefined`);
     }
-
-    for (const tvPhrase of ['播放', '暂停', '继续播放']) {
-      const tvYieldRes = await handleMusicVoiceFastpath(
-        {
-          text: tvPhrase,
-          channelId: 'xiaoai-lx06',
-          platform: 'xiaoai',
-          sessionState: { tvRemoteActive: true },
-        },
-        { homeDir },
-        async () => {
-          throw new Error('must not run music action while tvRemoteActive');
-        },
-      );
-      assert.equal(tvYieldRes.handled, false, `${tvPhrase} must yield when tvRemoteActive is true`);
-    }
   } finally {
     stopAllMusicWatchers();
     rmSync(root, { recursive: true, force: true });

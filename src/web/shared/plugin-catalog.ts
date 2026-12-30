@@ -335,18 +335,6 @@ export const PLUGIN_PRESENTATION: Record<string, PluginPresentationMeta> = {
     summary: 'BE6500 Pro 蓝牙 Mesh 中枢直控、全屋设备状态、米家自动化极客版规则/日志/变量与本地场景管理。',
     quickCheckArgs: {},
   },
-  'tv-agent': {
-    shortTitle: '智能电视 Agent',
-    domain: '智能家居',
-    summary: '电视在线主力控制：本机 AudioManager 精确音量、MediaSession 播放态感知与播控、事件驱动按键序列、IME 文字输入、应用启动与多步视觉导航。',
-    quickCheckArgs: {},
-  },
-  'tv-ir': {
-    shortTitle: '电视红外遥控',
-    domain: '智能家居',
-    summary: '语音遥控快通（在线优先走 :8989 本机注入）与小爱音箱红外物理兜底（开关机/菜单/信号源及红外学习）。',
-    quickCheckArgs: {},
-  },
   'system-pulse': {
     shortTitle: '主机与仓库脉搏',
     domain: '系统运维',
@@ -913,18 +901,6 @@ const PLUGIN_ICON_SHAPES: Record<string, SvgShape[]> = {
     { tag: 'path', d: 'M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5' },
     { tag: 'path', d: 'M9.5 15a3.5 3.5 0 0 1 5 0' },
     { tag: 'circle', cx: '12', cy: '17.5', r: '0.8' },
-  ],
-  'tv-agent': [
-    { tag: 'rect', x: '2.5', y: '4', width: '19', height: '13', rx: '2' },
-    { tag: 'line', x1: '8', y1: '21', x2: '16', y2: '21' },
-    { tag: 'path', d: 'm10.5 8.5 4 2.5-4 2.5Z' },
-  ],
-  'tv-ir': [
-    { tag: 'rect', x: '7.5', y: '4', width: '9', height: '17', rx: '2.5' },
-    { tag: 'circle', cx: '12', cy: '9.5', r: '1.6' },
-    { tag: 'line', x1: '10', y1: '14.5', x2: '14', y2: '14.5' },
-    { tag: 'line', x1: '10', y1: '17.5', x2: '14', y2: '17.5' },
-    { tag: 'path', d: 'M9 2.2a4.5 4.5 0 0 1 6 0' },
   ],
   'system-pulse': [
     { tag: 'polyline', points: '2 12 6 12 9 4 14 20 17 12 22 12' },

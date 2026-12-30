@@ -11,6 +11,7 @@ import {
   ROUTER_CONTEXT_KEEP_MAX,
   ROUTER_CONTEXT_PRUNE_STEP,
   type AgentFactory,
+  type AgentObservation,
   type AgentPort,
 } from './agent.js';
 import { publicData } from './conversation.js';
@@ -19,9 +20,12 @@ import { captureOutboxMtimes, runPreDeliveryMachineCheck, runReadonlyDeliveryVer
 import { computeApprovalBinding, isBossApprovalGranted, verifyApprovalBinding } from './orchestrator/safety-guard.js';
 import { Executor } from './executor.js';
 import { readSnapshot, snapshot, type InputFile } from './files.js';
-import { classifyBashCommandCs80Scene, notifyCs80Scene, type Cs80SceneId } from './cs80-scene.js';
+import { classifyBashCommandCs80Scene, classifyMcpToolCs80Scene, notifyCs80Scene, type Cs80SceneId } from './cs80-scene.js';
 import { ImGateway } from './im.js';
+import { MEMBER_ALLOWED_MCP_SERVERS } from './mcp.js';
 import { ModelHub, type ModelHubConfigureInput } from './model-hub.js';
+import { MEMBER_ALLOWED_SKILLS } from './skills.js';
+import { resolveMcpVoiceActionAckText } from './xiaoai/action-ack.js';
 import {
   BoundedCounterMap,
   BoundedFingerprintMap,
@@ -836,6 +840,34 @@ export class Coordinator {
     };
   }
 
+  private observeRouterEvent(event: AgentObservation): void {
+    this.currentTurn?.routerTrace?.observe(event);
+    if (event.kind !== 'tool_start' || !event.toolName?.startsWith('mcp__')) return;
+    const args = event.data && typeof event.data === 'object' && !Array.isArray(event.data)
+      ? (event.data as Record<string, unknown>)
+      : undefined;
+    const cs80 = classifyMcpToolCs80Scene(event.toolName, args);
+    if (cs80) {
+      notifyCs80Scene({
+        scene: cs80.scene,
+        phase: cs80.phase ?? 'pulse',
+        caption: cs80.caption,
+        holdSec: cs80.holdSec ?? 5,
+      });
+    }
+    const turn = this.currentTurn;
+    const chatContext = turn?.chatContext;
+    if (turn && chatContext && !turn.voiceAckEmitted && !turn.xiaoaiMusicPlaybackStarted) {
+      const currentOrigin = chatContext.deliveryOrigin ?? chatContext.message.origin;
+      if (currentOrigin?.channel === 'xiaoai') {
+        const ackText = resolveMcpVoiceActionAckText(event.toolName, args);
+        if (ackText && this.im.emitXiaoaiActionAck(currentOrigin, ackText)) {
+          turn.voiceAckEmitted = true;
+        }
+      }
+    }
+  }
+
   private async createRouter(restoreCheckpoint = false): Promise<AgentPort> {
     const tools = createRouterTools(
       this.createRouterToolHost(),
@@ -849,7 +881,7 @@ export class Coordinator {
       : undefined;
     const router = await this.factory.create('router', 'router', tools, {
       restore: validRestore,
-      onEvent: event => this.currentTurn?.routerTrace?.observe(event),
+      onEvent: event => this.observeRouterEvent(event),
       segmentHandoffProvider: () => this.store.harness.getSegmentHandoff()?.summary,
     });
     this.lastRouterChatSeq = checkpoint
@@ -1415,10 +1447,16 @@ export class Coordinator {
                 const memberTools = createRouterTools(
                   this.createRouterToolHost(),
                   (messageId, callId, kind) => buildToolRequestId(this.currentTurn, messageId, callId, kind),
-                  { allowedPlugins: MEMBER_ALLOWED_PLUGINS, toolNames: new Set(['run_plugin']) },
+                  {
+                    allowedPlugins: MEMBER_ALLOWED_PLUGINS,
+                    allowedSkills: MEMBER_ALLOWED_SKILLS,
+                    toolNames: new Set(['run_plugin', 'read_skill']),
+                  },
                 );
                 memberRouter = await this.factory.create('router', `member-${message.id}`, memberTools, {
-                  onEvent: event => this.currentTurn?.routerTrace?.observe(event),
+                  onEvent: event => this.observeRouterEvent(event),
+                  allowedSkills: MEMBER_ALLOWED_SKILLS,
+                  allowedMcpServers: MEMBER_ALLOWED_MCP_SERVERS,
                 });
                 activeRouter = memberRouter;
                 payload = JSON.stringify({
@@ -1426,7 +1464,7 @@ export class Coordinator {
                   localTime: formatRouterLocalTime(),
                   message: promptMessage,
                   deliveryChannel,
-                  ...buildVoiceTurnHint(this.home, deliveryChannel, MEMBER_ALLOWED_PLUGINS),
+                  ...buildVoiceTurnHint(this.home, deliveryChannel, MEMBER_ALLOWED_PLUGINS, MEMBER_ALLOWED_MCP_SERVERS),
                   availablePlugins: this.listEnabledPluginSummaries(MEMBER_ALLOWED_PLUGINS),
                   execution: this.factory.nativeTools ? 'native' : 'snapshot',
                   cwd: process.cwd(),

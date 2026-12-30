@@ -740,39 +740,16 @@ test('ImGateway + real built-in plugins/miot: cook_clarify, AC follow-up, protec
   }
 });
 
-test('ImGateway + real plugins/tv-ir & plugins/miot: TV remote continuous session suppresses MiOT; missing device routes to Router', async () => {
-  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-xiaoai-miot-tv-'));
+test('ImGateway + real plugins/miot: unknown device not in MiOT cache falls through seamlessly to Router', async () => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'friday-xiaoai-miot-miss-'));
   await seedMiotPluginCache(home, [{ ...ac('ac1', '客厅'), online: true }]);
-  const tvIrDataDir = resolvePluginDataDir(home, 'tv-ir');
-  await mkdir(tvIrDataDir, { recursive: true });
-  await writeFile(join(tvIrDataDir, 'config.json'), JSON.stringify({ sshTarget: 'root@192.0.2.104' }));
 
-  const h = await makeGatewayHarness(home, 'xiaoai-tv-gate');
+  const h = await makeGatewayHarness(home, 'xiaoai-miot-gate');
   try {
     await delay(30);
-    // Enter real TV remote continuous mode via plugins/tv-ir
-    const enterTv = await h.gateway.ingestMessage({
-      channelId: 'xiaoai-tv-gate', externalId: 'tv-1', senderId: 'lx06', target: 'lx06', text: '遥控电视模式',
-    });
-    assert.equal(enterTv.action, 'tv_remote_enter');
-    assert.equal(h.routed.length, 0);
-
-    // While continuous TV remote session owns the dialog, MiOT utterance is suppressed
-    const tvTurn = await h.gateway.ingestMessage({
-      channelId: 'xiaoai-tv-gate', externalId: 'tv-2', senderId: 'lx06', target: 'lx06', text: '关闭客厅空调',
-    });
-    assert.equal(tvTurn.action, 'voice_fastpath_ignored');
-    assert.equal(h.routed.length, 0);
-
-    // Exit TV remote mode with "好了"
-    const exitTv = await h.gateway.ingestMessage({
-      channelId: 'xiaoai-tv-gate', externalId: 'tv-3', senderId: 'lx06', target: 'lx06', text: '好了',
-    });
-    assert.equal(exitTv.action, 'tv_remote_exit');
-
     // Unknown device not in MiOT cache falls through seamlessly to Router
     const miss = await h.gateway.ingestMessage({
-      channelId: 'xiaoai-tv-gate', externalId: 'fb-1', senderId: 'lx06', target: 'lx06', text: '打开未知咖啡机',
+      channelId: 'xiaoai-miot-gate', externalId: 'fb-1', senderId: 'lx06', target: 'lx06', text: '打开未知咖啡机',
     });
     assert.equal(miss.action, 'routed_to_chat');
     assert.deepEqual(h.routed.map(r => r.text), ['打开未知咖啡机']);

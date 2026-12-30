@@ -9,8 +9,6 @@ import { listPluginsSync, listPluginViews, runPlugin, tryPluginVoiceFastpath } f
 import { runAction as runHealthScaleAction } from '../plugins/health-scale/index.mjs';
 import { runAction as runLaifenAction } from '../plugins/laifen/index.mjs';
 import { runAction as runFundTrackerAction } from '../plugins/fund-tracker/index.mjs';
-import { executeTvAgentAction, resolveDecisionCredentials } from '../plugins/tv-agent/index.mjs';
-import { executeTvIrAction } from '../plugins/tv-ir/index.mjs';
 import { defaultFetchHubRawRows, runAction as runMiotAction } from '../plugins/miot/index.mjs';
 
 test('health-scale manifest and PluginView dynamically disable on darwin and enable on linux', () => {
@@ -130,7 +128,7 @@ test('laifen rejects BLE actions on non-linux without stubs, ignores args.dataDi
   }
 });
 
-test('fund-tracker, tv-agent, tv-ir, and miot config actions do not leak host configPath', async () => {
+test('fund-tracker and miot config actions do not leak host configPath', async () => {
   const tmpRoot = mkdtempSync(join(tmpdir(), 'friday-redact-cfg-'));
   try {
     const fundDir = join(tmpRoot, 'fund');
@@ -139,18 +137,6 @@ test('fund-tracker, tv-agent, tv-ir, and miot config actions do not leak host co
     assert.equal('configPath' in (fundRes.data as Record<string, unknown>), false);
     assert.equal(String(fundRes.message ?? '').includes(fundDir), false);
 
-    const tvAgentDir = join(tmpRoot, 'tv-agent');
-    const tvAgentRes = await executeTvAgentAction('config', { tvHost: '192.0.2.55' }, { pluginDataDir: tvAgentDir });
-    assert.equal(tvAgentRes.ok, true);
-    assert.equal('configPath' in (tvAgentRes.data as Record<string, unknown>), false);
-    assert.equal(String(tvAgentRes.message ?? '').includes(tvAgentDir), false);
-
-    const tvIrDir = join(tmpRoot, 'tv-ir');
-    const tvIrRes = await executeTvIrAction('config', { defaultIntervalMs: 260 }, { pluginDataDir: tvIrDir, homeDir: tmpRoot });
-    assert.equal(tvIrRes.ok, true);
-    assert.equal('configPath' in (tvIrRes.data as Record<string, unknown>), false);
-    assert.equal(String(tvIrRes.message ?? '').includes(tvIrDir), false);
-
     const miotDir = join(tmpRoot, 'miot');
     const miotRes = await runMiotAction('config', { udpTimeoutMs: 4000 }, { pluginDataDir: miotDir, homeDir: tmpRoot });
     assert.equal(miotRes.ok, true);
@@ -158,50 +144,6 @@ test('fund-tracker, tv-agent, tv-ir, and miot config actions do not leak host co
     assert.equal(String(miotRes.message ?? '').includes(miotDir), false);
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
-  }
-});
-
-test('tv-agent resolves decision credentials via PluginExecutionContext.getDecisionCredentials()', async () => {
-  // 1. Direct unit check on resolveDecisionCredentials priority
-  const fromCallback = resolveDecisionCredentials(
-    {},
-    { modelHubPath: '/nonexistent/model-hub.json' },
-    {
-      getDecisionCredentials: () => ({
-        apiKey: 'ctx-injected-key',
-        baseUrl: 'https://ctx-decision.example.com/v1beta',
-      }),
-    },
-  );
-  assert.deepEqual(fromCallback, {
-    apiKey: 'ctx-injected-key',
-    baseUrl: 'https://ctx-decision.example.com/v1beta',
-  });
-
-  // 2. Host buildInProcessContext injects getDecisionCredentials for tv-agent reading <homeDir>/sdk/model-hub.json
-  const home = mkdtempSync(join(tmpdir(), 'friday-tv-ctx-home-'));
-  try {
-    mkdirSync(join(home, 'sdk'), { recursive: true });
-    writeFileSync(
-      join(home, 'sdk', 'model-hub.json'),
-      JSON.stringify({
-        decision: {
-          apiKey: 'host-hub-decision-key',
-          baseUrl: 'https://host-hub.example.com',
-        },
-      }),
-      { mode: 0o600 },
-    );
-
-    // Configure tvHost on loopback closed port so navigate proceeds past the credentials check to wake and fails immediately
-    await runPlugin(home, 'tv-agent', 'config', { tvHost: '127.0.0.1', agentPort: 1 });
-    const navRes = await runPlugin(home, 'tv-agent', 'navigate', { goal: '打开B站' }, 5000);
-    // Should NOT fail with "未找到 Gemini Decision API 密钥"; instead it reaches the TV wake step
-    assert.equal(navRes.ok, false);
-    assert.doesNotMatch(navRes.message, /未找到 Gemini Decision API 密钥/);
-    assert.match(navRes.message, /电视 Agent/);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
