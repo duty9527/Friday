@@ -66,6 +66,16 @@ export function shouldEmitVoiceActionAck(
     const op = String(args?.op ?? args?.action ?? 'list').trim().toLowerCase();
     return op !== 'list';
   }
+  if (p === 'tv-agent' && a === 'media') {
+    const op = String(args?.op ?? args?.command ?? 'status').trim().toLowerCase();
+    return op !== 'status' && op !== 'info';
+  }
+  if (p === 'tv-agent' && a === 'volume') {
+    return args?.level !== undefined || args?.delta !== undefined || args?.mute !== undefined;
+  }
+  if (p === 'tv-agent' && (a === 'tree' || a === 'screenshot')) {
+    return false;
+  }
   if (p === 'music' && MUSIC_SILENT_ACTIONS.has(a)) {
     return false;
   }
@@ -104,7 +114,9 @@ function buildDefaultVoiceActionAck(
       return '好的，开始切换电视电源。';
     }
     if (a === 'volume') return '好的，正在调节电视音量。';
-    if (a === 'launch' || a === 'open') return '好的，开始打开电视应用。';
+    if (a === 'media') return '好的，正在控制电视播放。';
+    if (a === 'key' || a === 'sequence') return '好的，开始操作电视。';
+    if (a === 'launch' || a === 'open' || a === 'open_app') return '好的，开始打开电视应用。';
     if (a === 'cast') return '好的，开始投屏到电视。';
     return '好的，开始操作电视。';
   }

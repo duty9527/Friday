@@ -214,6 +214,7 @@ public final class TvAgentSelfHealer {
                 : context;
         TvAgentHttpServer.ensureStarted(appCtx);
         ensureAccessibilityEnabled(appCtx);
+        TvAgentImeService.restoreDefaultImeIfStuck(appCtx);
         try {
             NotificationListenerService.requestRebind(
                     new ComponentName(appCtx, TvAgentNotificationListenerService.class));

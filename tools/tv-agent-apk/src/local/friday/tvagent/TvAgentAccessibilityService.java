@@ -36,11 +36,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class TvAgentAccessibilityService extends AccessibilityService {
     private static volatile TvAgentAccessibilityService instance;
     private static volatile String lastPackageName = "";
     private static volatile String lastClassName = "";
+    private static final AtomicLong uiVersion = new AtomicLong(0L);
+    private static final AtomicLong navEventVersion = new AtomicLong(0L);
+    private static volatile long lastUiEventMs = 0L;
+    private static volatile long lastNavEventMs = 0L;
+    private static volatile String lastFocusedText = "";
+    private static volatile String lastFocusedViewId = "";
 
     private volatile Map<String, NodeSnapshot> latestNodes = Collections.emptyMap();
     private final Object executorLock = new Object();
@@ -155,6 +162,26 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
         return lastClassName;
     }
 
+    public static long getUiVersion() {
+        return uiVersion.get();
+    }
+
+    public static long getNavEventVersion() {
+        return navEventVersion.get();
+    }
+
+    public static long getLastUiEventMs() {
+        return lastUiEventMs;
+    }
+
+    public static String getLastFocusedText() {
+        return lastFocusedText;
+    }
+
+    public static String getLastFocusedViewId() {
+        return lastFocusedViewId;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -185,6 +212,7 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
+        int eventType = event.getEventType();
         CharSequence pkgCs = event.getPackageName();
         if (pkgCs != null && pkgCs.length() > 0) {
             String pkg = pkgCs.toString();
@@ -192,12 +220,252 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
                 lastPackageName = pkg;
             }
         }
-        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             CharSequence clsCs = event.getClassName();
             if (clsCs != null && clsCs.length() > 0) {
                 lastClassName = clsCs.toString();
             }
         }
+        if (eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+            String focusedText = extractFocusedEventText(event);
+            if (!focusedText.isEmpty()) {
+                lastFocusedText = focusedText;
+            }
+            try {
+                AccessibilityNodeInfo src = event.getSource();
+                if (src != null) {
+                    String vid = safeStr(src.getViewIdResourceName());
+                    if (!vid.isEmpty()) {
+                        lastFocusedViewId = vid;
+                    }
+                    if (focusedText.isEmpty()) {
+                        String fromNode = extractNodeDisplayText(src);
+                        if (!fromNode.isEmpty()) {
+                            lastFocusedText = fromNode;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                || eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+            long now = SystemClock.elapsedRealtime();
+            lastNavEventMs = now;
+            lastUiEventMs = now;
+            navEventVersion.incrementAndGet();
+            uiVersion.incrementAndGet();
+        } else if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            lastUiEventMs = SystemClock.elapsedRealtime();
+            uiVersion.incrementAndGet();
+        }
+    }
+
+    private static String extractFocusedEventText(AccessibilityEvent event) {
+        if (event == null) return "";
+        try {
+            List<CharSequence> texts = event.getText();
+            if (texts != null && !texts.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (CharSequence cs : texts) {
+                    String t = safeStr(cs);
+                    if (!t.isEmpty()) {
+                        if (sb.length() > 0) sb.append(" · ");
+                        sb.append(t);
+                        if (sb.length() >= 80) break;
+                    }
+                }
+                if (sb.length() > 0) return sb.toString();
+            }
+            String desc = safeStr(event.getContentDescription());
+            if (!desc.isEmpty()) return desc;
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    private static String extractNodeDisplayText(AccessibilityNodeInfo node) {
+        if (node == null) return "";
+        String own = safeStr(node.getText());
+        if (!own.isEmpty()) return own;
+        String desc = safeStr(node.getContentDescription());
+        if (!desc.isEmpty()) return desc;
+        List<String> childTexts = new ArrayList<>();
+        collectShortChildTexts(node, 0, childTexts);
+        if (!childTexts.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < childTexts.size(); i++) {
+                if (i > 0) sb.append(" · ");
+                sb.append(childTexts.get(i));
+            }
+            return sb.toString();
+        }
+        return "";
+    }
+
+    public JSONObject getFocusedSummary() throws Exception {
+        JSONObject out = new JSONObject();
+        String focusedText = "";
+        String focusedViewId = "";
+        boolean editable = false;
+        boolean clickable = false;
+        Rect bounds = null;
+        try {
+            AccessibilityNodeInfo focus = findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focus == null) {
+                focus = findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY);
+            }
+            if (focus != null) {
+                focusedText = extractNodeDisplayText(focus);
+                focusedViewId = safeStr(focus.getViewIdResourceName());
+                editable = focus.isEditable();
+                clickable = focus.isClickable() || hasClickAction(focus);
+                Rect r = new Rect();
+                focus.getBoundsInScreen(r);
+                if (r.right > r.left && r.bottom > r.top) {
+                    bounds = r;
+                }
+                if (!focusedText.isEmpty()) {
+                    lastFocusedText = focusedText;
+                }
+                if (!focusedViewId.isEmpty()) {
+                    lastFocusedViewId = focusedViewId;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (focusedText.isEmpty()) {
+            focusedText = lastFocusedText;
+        }
+        if (focusedViewId.isEmpty()) {
+            focusedViewId = lastFocusedViewId;
+        }
+        out.put("focusedText", focusedText);
+        out.put("focusedViewId", focusedViewId);
+        out.put("focusedEditable", editable);
+        out.put("focusedClickable", clickable);
+        if (bounds != null) {
+            JSONArray b = new JSONArray();
+            b.put(bounds.left);
+            b.put(bounds.top);
+            b.put(bounds.right);
+            b.put(bounds.bottom);
+            out.put("focusedBounds", b);
+        }
+        return out;
+    }
+
+    public static final class UiWaitResult {
+        public final boolean changed;
+        public final long elapsedMs;
+        public final long uiVersion;
+
+        public UiWaitResult(boolean changed, long elapsedMs, long uiVersion) {
+            this.changed = changed;
+            this.elapsedMs = elapsedMs;
+            this.uiVersion = uiVersion;
+        }
+    }
+
+    public UiWaitResult waitForUiChange(
+            long startVersion,
+            long startNavVersion,
+            String startPkg,
+            String startCls,
+            String startFocused,
+            long waitChangeMs,
+            long settleMs,
+            boolean navOnly) {
+        long clampedWait = Math.max(0L, Math.min(waitChangeMs, 5000L));
+        long clampedSettle = Math.max(0L, Math.min(settleMs, 2000L));
+        long t0 = SystemClock.elapsedRealtime();
+
+        if (clampedWait <= 0L) {
+            if (clampedSettle > 0L) {
+                SystemClock.sleep(clampedSettle);
+            }
+            boolean changedNow = navOnly
+                    ? (navEventVersion.get() != startNavVersion)
+                    : (uiVersion.get() != startVersion);
+            return new UiWaitResult(changedNow, SystemClock.elapsedRealtime() - t0, uiVersion.get());
+        }
+
+        long deadline = t0 + clampedWait;
+        boolean changed = false;
+        long changeDetectedAt = 0L;
+
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (navEventVersion.get() != startNavVersion) {
+                changed = true;
+                changeDetectedAt = SystemClock.elapsedRealtime();
+                break;
+            }
+            if (!navOnly && uiVersion.get() != startVersion) {
+                changed = true;
+                changeDetectedAt = SystemClock.elapsedRealtime();
+                break;
+            }
+            String[] pc = getCurrentPackageAndClass();
+            if ((startPkg != null && !startPkg.equals(pc[0]))
+                    || (startCls != null && !startCls.equals(pc[1]))) {
+                changed = true;
+                changeDetectedAt = SystemClock.elapsedRealtime();
+                break;
+            }
+            if (startFocused != null && !startFocused.equals(lastFocusedText) && !lastFocusedText.isEmpty()) {
+                changed = true;
+                changeDetectedAt = SystemClock.elapsedRealtime();
+                break;
+            }
+            SystemClock.sleep(30L);
+        }
+
+        if (changed && clampedSettle > 0L) {
+            // For navOnly waits, settle on nav events (so video progress ticks never extend wait time).
+            long maxSettleEnd = Math.min(deadline + clampedSettle, changeDetectedAt + Math.max(clampedSettle * 2L, 400L));
+            while (SystemClock.elapsedRealtime() < maxSettleEnd) {
+                long lastEv = navOnly ? lastNavEventMs : lastUiEventMs;
+                long quietMs = SystemClock.elapsedRealtime() - lastEv;
+                if (quietMs >= clampedSettle) {
+                    break;
+                }
+                SystemClock.sleep(30L);
+            }
+        }
+
+        return new UiWaitResult(changed, SystemClock.elapsedRealtime() - t0, uiVersion.get());
+    }
+
+    public UiWaitResult waitForForegroundPackage(String targetPkg, long waitForegroundMs, long settleMs) {
+        long clampedWait = Math.max(0L, Math.min(waitForegroundMs, 8000L));
+        long clampedSettle = Math.max(0L, Math.min(settleMs, 2000L));
+        long t0 = SystemClock.elapsedRealtime();
+        if (targetPkg == null || targetPkg.isEmpty() || clampedWait <= 0L) {
+            return new UiWaitResult(false, 0L, uiVersion.get());
+        }
+        long deadline = t0 + clampedWait;
+        boolean matched = false;
+        long matchedAt = 0L;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            String[] pc = getCurrentPackageAndClass();
+            if (targetPkg.equals(pc[0])) {
+                matched = true;
+                matchedAt = SystemClock.elapsedRealtime();
+                break;
+            }
+            SystemClock.sleep(50L);
+        }
+        if (matched && clampedSettle > 0L) {
+            long maxSettleEnd = Math.min(deadline + clampedSettle, matchedAt + Math.max(clampedSettle * 2L, 600L));
+            while (SystemClock.elapsedRealtime() < maxSettleEnd) {
+                long quietMs = SystemClock.elapsedRealtime() - lastUiEventMs;
+                if (quietMs >= clampedSettle) {
+                    break;
+                }
+                SystemClock.sleep(40L);
+            }
+        }
+        return new UiWaitResult(matched, SystemClock.elapsedRealtime() - t0, uiVersion.get());
     }
 
     @Override
@@ -315,7 +583,10 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
     public JSONObject dumpTreeJson(int maxNodes, boolean awake) throws Exception {
         int limit = Math.max(1, Math.min(maxNodes, 250));
         List<AccessibilityNodeInfo> roots = collectWindowRoots();
-        String activePkg = getCurrentPackageAndClass()[0];
+        String[] pc = getCurrentPackageAndClass();
+        String activePkg = pc[0];
+        String activeCls = pc[1];
+        JSONObject focusedSummary = getFocusedSummary();
 
         List<NodeSnapshot> rawCandidates = new ArrayList<>();
         for (AccessibilityNodeInfo root : roots) {
@@ -371,6 +642,10 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
         res.put("awake", awake);
         res.put("a11yBound", true);
         res.put("packageName", activePkg);
+        res.put("className", activeCls);
+        res.put("uiVersion", uiVersion.get());
+        res.put("focusedText", focusedSummary.optString("focusedText", ""));
+        res.put("focusedViewId", focusedSummary.optString("focusedViewId", ""));
         res.put("windowCount", roots.size());
         res.put("nodes", nodesArr);
         return res;
@@ -778,19 +1053,30 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
     }
 
     public JSONObject performSetTextAction(String id, String text) throws Exception {
+        return performSetTextAction(id, text, false, true, true, false);
+    }
+
+    public JSONObject performSetTextAction(
+            String id,
+            String text,
+            boolean submit,
+            boolean clearFirst,
+            boolean useImeFallback,
+            boolean forceIme) throws Exception {
         JSONObject res = new JSONObject();
         res.put("action", "set_text");
         String value = text != null ? text : "";
         AccessibilityNodeInfo target = null;
+        NodeSnapshot targetSnap = null;
 
         if (id != null && !id.isEmpty()) {
-            NodeSnapshot snap = latestNodes.get(id);
-            if (snap == null) {
+            targetSnap = latestNodes.get(id);
+            if (targetSnap == null) {
                 dumpTreeJson(100, true);
-                snap = latestNodes.get(id);
+                targetSnap = latestNodes.get(id);
             }
-            if (snap != null) {
-                target = resolveLiveNode(snap);
+            if (targetSnap != null) {
+                target = resolveLiveNode(targetSnap);
                 if (target != null && !target.isEditable()) {
                     AccessibilityNodeInfo editableChild = findEditableNode(target, 0);
                     if (editableChild != null) {
@@ -802,7 +1088,6 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
 
         if (target == null) {
             List<AccessibilityNodeInfo> roots = collectWindowRoots();
-            // First look for focused editable node
             for (AccessibilityNodeInfo r : roots) {
                 AccessibilityNodeInfo found = findFocusedEditableNode(r, 0);
                 if (found != null) {
@@ -810,7 +1095,6 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
                     break;
                 }
             }
-            // Next look for any editable node
             if (target == null) {
                 for (AccessibilityNodeInfo r : roots) {
                     AccessibilityNodeInfo found = findEditableNode(r, 0);
@@ -822,19 +1106,76 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
             }
         }
 
+        if (!forceIme && target != null) {
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            target.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
+            boolean ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            if (ok) {
+                boolean verified = true;
+                if (!value.isEmpty()) {
+                    try {
+                        SystemClock.sleep(80L);
+                        if (target.refresh()) {
+                            String actual = safeStr(target.getText());
+                            if (actual.isEmpty() && useImeFallback) {
+                                verified = false;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (verified) {
+                    boolean submitted = false;
+                    if (submit) {
+                        try {
+                            submitted = target.performAction(
+                                    AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    res.put("ok", true);
+                    res.put("method", "a11y_set_text");
+                    res.put("submitted", submitted);
+                    res.put("detail", "set_text_ok:" + (id != null && !id.isEmpty() ? id : "auto"));
+                    return res;
+                }
+            }
+        }
+
+        if (useImeFallback || forceIme) {
+            // Focus / click target editor before switching to IME bridge so InputConnection attaches
+            if (target != null) {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                SystemClock.sleep(150L);
+            } else if (targetSnap != null) {
+                dispatchTapGesture(targetSnap.cx, targetSnap.cy, 60L);
+                SystemClock.sleep(150L);
+            }
+            JSONObject imeRes = TvAgentImeService.inputTextViaBridge(
+                    getApplicationContext(), value, clearFirst, submit);
+            if (imeRes.optBoolean("ok", false)) {
+                return imeRes;
+            }
+            if (target == null) {
+                return imeRes;
+            }
+            res.put("ok", false);
+            res.put("method", "ime_bridge");
+            res.put("detail", "set_text_and_ime_failed:" + imeRes.optString("detail", ""));
+            return res;
+        }
+
         if (target == null) {
             res.put("ok", false);
             res.put("detail", "No editable node found for set_text");
             return res;
         }
-
-        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-        target.performAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
-        Bundle args = new Bundle();
-        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value);
-        boolean ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-        res.put("ok", ok);
-        res.put("detail", (ok ? "set_text_ok:" : "set_text_failed:") + (id != null && !id.isEmpty() ? id : "auto"));
+        res.put("ok", false);
+        res.put("method", "a11y_set_text");
+        res.put("detail", "set_text_failed:" + (id != null && !id.isEmpty() ? id : "auto"));
         return res;
     }
 

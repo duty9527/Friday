@@ -638,3 +638,81 @@ test('tv-ir handleVoiceFastpath resolves TV power conflict: prefers tv-agent whe
     await rm(homeDir, { recursive: true, force: true });
   }
 });
+
+test('tv-ir handleVoiceFastpath prefers tv-agent (:8989) for native keys, numeric volume, and media; keeps IR for menu and offline fallback', async () => {
+  const homeDir = await mkdtemp(join(tmpdir(), 'tv-ir-v2-'));
+  try {
+    const irCalls: string[] = [];
+    const agentCalls: Array<{ plugin: string; action: string; args: Record<string, unknown> }> = [];
+    let agentOnline = true;
+
+    const ctx = {
+      homeDir,
+      pluginDataDir: join(homeDir, 'plugins', 'tv-ir'),
+      sshTarget: 'speaker=root@192.0.2.104',
+      sleep: async () => {},
+      sshRunner: async (_t: unknown, cmd: string) => {
+        irCalls.push(cmd);
+        return { code: 0, stdout: '{}', stderr: '' };
+      },
+      callPlugin: async (plugin: string, action: string, args: Record<string, unknown>) => {
+        agentCalls.push({ plugin, action, args });
+        if (!agentOnline) return { ok: false, message: 'Agent offline' };
+        return { ok: true, message: 'ok', data: { via: 'agent' } };
+      },
+    };
+
+    // 1. Single key in continuous remote mode goes to tv-agent key with zero TTS
+    const singleKey = await handleVoiceFastpath({ text: '往下两下', sessionState: { tvRemoteActive: true } }, ctx);
+    assert.equal(singleKey.handled, true);
+    assert.equal(singleKey.speech, '');
+    assert.equal((singleKey.data as Record<string, unknown>)?.backend, 'tv-agent');
+    assert.deepEqual(agentCalls[0], {
+      plugin: 'tv-agent',
+      action: 'key',
+      args: { key: 'down', count: 2, waitChangeMs: 0, fallbackIr: false },
+    });
+    assert.equal(irCalls.length, 0);
+
+    // 2. Multi-step sequence goes to tv-agent sequence
+    const seq = await handleVoiceFastpath({ text: '下，确认，确认', sessionState: { tvRemoteActive: true } }, ctx);
+    assert.equal(seq.handled, true);
+    assert.equal((seq.data as Record<string, unknown>)?.backend, 'tv-agent');
+    assert.deepEqual(agentCalls[1], {
+      plugin: 'tv-agent',
+      action: 'sequence',
+      args: { keys: [{ key: 'down', count: 1 }, { key: 'ok', count: 2 }], waitChangeMs: 450, fallbackIr: false },
+    });
+    assert.equal(irCalls.length, 0);
+
+    // 3. Direct numeric volume routes to tv-agent volume
+    const vol = await handleVoiceFastpath({ text: '把电视音量调到15' }, ctx);
+    assert.equal(vol.handled, true);
+    assert.equal(vol.action, 'tv_remote_volume');
+    assert.equal((vol.data as Record<string, unknown>)?.backend, 'tv-agent');
+    assert.deepEqual(agentCalls[2], { plugin: 'tv-agent', action: 'volume', args: { level: 15 } });
+
+    // 4. Media phrase routes to tv-agent media
+    const media = await handleVoiceFastpath({ text: '电视继续播放' }, ctx);
+    assert.equal(media.handled, true);
+    assert.equal(media.action, 'tv_remote_media');
+    assert.deepEqual(agentCalls[3], { plugin: 'tv-agent', action: 'media', args: { op: 'play' } });
+
+    // 5. IR-only key (menu) bypasses tv-agent and goes directly to LX06 IR
+    const prevAgentCount = agentCalls.length;
+    const menu = await handleVoiceFastpath({ text: '菜单', sessionState: { tvRemoteActive: true } }, ctx);
+    assert.equal(menu.handled, true);
+    assert.equal((menu.data as Record<string, unknown>)?.backend, 'tv-ir');
+    assert.equal(agentCalls.length, prevAgentCount);
+    assert.equal(irCalls.length, 1);
+
+    // 6. When tv-agent is offline, native keys fall back seamlessly to LX06 IR
+    agentOnline = false;
+    const fallback = await handleVoiceFastpath({ text: '确认', sessionState: { tvRemoteActive: true } }, ctx);
+    assert.equal(fallback.handled, true);
+    assert.equal((fallback.data as Record<string, unknown>)?.backend, 'tv-ir');
+    assert.equal(irCalls.length, 2);
+  } finally {
+    await rm(homeDir, { recursive: true, force: true });
+  }
+});

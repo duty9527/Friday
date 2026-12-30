@@ -34,7 +34,121 @@ const GOAL_REACHED_THRESHOLD = 0.78;
 const LOW_CONFIDENCE = 0.5;
 const MAX_CLICK_CHOICES = 48;
 const MAX_CHOICES = 255;
-const ACTIONS = ['status', 'power', 'volume', 'cast', 'open_app', 'tree', 'screenshot', 'act', 'navigate', 'config'];
+const ACTIONS = ['status', 'power', 'volume', 'media', 'key', 'sequence', 'cast', 'open_app', 'tree', 'screenshot', 'act', 'navigate', 'config'];
+
+const NATIVE_AGENT_KEYS = new Set([
+  'up', 'down', 'left', 'right', 'ok', 'back', 'home', 'recents',
+  'vol_up', 'vol_down', 'mute', 'unmute',
+  'play', 'pause', 'play_pause', 'stop', 'next', 'previous',
+]);
+const IR_ONLY_KEYS = new Set(['power', 'power_alt', 'menu', 'source']);
+const IR_FALLBACK_KEYS = new Set(['up', 'down', 'left', 'right', 'ok', 'back', 'home', 'vol_up', 'vol_down']);
+
+const TV_KEY_ALIASES = new Map([
+  ['up', 'up'], ['dpad_up', 'up'], ['上', 'up'], ['向上', 'up'], ['往上', 'up'], ['上键', 'up'], ['方向上', 'up'],
+  ['down', 'down'], ['dpad_down', 'down'], ['下', 'down'], ['向下', 'down'], ['往下', 'down'], ['下键', 'down'], ['方向下', 'down'],
+  ['left', 'left'], ['dpad_left', 'left'], ['左', 'left'], ['向左', 'left'], ['往左', 'left'], ['左键', 'left'], ['方向左', 'left'],
+  ['right', 'right'], ['dpad_right', 'right'], ['右', 'right'], ['向右', 'right'], ['往右', 'right'], ['右键', 'right'], ['方向右', 'right'],
+  ['ok', 'ok'], ['enter', 'ok'], ['center', 'ok'], ['dpad_center', 'ok'], ['select', 'ok'],
+  ['确认', 'ok'], ['确定', 'ok'], ['点击', 'ok'], ['选中', 'ok'], ['回车', 'ok'], ['点一下', 'ok'],
+  ['back', 'back'], ['return', 'back'], ['返回', 'back'], ['后退', 'back'], ['退回', 'back'], ['上一页', 'back'], ['上一步', 'back'],
+  ['home', 'home'], ['主页', 'home'], ['首页', 'home'], ['桌面', 'home'], ['回主页', 'home'], ['回首页', 'home'], ['回桌面', 'home'],
+  ['recents', 'recents'], ['recent', 'recents'], ['多任务', 'recents'], ['最近应用', 'recents'],
+  ['vol_up', 'vol_up'], ['volume_up', 'vol_up'], ['vol+', 'vol_up'], ['音量+', 'vol_up'], ['音量加', 'vol_up'], ['加音量', 'vol_up'], ['大声点', 'vol_up'], ['大声一点', 'vol_up'], ['调大音量', 'vol_up'],
+  ['vol_down', 'vol_down'], ['volume_down', 'vol_down'], ['vol-', 'vol_down'], ['音量-', 'vol_down'], ['音量减', 'vol_down'], ['减音量', 'vol_down'], ['小声点', 'vol_down'], ['小声一点', 'vol_down'], ['调小音量', 'vol_down'],
+  ['mute', 'mute'], ['静音', 'mute'],
+  ['unmute', 'unmute'], ['取消静音', 'unmute'],
+  ['play', 'play'], ['resume', 'play'], ['播放', 'play'], ['继续播放', 'play'], ['恢复播放', 'play'],
+  ['pause', 'pause'], ['暂停', 'pause'],
+  ['play_pause', 'play_pause'], ['播放暂停', 'play_pause'],
+  ['stop', 'stop'], ['停止', 'stop'], ['停止播放', 'stop'],
+  ['next', 'next'], ['下一集', 'next'], ['下一首', 'next'], ['下一个', 'next'],
+  ['previous', 'previous'], ['prev', 'previous'], ['上一集', 'previous'], ['上一首', 'previous'], ['上一个', 'previous'],
+  ['menu', 'menu'], ['菜单', 'menu'], ['设置', 'menu'], ['选项', 'menu'],
+  ['power', 'power'], ['电源', 'power'], ['开关', 'power'], ['开关机', 'power'], ['待机', 'power'],
+  ['source', 'source'], ['信号源', 'source'], ['输入源', 'source'], ['hdmi', 'source'],
+]);
+
+export function normalizeTvKey(raw) {
+  const cleaned = String(raw ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (!cleaned) return undefined;
+  return TV_KEY_ALIASES.get(cleaned);
+}
+
+export function parsePositionMs(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.round(value * 1000);
+  }
+  const s = String(value).trim();
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    return Math.round(Number(s) * 1000);
+  }
+  const parts = s.split(':').map(p => Number(p));
+  if ((parts.length === 2 || parts.length === 3) && parts.every(n => Number.isFinite(n) && n >= 0)) {
+    const [h, m, sec] = parts.length === 3 ? parts : [0, parts[0], parts[1]];
+    return Math.round(((h * 3600) + (m * 60) + sec) * 1000);
+  }
+  return undefined;
+}
+
+export function parseKeySequence(rawKeys) {
+  const rawList = Array.isArray(rawKeys)
+    ? rawKeys
+    : typeof rawKeys === 'string'
+      ? rawKeys.split(/[,，、;；\n]+/).map(s => s.trim()).filter(Boolean)
+      : [];
+  const steps = [];
+  let totalPresses = 0;
+
+  for (const item of rawList) {
+    let rawKey = '';
+    let count = 1;
+    let waitChangeMs;
+    let delayMs;
+
+    if (typeof item === 'string') {
+      const m = /^(.+?)(?:\*|×|x)(\d+)$/i.exec(item.trim());
+      if (m) {
+        rawKey = m[1].trim();
+        count = Math.max(1, Math.min(20, Number.parseInt(m[2], 10) || 1));
+      } else {
+        rawKey = item.trim();
+      }
+    } else if (item && typeof item === 'object') {
+      rawKey = String(item.key ?? item.name ?? '').trim();
+      if (item.count !== undefined) {
+        count = Math.max(1, Math.min(20, Math.round(Number(item.count)) || 1));
+      }
+      if (item.waitChangeMs !== undefined && item.waitChangeMs !== null) {
+        waitChangeMs = finiteNumber(item.waitChangeMs, 0, 0, 5000);
+      }
+      if (item.delayMs !== undefined && item.delayMs !== null) {
+        delayMs = finiteNumber(item.delayMs, 0, 0, 5000);
+      }
+    }
+
+    const canonical = normalizeTvKey(rawKey);
+    if (!canonical) {
+      return { error: `不支持的按键 "${rawKey || String(item)}"。` };
+    }
+    totalPresses += count;
+    if (totalPresses > 20) {
+      return { error: '单次按键序列总按键数不能超过 20 次。' };
+    }
+    steps.push({
+      key: canonical,
+      count,
+      ...(waitChangeMs !== undefined ? { waitChangeMs } : {}),
+      ...(delayMs !== undefined ? { delayMs } : {}),
+    });
+  }
+
+  if (!steps.length) {
+    return { error: 'sequence 需要非空的 keys 列表。' };
+  }
+  return { steps, totalPresses };
+}
 
 const RENDER_CONTROL = '/smartshare/render/_urn:schemas-upnp-org:service:RenderingControl_control';
 const AV_TRANSPORT = '/smartshare/render/_urn:schemas-upnp-org:service:AVTransport_control';
@@ -537,33 +651,79 @@ function appLabel(apps, pkg) {
   return apps.find(a => a?.package === pkg)?.label;
 }
 
+function formatDurationCompact(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const totalSec = Math.floor(ms / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return h > 0
+    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+    : `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function summarizePlaybackText(info) {
+  if (!info) return '';
+  const state = info.playbackState;
+  const title = info.mediaTitle ? `《${info.mediaTitle}》` : '';
+  const pos = Number.isFinite(info.positionMs) ? formatDurationCompact(info.positionMs) : '';
+  const dur = Number.isFinite(info.durationMs) && info.durationMs > 0 ? formatDurationCompact(info.durationMs) : '';
+  const progress = pos ? `(${pos}${dur ? `/${dur}` : ''})` : '';
+  if (state === 'playing') return `正在播放${title}${progress}`;
+  if (state === 'paused') return `已暂停${title}${progress}`;
+  if (state === 'buffering') return `缓冲中${title}`;
+  if (info.isPlaying || info.audioActive) return `音频播放中${title}`;
+  return '';
+}
+
 async function handleStatus(ctx) {
   const p = await probe(ctx);
+  const st = p.agentStatus;
   let volume;
+  let maxVolume;
+  let volumePercent;
   let muted;
   let volumeSource;
   let friendlyName;
+
   if (p.dlnaOk) {
     friendlyName = xmlTag(p.dlnaXml ?? '', 'friendlyName');
+  }
+
+  // Prefer native AudioManager volume/mute from :8989 Agent (DLNA SetVolume/GetVolume is unreliable on Redmi TV).
+  if (st && Number.isFinite(Number(st.volume))) {
+    volume = Number(st.volume);
+    maxVolume = Number.isFinite(Number(st.maxVolume)) && Number(st.maxVolume) > 0 ? Number(st.maxVolume) : 100;
+    volumePercent = Number.isFinite(Number(st.volumePercent))
+      ? Number(st.volumePercent)
+      : Math.round((volume * 100) / maxVolume);
+    volumeSource = 'agent';
+    if (typeof st.muted === 'boolean') {
+      muted = st.muted;
+    }
+  }
+
+  // Fallback to DLNA RenderingControl only when Agent didn't supply volume (e.g. Agent offline).
+  if (volume === undefined && p.dlnaOk) {
     try {
       const xml = await soapCall(ctx, 'RenderingControl', 'GetVolume', { InstanceID: 0, Channel: 'Master' });
       const v = Number(xmlTag(xml, 'CurrentVolume'));
       if (Number.isFinite(v)) {
         volume = v;
+        maxVolume = 100;
+        volumePercent = v;
         volumeSource = 'dlna';
       }
     } catch { /* ignore */ }
+  }
+  if (muted === undefined && p.dlnaOk && !p.agentOk) {
     try {
       const xml = await soapCall(ctx, 'RenderingControl', 'GetMute', { InstanceID: 0, Channel: 'Master' });
       const m = xmlTag(xml, 'CurrentMute');
       if (m !== undefined) muted = m === '1' || m.toLowerCase() === 'true';
     } catch { /* ignore */ }
   }
-  const st = p.agentStatus;
-  if (volume === undefined && st && Number.isFinite(Number(st.volume))) {
-    volume = Number(st.volume);
-    volumeSource = 'agent';
-  }
+
   const powerState = p.online ? 'online' : 'standby_or_off';
   const pkg = st?.packageName || undefined;
   const apps = Array.isArray(st?.apps) ? st.apps : [];
@@ -571,25 +731,43 @@ async function handleStatus(ctx) {
     tvHost: ctx.cfg.tvHost,
     powerState,
     agentReachable: p.agentOk,
+    agentVersion: st?.version,
     dlnaReachable: p.dlnaOk,
     awake: st?.awake,
     a11yBound: st?.a11yBound,
-    guardedLauncherEnabled: st?.guardedLauncherEnabled,
+    guardedLauncherEnabled: st?.guardedLauncherEnabled ?? st?.projectivyEnabled,
+    imeBridgeReady: st?.imeBridgeReady,
     packageName: pkg,
     appName: appLabel(apps, pkg),
     className: st?.className,
+    focusedText: st?.focusedText || undefined,
+    focusedViewId: st?.focusedViewId || undefined,
+    uiVersion: st?.uiVersion,
     volume,
-    maxVolume: volumeSource === 'dlna' ? 100 : st?.maxVolume,
+    maxVolume,
+    volumePercent,
     volumeSource,
     muted,
+    audioActive: st?.audioActive,
+    playbackState: st?.playbackState,
+    isPlaying: st?.isPlaying,
+    mediaPackage: st?.mediaPackage || undefined,
+    mediaTitle: st?.mediaTitle || undefined,
+    mediaSubtitle: st?.mediaSubtitle || undefined,
+    positionMs: st?.positionMs,
+    durationMs: st?.durationMs,
+    mediaSessions: st?.mediaSessions,
     friendlyName,
     apps,
   };
   if (!p.online) {
     return success('电视状态', `电视处于关机/待机状态（${ctx.cfg.tvHost} 的 :${ctx.cfg.agentPort} 与 :${ctx.cfg.dlnaPort} 均无响应）。`, data);
   }
-  const parts = [`电视在线`];
+  const parts = ['电视在线'];
   if (pkg) parts.push(`前台 ${data.appName ? `${data.appName} (${pkg})` : pkg}`);
+  if (data.focusedText) parts.push(`焦点「${String(data.focusedText).slice(0, 30)}」`);
+  const pbText = summarizePlaybackText(data);
+  if (pbText) parts.push(pbText);
   if (volume !== undefined) parts.push(`音量 ${volume}${muted ? '（静音）' : ''}`);
   if (st && st.a11yBound === false) parts.push('无障碍服务未绑定');
   if (!p.agentOk) parts.push('Agent :8989 无响应（仅 DLNA 可用）');
@@ -686,7 +864,7 @@ async function handlePower(ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// volume (DLNA RenderingControl, IR fallback)
+// volume (native :8989 AudioManager first, IR fallback; explicit via='dlna' supported)
 // ---------------------------------------------------------------------------
 
 const clampVolume = n => Math.max(0, Math.min(100, Math.round(n)));
@@ -704,6 +882,32 @@ async function dlnaGetMute(ctx) {
   return m === '1' || String(m).toLowerCase() === 'true';
 }
 
+async function handleVolumeViaDlna(ctx, { hasLevel, hasDelta, hasMute, level, delta, mute }) {
+  const data = {};
+  if (hasMute) {
+    await soapCall(ctx, 'RenderingControl', 'SetMute', { InstanceID: 0, Channel: 'Master', DesiredMute: mute ? 1 : 0 });
+    data.muted = mute;
+  }
+  if (hasLevel || hasDelta) {
+    const before = await dlnaGetVolume(ctx);
+    const target = clampVolume(hasLevel ? level : before + delta);
+    await soapCall(ctx, 'RenderingControl', 'SetVolume', { InstanceID: 0, Channel: 'Master', DesiredVolume: target });
+    data.before = before;
+    data.volume = target;
+  } else {
+    data.volume = await dlnaGetVolume(ctx);
+  }
+  if (!hasMute) {
+    try { data.muted = await dlnaGetMute(ctx); } catch { /* optional */ }
+  }
+  data.via = 'dlna';
+  const parts = [];
+  if (data.before !== undefined) parts.push(`音量 ${data.before} → ${data.volume}`);
+  else parts.push(`当前音量 ${data.volume}`);
+  if (data.muted !== undefined) parts.push(data.muted ? '已静音' : '未静音');
+  return success('电视音量', parts.join('，'), data);
+}
+
 async function handleVolume(ctx) {
   const { args } = ctx;
   const hasLevel = args.level !== undefined && args.level !== null && args.level !== '';
@@ -711,51 +915,101 @@ async function handleVolume(ctx) {
   const hasMute = args.mute !== undefined && args.mute !== null;
   const level = hasLevel ? Number(args.level) : undefined;
   const delta = hasDelta ? Number(args.delta) : undefined;
+  const mute = hasMute ? (args.mute === true || args.mute === 'true' || args.mute === 1 || args.mute === '1') : undefined;
   if ((hasLevel && !Number.isFinite(level)) || (hasDelta && !Number.isFinite(delta))) {
     return failure('电视音量', 'level / delta 必须是数字。');
   }
-  const data = {};
 
-  try {
-    if (hasMute) {
-      const mute = args.mute === true || args.mute === 'true' || args.mute === 1 || args.mute === '1';
-      await soapCall(ctx, 'RenderingControl', 'SetMute', { InstanceID: 0, Channel: 'Master', DesiredMute: mute ? 1 : 0 });
-      data.muted = mute;
+  // Explicit DLNA mode if caller requests it.
+  if (String(args.via ?? '').trim().toLowerCase() === 'dlna') {
+    try {
+      return await handleVolumeViaDlna(ctx, { hasLevel, hasDelta, hasMute, level, delta, mute });
+    } catch (err) {
+      return volumeFallback(ctx, { hasLevel, hasDelta, hasMute, level, delta, mute }, errMsg(err));
     }
-    if (hasLevel || hasDelta) {
-      const before = await dlnaGetVolume(ctx);
-      const target = clampVolume(hasLevel ? level : before + delta);
-      await soapCall(ctx, 'RenderingControl', 'SetVolume', { InstanceID: 0, Channel: 'Master', DesiredVolume: target });
-      data.before = before;
-      data.volume = target;
-    } else {
-      data.volume = await dlnaGetVolume(ctx);
-    }
-    if (!hasMute) {
-      try { data.muted = await dlnaGetMute(ctx); } catch { /* optional */ }
-    }
-    data.via = 'dlna';
-    const parts = [];
-    if (data.before !== undefined) parts.push(`音量 ${data.before} → ${data.volume}`);
-    else parts.push(`当前音量 ${data.volume}`);
-    if (data.muted !== undefined) parts.push(data.muted ? '已静音' : '未静音');
-    return success('电视音量', parts.join('，'), data);
-  } catch (err) {
-    return volumeFallback(ctx, { hasLevel, hasDelta, hasMute, level, delta }, errMsg(err));
   }
+
+  // 1) Read-only: prefer :8989 /media or /status AudioManager reading.
+  if (!hasLevel && !hasDelta && !hasMute) {
+    let st = await agentGet(ctx, '/media', PROBE_TIMEOUT_MS);
+    if (!st.ok || !Number.isFinite(Number(st.json?.volume))) {
+      st = await agentGet(ctx, '/status', PROBE_TIMEOUT_MS);
+    }
+    if (st.ok && Number.isFinite(Number(st.json?.volume))) {
+      const vol = Number(st.json.volume);
+      const maxVol = Number.isFinite(Number(st.json.maxVolume)) && Number(st.json.maxVolume) > 0
+        ? Number(st.json.maxVolume)
+        : 100;
+      const pct = Number.isFinite(Number(st.json.volumePercent))
+        ? Number(st.json.volumePercent)
+        : Math.round((vol * 100) / maxVol);
+      const isMuted = typeof st.json.muted === 'boolean' ? st.json.muted : undefined;
+      return success(
+        '电视音量',
+        `当前音量 ${vol}${maxVol !== 100 ? `/${maxVol} (${pct}%)` : ''}${isMuted ? '（已静音）' : ''}`,
+        { via: 'agent', volume: vol, maxVolume: maxVol, volumePercent: pct, ...(isMuted !== undefined ? { muted: isMuted } : {}) },
+      );
+    }
+    // Agent unavailable -> try DLNA read-only fallback.
+    try {
+      return await handleVolumeViaDlna(ctx, { hasLevel: false, hasDelta: false, hasMute: false, level: undefined, delta: undefined, mute: undefined });
+    } catch (err) {
+      return failure('电视音量', `读取音量失败：Agent 不可达（${st.error ?? `HTTP ${st.status}`}），DLNA 也失败（${errMsg(err)}）。`);
+    }
+  }
+
+  // 2) Mutating: prefer native :8989 AudioManager set_volume.
+  const body = { action: 'set_volume' };
+  if (hasMute) body.mute = mute;
+  if (hasLevel) {
+    if (String(args.scale ?? '').trim().toLowerCase() === 'raw') {
+      body.level = Math.max(0, Math.round(level));
+    } else {
+      body.percent = clampVolume(level);
+    }
+  } else if (hasDelta) {
+    body.delta = Math.round(delta);
+  }
+  if (args.showUi !== undefined) body.showUi = Boolean(args.showUi);
+
+  const actRes = await agentAct(ctx, body);
+  if (actRes.ok && actRes.json) {
+    const j = actRes.json;
+    const parts = [];
+    if (j.before !== undefined && j.volume !== undefined && (hasLevel || hasDelta)) {
+      parts.push(`音量 ${j.before} → ${j.volume}`);
+    } else if (j.volume !== undefined) {
+      parts.push(`当前音量 ${j.volume}`);
+    }
+    if (typeof j.muted === 'boolean') {
+      parts.push(j.muted ? '已静音' : '未静音');
+    }
+    return success('电视音量', parts.join('，') || '电视音量已调节', {
+      via: 'agent',
+      before: j.before,
+      volume: j.volume,
+      maxVolume: j.maxVolume,
+      volumePercent: j.volumePercent,
+      muted: j.muted,
+    });
+  }
+
+  // 3) Fallback when :8989 is offline or v1 APK lacks set_volume.
+  return volumeFallback(ctx, { hasLevel, hasDelta, hasMute, level, delta, mute }, actRes.detail || `Agent HTTP ${actRes.status}`);
 }
 
-async function volumeFallback(ctx, { hasLevel, hasDelta, hasMute, level, delta }, dlnaError) {
+async function volumeFallback(ctx, { hasLevel, hasDelta, hasMute, level, delta, mute }, agentError) {
   if (hasMute && !hasLevel && !hasDelta) {
-    return failure('电视音量', `DLNA 静音控制失败（${dlnaError}），红外无独立静音键。`);
-  }
-  const muteNotice = hasMute ? '；注意：DLNA 不可用，静音状态未变更' : '';
-  if (!hasLevel && !hasDelta) {
-    const st = await agentGet(ctx, '/status', PROBE_TIMEOUT_MS);
-    if (st.ok && Number.isFinite(Number(st.json?.volume))) {
-      return success('电视音量', `当前音量 ${st.json.volume}（来自 Agent）`, { volume: Number(st.json.volume), via: 'agent', maxVolume: st.json.maxVolume });
+    try {
+      await soapCall(ctx, 'RenderingControl', 'SetMute', { InstanceID: 0, Channel: 'Master', DesiredMute: mute ? 1 : 0 });
+      return success('电视音量', mute ? '已静音（DLNA 回退）' : '已取消静音（DLNA 回退）', { via: 'dlna', muted: mute });
+    } catch (dlnaErr) {
+      return failure('电视音量', `本机音量控制不可用（${agentError}），DLNA 静音也失败（${errMsg(dlnaErr)}），红外无独立静音键。`);
     }
-    return failure('电视音量', `读取音量失败：${dlnaError}`);
+  }
+  const muteNotice = hasMute ? '；注意：本机 Agent 不可用，静音状态未变更' : '';
+  if (!hasLevel && !hasDelta) {
+    return failure('电视音量', `读取音量失败：${agentError}`);
   }
   let steps;
   if (hasDelta) {
@@ -764,10 +1018,10 @@ async function volumeFallback(ctx, { hasLevel, hasDelta, hasMute, level, delta }
     const st = await agentGet(ctx, '/status', PROBE_TIMEOUT_MS);
     const cur = Number(st.json?.volume);
     if (!st.ok || !Number.isFinite(cur)) {
-      return failure('电视音量', `DLNA 失败（${dlnaError}）且无法从 Agent 读取当前音量，无法用红外定位到 ${level}。`);
+      return failure('电视音量', `本机调音不可用（${agentError}）且无法读取当前音量，无法用红外定位到 ${level}。`);
     }
     const maxVolRaw = Number(st.json?.maxVolume);
-    const maxVol = Number.isFinite(maxVolRaw) && maxVolRaw > 0 ? maxVolRaw : 15;
+    const maxVol = Number.isFinite(maxVolRaw) && maxVolRaw > 0 ? maxVolRaw : 100;
     const targetStep = Math.round((clampVolume(level) / 100) * maxVol);
     steps = targetStep - cur;
   }
@@ -782,14 +1036,236 @@ async function volumeFallback(ctx, { hasLevel, hasDelta, hasMute, level, delta }
   const count = Math.min(30, Math.abs(steps));
   const ir = await runIr(ctx, 'press', { key, count });
   if (!ir || ir.ok === false) {
-    return failure('电视音量', `DLNA 失败（${dlnaError}），红外回退也失败：${ir?.message ?? '未知错误'}`);
+    return failure('电视音量', `本机调音失败（${agentError}），红外回退也失败：${ir?.message ?? '未知错误'}`);
   }
-  return success('电视音量', `已通过红外 ${key} ×${count}（DLNA 不可用：${dlnaError}${muteNotice}）`, {
+  return success('电视音量', `已通过红外 ${key} ×${count}（本机调音不可用：${agentError}${muteNotice}）`, {
     via: 'ir',
     key,
     count,
     ...(hasMute ? { muteIgnored: true } : {}),
   });
+}
+
+// ---------------------------------------------------------------------------
+// media (real playback state & native MediaSession / MediaKey controls)
+// ---------------------------------------------------------------------------
+
+const MEDIA_OPS = new Set([
+  'status', 'info', 'play', 'resume', 'pause', 'play_pause', 'toggle',
+  'stop', 'next', 'previous', 'prev', 'fast_forward', 'ff', 'rewind', 'rw', 'seek',
+]);
+
+async function handleMedia(ctx) {
+  const { args } = ctx;
+  const rawOp = String(args.op ?? args.command ?? 'status').trim().toLowerCase();
+  if (!MEDIA_OPS.has(rawOp)) {
+    return failure('电视媒体控制', `不支持的 media 操作 "${rawOp}"，可用：status、play、pause、play_pause、stop、next、previous、fast_forward、rewind、seek。`);
+  }
+
+  if (rawOp === 'status' || rawOp === 'info') {
+    let res = await agentGet(ctx, '/media', PROBE_TIMEOUT_MS * 2);
+    if (!res.ok && res.status === 404) {
+      res = await agentGet(ctx, '/status', PROBE_TIMEOUT_MS * 2);
+    }
+    if (!res.ok || !res.json) {
+      return failure('电视媒体状态', `读取媒体状态失败：${res.error ?? `HTTP ${res.status}`}`);
+    }
+    const j = res.json;
+    const pbText = summarizePlaybackText(j) || '当前无活跃媒体播放';
+    const focusNote = j.focusedText ? `，焦点「${String(j.focusedText).slice(0, 30)}」` : '';
+    return success('电视媒体状态', `${pbText}${j.packageName ? `（前台 ${j.packageName}）` : ''}${focusNote}`, j);
+  }
+
+  const body = { action: 'media', op: rawOp };
+  if (args.positionMs !== undefined && args.positionMs !== null) {
+    const posMs = Number(args.positionMs);
+    if (!Number.isFinite(posMs) || posMs < 0) return failure('电视媒体控制', 'positionMs 必须是非负数字。');
+    body.positionMs = Math.round(posMs);
+  } else if (args.position !== undefined && args.position !== null && args.position !== '') {
+    const posMs = parsePositionMs(args.position);
+    if (posMs === undefined) return failure('电视媒体控制', 'position 格式无效（支持秒数或 mm:ss / hh:mm:ss）。');
+    body.positionMs = posMs;
+  }
+  if (args.deltaMs !== undefined && args.deltaMs !== null) {
+    const d = Number(args.deltaMs);
+    if (!Number.isFinite(d)) return failure('电视媒体控制', 'deltaMs 必须是数字。');
+    body.deltaMs = Math.round(d);
+  } else if (args.deltaSec !== undefined && args.deltaSec !== null) {
+    const d = Number(args.deltaSec);
+    if (!Number.isFinite(d)) return failure('电视媒体控制', 'deltaSec 必须是数字。');
+    body.deltaMs = Math.round(d * 1000);
+  }
+
+  const res = await agentAct(ctx, body);
+  if (!res.ok) {
+    return failure('电视媒体控制失败', `媒体操作 ${rawOp} 失败：${res.detail || `HTTP ${res.status}`}`, res.json);
+  }
+  const j = res.json ?? {};
+  const pbText = summarizePlaybackText(j);
+  return success(
+    '电视媒体控制',
+    `已执行媒体控制 ${rawOp}${pbText ? `，当前${pbText}` : ''}`,
+    j,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// key / sequence (native :8989 DPAD/media/volume with event wait, IR fallback)
+// ---------------------------------------------------------------------------
+
+async function handleKey(ctx) {
+  const { args } = ctx;
+  const rawKey = args.key ?? args.name;
+  const key = normalizeTvKey(rawKey);
+  if (!key) {
+    return failure('电视按键', `不支持的按键 "${rawKey ?? ''}"。`);
+  }
+  const count = Math.max(1, Math.min(20, Math.round(Number(args.count ?? 1)) || 1));
+  const intervalMs = args.intervalMs !== undefined ? finiteNumber(args.intervalMs, 110, 0, 2000) : undefined;
+  const waitChangeMs = args.waitChangeMs !== undefined ? finiteNumber(args.waitChangeMs, 0, 0, 5000) : 0;
+  const settleMs = args.settleMs !== undefined ? finiteNumber(args.settleMs, 200, 0, 2000) : 200;
+  const forceIr = String(args.via ?? '').trim().toLowerCase() === 'ir';
+
+  if (forceIr || IR_ONLY_KEYS.has(key)) {
+    const ir = await runIr(ctx, 'press', {
+      key,
+      count,
+      ...(intervalMs !== undefined ? { intervalMs } : {}),
+    });
+    if (!ir || ir.ok === false) {
+      return failure('电视按键失败', `红外发送 ${key} 失败：${ir?.message ?? '未知错误'}`, { via: 'ir', key, count });
+    }
+    return success('电视按键', ir.message || `已通过红外发送 ${key}×${count}`, {
+      via: 'ir',
+      key,
+      count,
+      irResult: ir.data ?? null,
+    });
+  }
+
+  if (NATIVE_AGENT_KEYS.has(key)) {
+    const body = {
+      action: 'key',
+      key,
+      count,
+      ...(intervalMs !== undefined ? { intervalMs } : {}),
+      ...(waitChangeMs > 0 ? { waitChangeMs, settleMs } : {}),
+    };
+    const timeoutMs = Math.max(AGENT_TIMEOUT_MS, waitChangeMs + settleMs + count * (intervalMs ?? 120) + 4000);
+    const res = await agentAct(ctx, body, timeoutMs);
+    if (res.ok) {
+      const j = res.json ?? {};
+      const notes = [];
+      if (j.changed === true) notes.push('界面已响应');
+      else if (j.changed === false && waitChangeMs > 0) notes.push('界面未变化');
+      if (j.focusedText) notes.push(`焦点「${String(j.focusedText).slice(0, 24)}」`);
+      const pb = summarizePlaybackText(j);
+      if (pb) notes.push(pb);
+      return success(
+        '电视按键',
+        `已本机发送 ${key}${count > 1 ? ` ×${count}` : ''}${notes.length ? `（${notes.join('，')}）` : ''}`,
+        { ...j, via: 'agent', key, count },
+      );
+    }
+
+    if (IR_FALLBACK_KEYS.has(key) && args.fallbackIr !== false) {
+      const ir = await runIr(ctx, 'press', {
+        key,
+        count,
+        ...(intervalMs !== undefined ? { intervalMs } : {}),
+      });
+      if (ir && ir.ok !== false) {
+        return success(
+          '电视按键',
+          `已通过红外回退发送 ${key}${count > 1 ? ` ×${count}` : ''}（本机注入不可用：${res.detail || `HTTP ${res.status}`}）`,
+          { via: 'ir_fallback', fallbackReason: res.detail || `HTTP ${res.status}`, key, count, irResult: ir.data ?? null },
+        );
+      }
+      return failure('电视按键失败', `本机注入失败（${res.detail || `HTTP ${res.status}`}），红外回退也失败：${ir?.message ?? '未知错误'}`);
+    }
+    return failure('电视按键失败', `本机注入 ${key} 失败：${res.detail || `HTTP ${res.status}`}`, res.json);
+  }
+
+  return failure('电视按键', `无法路由按键 "${key}"。`);
+}
+
+async function handleSequence(ctx) {
+  const { args } = ctx;
+  const parsed = parseKeySequence(args.keys);
+  if (parsed.error) {
+    return failure('电视按键序列', parsed.error);
+  }
+  const { steps, totalPresses } = parsed;
+  const intervalMs = args.intervalMs !== undefined ? finiteNumber(args.intervalMs, 150, 0, 2000) : undefined;
+  const waitChangeMs = args.waitChangeMs !== undefined ? finiteNumber(args.waitChangeMs, 1100, 0, 5000) : undefined;
+  const settleMs = args.settleMs !== undefined ? finiteNumber(args.settleMs, 220, 0, 2000) : undefined;
+  const forceIr = String(args.via ?? '').trim().toLowerCase() === 'ir';
+
+  const allNative = steps.every(s => NATIVE_AGENT_KEYS.has(s.key));
+  const allIrCapable = steps.every(s => IR_FALLBACK_KEYS.has(s.key) || IR_ONLY_KEYS.has(s.key));
+
+  const flatIrKeys = [];
+  for (const s of steps) {
+    for (let i = 0; i < s.count; i++) flatIrKeys.push({ key: s.key });
+  }
+
+  if (!forceIr && allNative) {
+    const body = {
+      action: 'sequence',
+      keys: steps,
+      ...(intervalMs !== undefined ? { intervalMs } : {}),
+      ...(waitChangeMs !== undefined ? { waitChangeMs } : {}),
+      ...(settleMs !== undefined ? { settleMs } : {}),
+      ...(args.stopOnNoChange === true ? { stopOnNoChange: true } : {}),
+    };
+    const estStepWait = (waitChangeMs ?? 1200) + (settleMs ?? 220) + 150;
+    const timeoutMs = Math.max(AGENT_TIMEOUT_MS, Math.min(45_000, totalPresses * estStepWait + 5000));
+    const res = await agentAct(ctx, body, timeoutMs);
+    if (res.ok) {
+      const j = res.json ?? {};
+      const notes = [];
+      if (j.focusedText) notes.push(`当前焦点「${String(j.focusedText).slice(0, 24)}」`);
+      const pb = summarizePlaybackText(j);
+      if (pb) notes.push(pb);
+      return success(
+        '电视按键序列',
+        `已本机执行 ${totalPresses} 步按键序列${notes.length ? `（${notes.join('，')}）` : ''}`,
+        { ...j, via: 'agent' },
+      );
+    }
+    if (allIrCapable && args.fallbackIr !== false) {
+      const ir = await runIr(ctx, 'sequence', {
+        keys: flatIrKeys,
+        ...(intervalMs !== undefined ? { intervalMs } : {}),
+      });
+      if (ir && ir.ok !== false) {
+        return success(
+          '电视按键序列',
+          `已通过红外回退执行 ${totalPresses} 步按键序列（本机注入不可用：${res.detail || `HTTP ${res.status}`}）`,
+          { via: 'ir_fallback', fallbackReason: res.detail || `HTTP ${res.status}`, stepCount: totalPresses, irResult: ir.data ?? null },
+        );
+      }
+      return failure('电视按键序列失败', `本机执行失败（${res.detail || `HTTP ${res.status}`}），红外回退也失败：${ir?.message ?? '未知错误'}`);
+    }
+    return failure('电视按键序列失败', `本机执行序列失败：${res.detail || `HTTP ${res.status}`}`, res.json);
+  }
+
+  if (allIrCapable) {
+    const ir = await runIr(ctx, 'sequence', {
+      keys: flatIrKeys,
+      ...(intervalMs !== undefined ? { intervalMs } : {}),
+    });
+    if (!ir || ir.ok === false) {
+      return failure('电视按键序列失败', `红外执行序列失败：${ir?.message ?? '未知错误'}`);
+    }
+    return success('电视按键序列', ir.message || `已通过红外执行 ${totalPresses} 步按键序列`, {
+      via: 'ir',
+      stepCount: totalPresses,
+      irResult: ir.data ?? null,
+    });
+  }
+
+  return failure('电视按键序列', '该序列混用了红外专属键与媒体控制键，请拆分调用。');
 }
 
 // ---------------------------------------------------------------------------
@@ -921,22 +1397,37 @@ async function resolveAppPackage(ctx, query) {
   return { package: hit.package, label: hit.label, via: 'fuzzy' };
 }
 
-async function openApp(ctx, query, uri) {
+async function openApp(ctx, query, uri, opts = {}) {
   const resolved = await resolveAppPackage(ctx, query);
   if (resolved.error) return failure('打开应用失败', resolved.error);
+  const waitForegroundMs = uri
+    ? 0
+    : finiteNumber(opts.waitForegroundMs ?? ctx.args.waitForegroundMs, 2500, 0, 8000);
+  const settleMs = finiteNumber(opts.settleMs ?? ctx.args.settleMs, 350, 0, 2000);
   const body = uri
     ? { action: 'open_uri', uri: String(uri), package: resolved.package }
-    : { action: 'launch_app', package: resolved.package };
-  const res = await agentAct(ctx, body);
+    : {
+        action: 'launch_app',
+        package: resolved.package,
+        ...(waitForegroundMs > 0 ? { waitForegroundMs, settleMs } : {}),
+      };
+  const timeoutMs = Math.max(AGENT_TIMEOUT_MS, waitForegroundMs + settleMs + 4000);
+  const res = await agentAct(ctx, body, timeoutMs);
   if (!res.ok) {
     return failure('打开应用失败', `启动 ${resolved.package} 失败：${res.detail || `HTTP ${res.status}`}`, { package: resolved.package, via: resolved.via });
   }
+  const j = res.json ?? {};
   const name = resolved.label ?? query;
-  return success('打开应用', `已${uri ? '打开链接于' : '启动'} ${name} (${resolved.package})`, {
+  const focusNote = j.focusedText ? `，焦点「${String(j.focusedText).slice(0, 24)}」` : '';
+  return success('打开应用', `已${uri ? '打开链接于' : '启动'} ${name} (${resolved.package})${focusNote}`, {
     package: resolved.package,
     via: resolved.via,
     action: body.action,
     detail: res.detail,
+    ...(j.foregroundMatched !== undefined ? { foregroundMatched: j.foregroundMatched } : {}),
+    ...(j.className ? { className: j.className } : {}),
+    ...(j.focusedText ? { focusedText: j.focusedText } : {}),
+    ...(j.uiVersion !== undefined ? { uiVersion: j.uiVersion } : {}),
   });
 }
 
@@ -1039,7 +1530,7 @@ async function handleAct(ctx) {
   const { apiKey: _k, tvHost: _h, tvToken: _t, agentPort: _p, dlnaPort: _d, sshTarget: _s, adbTarget: _adb, appAliases: _a, ...rest } = ctx.args;
   const body = rest.body && typeof rest.body === 'object' ? rest.body : rest;
   if (!body.action || typeof body.action !== 'string') {
-    return failure('电视操作', 'act 需要 action（wake/global/click/focus/set_text/scroll/launch_app/open_uri）。');
+    return failure('电视操作', 'act 需要 action（wake/set_volume/media/key/sequence/global/click/focus/set_text/scroll/launch_app/open_uri）。');
   }
   const res = await agentAct(ctx, body);
   if (!res.ok) return failure('电视操作失败', `POST /act ${body.action} 失败：${res.detail || `HTTP ${res.status}`}`, res.json);
@@ -1228,12 +1719,12 @@ export function buildNextActionCriteria(tree, { searchText, allowScreenshot, exc
     const editable = nodes.map((n, i) => [n, i]).filter(([n]) => n.editable);
     const boxes = editable.length ? editable : nodes.map((n, i) => [n, i]).filter(([n]) => isSearchBox(n));
     for (const [n, i] of boxes.slice(0, 4)) {
-      addNode('type', n, i, `在 ${describeNode(n, i)} 中输入搜索词 "${searchText}"`, { action: 'set_text', id: nodeKey(n, i), text: searchText });
+      addNode('type', n, i, `在 ${describeNode(n, i)} 中输入搜索词 "${searchText}"`, { action: 'set_text', id: nodeKey(n, i), text: searchText, submit: true, useIme: true });
       typeCount++;
     }
     if (!typeCount) {
       criteria.type_focused = `向当前焦点/首个输入框输入搜索词 "${searchText}"`;
-      actions.type_focused = { action: 'set_text', text: searchText };
+      actions.type_focused = { action: 'set_text', text: searchText, submit: true, useIme: true };
     }
   }
 
@@ -1270,14 +1761,17 @@ export function buildNextActionCriteria(tree, { searchText, allowScreenshot, exc
   return { criteria, actions };
 }
 
-function buildContextText(ctx, { goal, searchText, tree, history, hasScreenshot }) {
+function buildContextText(ctx, { goal, searchText, tree, history, hasScreenshot, mediaState }) {
   const nodes = Array.isArray(tree?.nodes) ? tree.nodes : [];
   const lines = [
     '你在操控一台安卓电视（遥控器式 UI，焦点移动 + 点击）。',
     `用户目标: ${goal}`,
   ];
   if (searchText) lines.push(`需要输入的搜索词: ${searchText}`);
-  lines.push(`前台应用包名: ${tree?.packageName || '未知'}`, `界面节点数: ${nodes.length}`);
+  lines.push(`前台应用包名: ${tree?.packageName || '未知'}${tree?.className ? ` (${tree.className})` : ''}`, `界面节点数: ${nodes.length}`);
+  if (tree?.focusedText) lines.push(`当前焦点项: "${String(tree.focusedText).slice(0, 60)}"`);
+  const pbText = summarizePlaybackText(mediaState);
+  if (pbText) lines.push(`实时媒体播放状态: ${pbText}`);
   if (hasScreenshot) lines.push('已附带当前屏幕截图，请结合截图与节点判断。');
   lines.push('提示：若目标未出现在可见节点中，横向列表/行的两侧可能有屏幕外的隐藏项；焦点靠近行首（bounds 左边界很小）时优先尝试 dpad_left / scroll_left，靠近行尾时尝试 dpad_right / scroll_right，再不行才考虑 dpad_up/dpad_down 换行。');
   lines.push('界面节点（id "文字" #viewId 标记 [l,t,r,b]）：');
@@ -1308,9 +1802,9 @@ function resolveChoice(answer, validKeys) {
   return {};
 }
 
-async function askDecision(ctx, creds, { goal, searchText, tree, history, screenshot, exclude }) {
+async function askDecision(ctx, creds, { goal, searchText, tree, history, screenshot, exclude, mediaState }) {
   const { criteria, actions } = buildNextActionCriteria(tree, { searchText, allowScreenshot: !screenshot, exclude });
-  const contextText = buildContextText(ctx, { goal, searchText, tree, history, hasScreenshot: Boolean(screenshot) });
+  const contextText = buildContextText(ctx, { goal, searchText, tree, history, hasScreenshot: Boolean(screenshot), mediaState });
   const input = screenshot
     ? [{ type: 'image', data: screenshot.base64, mime_type: screenshot.mimeType || 'image/jpeg' }, { type: 'text', text: contextText }]
     : contextText;
@@ -1390,10 +1884,15 @@ async function handleNavigate(ctx) {
     const st = await agentGet(ctx, '/status', PROBE_TIMEOUT_MS * 2);
     const fg = st.json?.packageName;
     if (fg !== targetPkg || args.app) {
-      const launched = await openApp(ctx, targetPkg);
+      const launched = await openApp(ctx, targetPkg, undefined, {
+        waitForegroundMs: launchSettleMs > 0 ? Math.max(launchSettleMs, 2000) : 0,
+        settleMs: 350,
+      });
       trace.push({ step: 0, type: 'launch_app', package: targetPkg, ok: launched.ok, message: launched.message });
       if (!launched.ok) return failure('电视导航失败', launched.message, { trace });
-      await ctx.sleep(launchSettleMs);
+      if (launched.data?.foregroundMatched !== true && launchSettleMs > 0) {
+        await ctx.sleep(launchSettleMs);
+      }
     }
   }
 
@@ -1402,6 +1901,7 @@ async function handleNavigate(ctx) {
   const triedByState = new Map(); // fingerprint -> Set<choice> already executed on that screen
   let prevFp;
   let prevNeedsShot = false;
+  let lastMediaState;
   let stepsUsed = 0;
 
   for (let step = 1; step <= maxSteps; step++) {
@@ -1433,11 +1933,11 @@ async function handleNavigate(ctx) {
     try {
       let shot = needShot ? await fetchScreenshot(ctx) : undefined;
       const exclude = triedByState.get(fp);
-      decision = await askDecision(ctx, creds, { goal, searchText, tree, history, screenshot: shot, exclude });
+      decision = await askDecision(ctx, creds, { goal, searchText, tree, history, screenshot: shot, exclude, mediaState: lastMediaState });
       if (decision.choice === 'request_screenshot' && !shot) {
         shot = await fetchScreenshot(ctx);
         entry.requestedScreenshot = true;
-        decision = await askDecision(ctx, creds, { goal, searchText, tree, history, screenshot: shot, exclude });
+        decision = await askDecision(ctx, creds, { goal, searchText, tree, history, screenshot: shot, exclude, mediaState: lastMediaState });
       }
       entry.screenshot = decision.usedScreenshot;
     } catch (err) {
@@ -1453,7 +1953,7 @@ async function handleNavigate(ctx) {
 
     if (decision.goalNoul >= GOAL_REACHED_THRESHOLD || decision.choice === 'done_now') {
       return success('电视导航完成', `目标已达成（第 ${step} 步，前台 ${tree.packageName || '未知'}）：${goal}`, {
-        goalReached: true, steps: step, packageName: tree.packageName, trace,
+        goalReached: true, steps: step, packageName: tree.packageName, ...(lastMediaState ? { mediaState: lastMediaState } : {}), trace,
       });
     }
     if (!decision.choice) {
@@ -1480,15 +1980,28 @@ async function handleNavigate(ctx) {
     if (!triedByState.has(fp)) triedByState.set(fp, new Set());
     triedByState.get(fp).add(decision.choice);
 
-    const body = decision.actions[decision.choice];
-    const act = await agentAct(ctx, body);
+    const baseBody = decision.actions[decision.choice];
+    const body = settleMs > 0
+      ? { ...baseBody, waitChangeMs: Math.max(settleMs, 900), settleMs: Math.min(300, settleMs) }
+      : baseBody;
+    const act = await agentAct(ctx, body, Math.max(AGENT_TIMEOUT_MS, (body.waitChangeMs ?? 0) + 4000));
     entry.action = body;
     entry.actOk = act.ok;
     entry.actDetail = act.detail;
+    if (act.json && (act.json.playbackState !== undefined || act.json.audioActive !== undefined)) {
+      lastMediaState = {
+        playbackState: act.json.playbackState,
+        isPlaying: act.json.isPlaying,
+        audioActive: act.json.audioActive,
+        mediaTitle: act.json.mediaTitle,
+      };
+    }
     history.push({ step, choice: decision.choice, unchanged: false });
     if (decision.confidence !== undefined && decision.confidence < LOW_CONFIDENCE) prevNeedsShot = true;
     prevFp = fp;
-    await ctx.sleep(settleMs);
+    if (act.json?.changed === undefined && settleMs > 0) {
+      await ctx.sleep(settleMs);
+    }
   }
 
   return failure('电视导航未完成', `已执行 ${stepsUsed} 步仍未确认达成目标：${goal}`, {
@@ -1521,6 +2034,9 @@ export async function executeTvAgentAction(action = 'status', args = {}, deps = 
     case 'status': return handleStatus(ctx);
     case 'power': return handlePower(ctx);
     case 'volume': return handleVolume(ctx);
+    case 'media': return handleMedia(ctx);
+    case 'key': return handleKey(ctx);
+    case 'sequence': return handleSequence(ctx);
     case 'cast': return handleCast(ctx);
     case 'open_app': return handleOpenApp(ctx);
     case 'tree': return handleTree(ctx);

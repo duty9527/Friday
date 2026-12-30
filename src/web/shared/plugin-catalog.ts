@@ -338,13 +338,13 @@ export const PLUGIN_PRESENTATION: Record<string, PluginPresentationMeta> = {
   'tv-agent': {
     shortTitle: '智能电视 Agent',
     domain: '智能家居',
-    summary: '局域网精确控制红米/小米电视：幂等开关机、精确音量、DLNA 投屏、应用启动与多步视觉导航。',
+    summary: '电视在线主力控制：本机 AudioManager 精确音量、MediaSession 播放态感知与播控、事件驱动按键序列、IME 文字输入、应用启动与多步视觉导航。',
     quickCheckArgs: {},
   },
   'tv-ir': {
     shortTitle: '电视红外遥控',
     domain: '智能家居',
-    summary: '通过小爱音箱内置红外毫秒级操控电视方向、音量、电源与组合按键序列，支持物理遥控学习。',
+    summary: '语音遥控快通（在线优先走 :8989 本机注入）与小爱音箱红外物理兜底（开关机/菜单/信号源及红外学习）。',
     quickCheckArgs: {},
   },
   'system-pulse': {

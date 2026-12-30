@@ -14,6 +14,11 @@ const ASSISTANT_WAKE_PREFIX_RE = /^(?:(?:小爱同学|小爱|(?:(?:你好|您好
 const PRESET_CAPABLE_KEYS = new Set([
   'power', 'power_alt', 'menu', 'up', 'down', 'back', 'home', 'left', 'right', 'ok', 'vol_up', 'vol_down',
 ]);
+const AGENT_FASTPATH_KEYS = new Set([
+  'up', 'down', 'left', 'right', 'ok', 'back', 'home', 'vol_up', 'vol_down', 'mute', 'unmute',
+]);
+const TV_VOLUME_LEVEL_RE = /^(?:(?:帮我|请|麻烦|现在)?(?:把)?(?:红米|小米)?电视(?:机)?(?:的)?(?:音量|声音)(?:调到|设到|设为|调为|调至|设置为|改到|改为)|(?:调到|设到|设为)(?:红米|小米)?电视(?:机)?(?:的)?(?:音量|声音))\s*(\d{1,3})\s*(?:%|百分比|格|档)?(?:吧|一下|咯|了)?$/;
+const TV_MEDIA_RE = /^(?:(?:帮我|请|麻烦)?(?:把)?(?:红米|小米)?电视(?:机)?(?:的)?(?:视频|剧|电影)?)?(继续播放|恢复播放|下一集|上一集)(?:吧|一下|咯|了)?$/;
 
 const CHINESE_NUMERALS = new Map([
   ['一', 1],
@@ -462,18 +467,61 @@ async function tryTvAgentPower(state, context) {
   }
 }
 
-async function tryTvAgentMute(muteFlag, context) {
-  if (typeof context?.callPlugin !== 'function') {
+export function parseTvVolumeLevelPhrase(text) {
+  const cleaned = stripWakeAndPunct(text);
+  if (!cleaned) return null;
+  const m = cleaned.match(TV_VOLUME_LEVEL_RE);
+  if (!m) return null;
+  const level = Number.parseInt(m[1], 10);
+  if (!Number.isFinite(level) || level < 0 || level > 100) return null;
+  return { level };
+}
+
+export function parseTvMediaPhrase(text, { inRemoteMode = false } = {}) {
+  const cleaned = stripWakeAndPunct(text);
+  if (!cleaned) return null;
+  const hasTvContext = /电视/.test(cleaned);
+  if (!inRemoteMode && !hasTvContext) return null;
+  const m = cleaned.match(TV_MEDIA_RE);
+  if (!m) return null;
+  const token = m[1];
+  if (token === '继续播放' || token === '恢复播放') return { op: 'play', label: '继续播放' };
+  if (token === '下一集') return { op: 'next', label: '下一集' };
+  if (token === '上一集') return { op: 'previous', label: '上一集' };
+  return null;
+}
+
+async function tryTvAgentKeySteps(steps, context, { inRemoteMode = false } = {}) {
+  if (typeof context?.callPlugin !== 'function' || !Array.isArray(steps) || steps.length === 0) {
     return { used: false, reason: 'tv-agent callPlugin unavailable' };
   }
+  if (!steps.every(s => AGENT_FASTPATH_KEYS.has(s.key))) {
+    return { used: false, reason: 'contains ir-only key' };
+  }
   try {
-    const res = await context.callPlugin('tv-agent', 'volume', { mute: muteFlag });
+    let res;
+    if (steps.length === 1 && (steps[0].key === 'mute' || steps[0].key === 'unmute')) {
+      res = await context.callPlugin('tv-agent', 'volume', { mute: steps[0].key === 'mute' });
+    } else if (steps.length === 1) {
+      res = await context.callPlugin('tv-agent', 'key', {
+        key: steps[0].key,
+        count: steps[0].count,
+        waitChangeMs: 0,
+        fallbackIr: false,
+      });
+    } else {
+      res = await context.callPlugin('tv-agent', 'sequence', {
+        keys: steps.map(s => ({ key: s.key, count: s.count })),
+        waitChangeMs: inRemoteMode ? 450 : 900,
+        fallbackIr: false,
+      });
+    }
     if (res && res.ok !== false) {
       return { used: true, result: res };
     }
     return {
       used: false,
-      reason: res?.message || 'tv-agent volume(mute) returned ok=false',
+      reason: res?.message || 'tv-agent key/sequence returned ok=false',
     };
   } catch (err) {
     return { used: false, reason: errMsg(err) };
@@ -554,48 +602,57 @@ export async function handleTvIrVoiceFastpath(request, context = {}, actionExecu
   if (entryCheck.matched) {
     let initialSpeech = '';
     let initialIrResult = null;
-    if (entryCheck.initialSteps.length > 0 && typeof actionExecutor === 'function') {
-      const expanded = [];
-      for (const step of entryCheck.initialSteps) {
-        const execKey = step.key === 'unmute' ? 'mute' : step.key;
-        if (!isKeySupported(execKey, learnedKeys)) {
-          return {
-            handled: true,
-            action: 'tv_remote_enter',
-            ok: false,
-            speech: `按键「${step.label}」暂未学习红外码，请先用 learn 学习 ${execKey} 按键。`,
-            followUp: true,
-            followUpWaitMs: TV_REMOTE_FOLLOW_UP_WAIT_MS,
-            sessionState: buildRemoteSessionState(),
-          };
-        }
-        for (let i = 0; i < step.count; i++) expanded.push({ key: execKey });
-      }
-      const baseArgs = safeContext.sshTarget ? { sshTarget: safeContext.sshTarget } : {};
-      try {
-        const execRes = expanded.length === 1
-          ? await actionExecutor('press', { ...baseArgs, key: expanded[0].key }, safeContext)
-          : await actionExecutor('sequence', { ...baseArgs, keys: expanded }, safeContext);
-        initialIrResult = execRes?.data ?? null;
-        if (execRes && execRes.ok === false) {
-          return {
-            handled: true,
-            action: 'tv_remote_enter',
-            ok: false,
-            speech: execRes.message || '已进入电视遥控模式，但执行初始按键失败。',
-            followUp: true,
-            followUpWaitMs: TV_REMOTE_FOLLOW_UP_WAIT_MS,
-            sessionState: buildRemoteSessionState(),
-            data: {
-              enteredRemoteMode: true,
-              steps: entryCheck.initialSteps,
-              irResult: initialIrResult,
-            },
-          };
-        }
+    let initialBackend = 'tv-ir';
+    if (entryCheck.initialSteps.length > 0) {
+      const agentInit = await tryTvAgentKeySteps(entryCheck.initialSteps, safeContext, { inRemoteMode: true });
+      if (agentInit.used) {
+        initialBackend = 'tv-agent';
+        initialIrResult = agentInit.result?.data ?? null;
         initialSpeech = `已进入电视遥控模式，并已按${formatStepsSpeech(entryCheck.initialSteps)}。`;
-      } catch (err) {
-        initialSpeech = `已进入电视遥控模式，但执行初始按键失败：${errMsg(err)}`;
+      } else if (typeof actionExecutor === 'function') {
+        const expanded = [];
+        for (const step of entryCheck.initialSteps) {
+          const execKey = step.key === 'unmute' ? 'mute' : step.key;
+          if (!isKeySupported(execKey, learnedKeys)) {
+            return {
+              handled: true,
+              action: 'tv_remote_enter',
+              ok: false,
+              speech: `按键「${step.label}」暂未学习红外码，请先用 learn 学习 ${execKey} 按键。`,
+              followUp: true,
+              followUpWaitMs: TV_REMOTE_FOLLOW_UP_WAIT_MS,
+              sessionState: buildRemoteSessionState(),
+            };
+          }
+          for (let i = 0; i < step.count; i++) expanded.push({ key: execKey });
+        }
+        const baseArgs = safeContext.sshTarget ? { sshTarget: safeContext.sshTarget } : {};
+        try {
+          const execRes = expanded.length === 1
+            ? await actionExecutor('press', { ...baseArgs, key: expanded[0].key }, safeContext)
+            : await actionExecutor('sequence', { ...baseArgs, keys: expanded }, safeContext);
+          initialIrResult = execRes?.data ?? null;
+          if (execRes && execRes.ok === false) {
+            return {
+              handled: true,
+              action: 'tv_remote_enter',
+              ok: false,
+              speech: execRes.message || '已进入电视遥控模式，但执行初始按键失败。',
+              followUp: true,
+              followUpWaitMs: TV_REMOTE_FOLLOW_UP_WAIT_MS,
+              sessionState: buildRemoteSessionState(),
+              data: {
+                enteredRemoteMode: true,
+                backend: 'tv-ir',
+                steps: entryCheck.initialSteps,
+                irResult: initialIrResult,
+              },
+            };
+          }
+          initialSpeech = `已进入电视遥控模式，并已按${formatStepsSpeech(entryCheck.initialSteps)}。`;
+        } catch (err) {
+          initialSpeech = `已进入电视遥控模式，但执行初始按键失败：${errMsg(err)}`;
+        }
       }
     }
     return {
@@ -607,7 +664,7 @@ export async function handleTvIrVoiceFastpath(request, context = {}, actionExecu
       sessionState: buildRemoteSessionState(),
       data: {
         enteredRemoteMode: true,
-        ...(entryCheck.initialSteps.length > 0 ? { steps: entryCheck.initialSteps, irResult: initialIrResult } : {}),
+        ...(entryCheck.initialSteps.length > 0 ? { backend: initialBackend, steps: entryCheck.initialSteps, irResult: initialIrResult } : {}),
       },
     };
   }
@@ -686,7 +743,75 @@ export async function handleTvIrVoiceFastpath(request, context = {}, actionExecu
     }
   }
 
-  // 5. Parse key / sequence commands (with learned keys and in-mode homophone recovery).
+  // 4b. Direct numeric TV volume ("把电视音量调到15"): route directly to tv-agent AudioManager volume.
+  const volumeLevelIntent = parseTvVolumeLevelPhrase(cleaned);
+  if (volumeLevelIntent && typeof safeContext?.callPlugin === 'function') {
+    const keepInMode = inRemoteMode
+      ? {
+          followUp: true,
+          followUpWaitMs: TV_REMOTE_FOLLOW_UP_WAIT_MS,
+          sessionState: buildRemoteSessionState(),
+        }
+      : { followUp: false };
+    try {
+      const volRes = await safeContext.callPlugin('tv-agent', 'volume', { level: volumeLevelIntent.level });
+      if (volRes && volRes.ok !== false) {
+        return {
+          handled: true,
+          action: 'tv_remote_volume',
+          ok: true,
+          speech: inRemoteMode ? '' : (volRes.message || `已将电视音量调到 ${volumeLevelIntent.level}。`),
+          ...keepInMode,
+          data: {
+            backend: 'tv-agent',
+            level: volumeLevelIntent.level,
+            tvAgentResult: volRes.data ?? null,
+            suppressSpeech: inRemoteMode,
+            recordTurn: !inRemoteMode,
+            extendTtl: true,
+          },
+        };
+      }
+    } catch {
+      // Fall through to Router / IR if tv-agent fails.
+    }
+  }
+
+  // 4c. Direct media transport phrases ("电视继续播放" / in-mode "下一集"): route to tv-agent media.
+  const mediaIntent = parseTvMediaPhrase(cleaned, { inRemoteMode });
+  if (mediaIntent && typeof safeContext?.callPlugin === 'function') {
+    const keepInMode = inRemoteMode
+      ? {
+          followUp: true,
+          followUpWaitMs: TV_REMOTE_FOLLOW_UP_WAIT_MS,
+          sessionState: buildRemoteSessionState(),
+        }
+      : { followUp: false };
+    try {
+      const mediaRes = await safeContext.callPlugin('tv-agent', 'media', { op: mediaIntent.op });
+      if (mediaRes && mediaRes.ok !== false) {
+        return {
+          handled: true,
+          action: 'tv_remote_media',
+          ok: true,
+          speech: inRemoteMode ? '' : (mediaRes.message || `已执行${mediaIntent.label}。`),
+          ...keepInMode,
+          data: {
+            backend: 'tv-agent',
+            op: mediaIntent.op,
+            tvAgentResult: mediaRes.data ?? null,
+            suppressSpeech: inRemoteMode,
+            recordTurn: !inRemoteMode,
+            extendTtl: true,
+          },
+        };
+      }
+    } catch {
+      // Fall through if media control fails.
+    }
+  }
+
+  // 5. Parse key / sequence commands (prefer :8989 tv-agent native injection, fallback cleanly to LX06 IR).
   const parsed = parseTvRemoteStepsPhrase(cleaned, learnedKeys, {
     allowFuzzyHomophones: inRemoteMode,
   });
@@ -699,29 +824,37 @@ export async function handleTvIrVoiceFastpath(request, context = {}, actionExecu
         }
       : { followUp: false };
 
-    // Handle single unlearned mute/unmute cleanly via tv-agent fallback or friendly hint.
+    // Prefer native :8989 injection for all agent-capable keys (arrows, ok, back, home, volume, mute).
+    const agentAttempt = await tryTvAgentKeySteps(parsed.steps, safeContext, { inRemoteMode });
+    if (agentAttempt.used) {
+      const singleMute = parsed.steps.length === 1 && (parsed.steps[0].key === 'mute' || parsed.steps[0].key === 'unmute');
+      const speech = inRemoteMode
+        ? ''
+        : singleMute
+          ? (parsed.steps[0].key === 'unmute' ? '已取消电视静音。' : '电视已静音。')
+          : `已按${formatStepsSpeech(parsed.steps)}。`;
+      return {
+        handled: true,
+        action: 'tv_remote_key',
+        ok: true,
+        speech,
+        ...keepInMode,
+        data: {
+          backend: 'tv-agent',
+          steps: parsed.steps,
+          tvAgentResult: agentAttempt.result?.data ?? null,
+          suppressSpeech: inRemoteMode,
+          recordTurn: !inRemoteMode,
+          extendTtl: true,
+        },
+      };
+    }
+
+    // Handle single unlearned mute/unmute cleanly when tv-agent was unavailable.
     if (parsed.steps.length === 1 && (parsed.steps[0].key === 'mute' || parsed.steps[0].key === 'unmute')) {
       const step = parsed.steps[0];
       const hasLearnedMute = isKeySupported('mute', learnedKeys);
       if (!hasLearnedMute) {
-        const isUnmute = step.key === 'unmute';
-        const muteAgent = await tryTvAgentMute(!isUnmute, safeContext);
-        if (muteAgent.used) {
-          return {
-            handled: true,
-            action: 'tv_remote_key',
-            ok: true,
-            speech: inRemoteMode ? '' : (isUnmute ? '已取消电视静音。' : '电视已静音。'),
-            ...keepInMode,
-            data: {
-              backend: 'tv-agent',
-              steps: parsed.steps,
-              suppressSpeech: inRemoteMode,
-              recordTurn: !inRemoteMode,
-              extendTtl: true,
-            },
-          };
-        }
         return {
           handled: true,
           action: 'tv_remote_key',
@@ -775,6 +908,7 @@ export async function handleTvIrVoiceFastpath(request, context = {}, actionExecu
         ...keepInMode,
         data: {
           backend: 'tv-ir',
+          ...(agentAttempt.reason ? { fallbackReason: agentAttempt.reason } : {}),
           steps: parsed.steps,
           irResult: execResult?.data ?? null,
           suppressSpeech: inRemoteMode && stepOk,

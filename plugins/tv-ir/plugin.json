@@ -5,7 +5,7 @@
   "entry": "index.mjs",
   "runtime": "in-process",
   "voiceFastpath": true,
-  "promptHint": "通过小爱音箱红外遥控电视按键（方向/确认/返回/主页/菜单/音量/电源/信号源/学习），支持直接语音指令和连续电视遥控模式；开关电视会优先调用 tv-agent 并以红外作兜底。",
+  "promptHint": "小爱音箱红外电视遥控与语音遥控快通：语音单键/连续遥控模式默认优先经 tv-agent (:8989) 本机注入，仅物理开机/关机、menu/source/已学习红外键或 tv-agent 离线时走 LX06 红外兜底。日常在线操作（音量、播控、应用启动、带界面等待的组合键与导航）请直接优先调用 tv-agent。",
   "actions": ["status", "keys", "press", "sequence", "learn", "config"],
   "actionSpecs": [
     {

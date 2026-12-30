@@ -10,6 +10,9 @@ import {
   isOpenOnlyGoal,
   executeTvAgentAction,
   formatRelTime,
+  normalizeTvKey,
+  parseKeySequence,
+  parsePositionMs,
   resolveDecisionEndpoint,
   runAction,
   stateFingerprint,
@@ -53,9 +56,12 @@ function soapResponse(action: string, inner = '') {
   );
 }
 
-/** In-memory fake of the TV (:8989 agent + :49152 DLNA) and the Decision API. */
+/** In-memory fake of the TV (:8989 agent v2 + :49152 DLNA) and the Decision API. */
 function createMockTv(opts: Partial<{
-  agentUp: boolean; dlnaUp: boolean; awake: boolean; volume: number; muted: boolean;
+  agentUp: boolean; dlnaUp: boolean; awake: boolean; volume: number; maxVolume: number; muted: boolean;
+  agentVersion: string; agentV1: boolean;
+  playbackState: string; isPlaying: boolean; audioActive: boolean; mediaTitle: string; positionMs: number; durationMs: number;
+  focusedText: string;
   pkg: string; apps: Array<{ package: string; label: string }>;
   trees: Node[][]; decisions: DecisionPlan[]; soapFail: boolean; decisionStatus: number;
 }> = {}) {
@@ -64,7 +70,17 @@ function createMockTv(opts: Partial<{
     dlnaUp: opts.dlnaUp ?? true,
     awake: opts.awake ?? true,
     volume: opts.volume ?? 20,
+    maxVolume: opts.maxVolume ?? 100,
     muted: opts.muted ?? false,
+    agentVersion: opts.agentVersion ?? (opts.agentV1 ? '1.0.0' : '2.0.0'),
+    agentV1: opts.agentV1 ?? false,
+    playbackState: opts.playbackState ?? 'none',
+    isPlaying: opts.isPlaying ?? false,
+    audioActive: opts.audioActive ?? false,
+    mediaTitle: opts.mediaTitle ?? '',
+    positionMs: opts.positionMs ?? 0,
+    durationMs: opts.durationMs ?? 0,
+    focusedText: opts.focusedText ?? '',
     pkg: opts.pkg ?? 'com.example.launcher',
     apps: opts.apps ?? [
       { package: 'com.bili.tv.bili_tv_app', label: '哔哩哔哩' },
@@ -97,23 +113,95 @@ function createMockTv(opts: Partial<{
     if (url.startsWith(AGENT)) {
       if (!tv.agentUp) throw new Error('connect ECONNREFUSED');
       const path = url.slice(AGENT.length);
+      const pct = tv.maxVolume > 0 ? Math.round((tv.volume * 100) / tv.maxVolume) : 0;
       if (path === '/status') {
+        if (tv.agentV1) {
+          return json({
+            ok: true, version: '1.0.0', awake: tv.awake, a11yBound: true, guardedLauncherEnabled: true,
+            packageName: tv.pkg, className: 'Main', volume: tv.volume, maxVolume: tv.maxVolume, apps: tv.apps,
+          });
+        }
         return json({
-          ok: true, version: '1.0.0', awake: tv.awake, a11yBound: true, guardedLauncherEnabled: true,
-          packageName: tv.pkg, className: 'Main', volume: 7, maxVolume: 15, apps: tv.apps,
+          ok: true, version: tv.agentVersion, awake: tv.awake, a11yBound: true, guardedLauncherEnabled: true,
+          imeBridgeReady: true, packageName: tv.pkg, className: 'Main', focusedText: tv.focusedText, uiVersion: 12,
+          volume: tv.volume, maxVolume: tv.maxVolume, volumePercent: pct, muted: tv.muted,
+          audioActive: tv.audioActive, playbackState: tv.playbackState, isPlaying: tv.isPlaying,
+          mediaTitle: tv.mediaTitle, ...(tv.positionMs > 0 ? { positionMs: tv.positionMs } : {}),
+          ...(tv.durationMs > 0 ? { durationMs: tv.durationMs } : {}),
+          apps: tv.apps,
+        });
+      }
+      if (path === '/media') {
+        if (tv.agentV1) return json({ ok: false, error: 'Not found: GET /media' }, 404);
+        return json({
+          ok: true, version: tv.agentVersion, awake: tv.awake, a11yBound: true,
+          packageName: tv.pkg, className: 'Main', focusedText: tv.focusedText, uiVersion: 12,
+          volume: tv.volume, maxVolume: tv.maxVolume, volumePercent: pct, muted: tv.muted,
+          audioActive: tv.audioActive, playbackState: tv.playbackState, isPlaying: tv.isPlaying,
+          mediaTitle: tv.mediaTitle, ...(tv.positionMs > 0 ? { positionMs: tv.positionMs } : {}),
+          ...(tv.durationMs > 0 ? { durationMs: tv.durationMs } : {}),
         });
       }
       if (path.startsWith('/tree')) {
         const nodes = tv.trees[Math.min(tv.treeIdx, tv.trees.length - 1)] ?? [];
         tv.treeIdx++;
-        return json({ ok: true, awake: tv.awake, a11yBound: true, packageName: tv.pkg, windowCount: 1, nodes });
+        return json({
+          ok: true, awake: tv.awake, a11yBound: true, packageName: tv.pkg, className: 'Main',
+          focusedText: tv.focusedText, uiVersion: 12 + tv.treeIdx, windowCount: 1, nodes,
+        });
       }
       if (path.startsWith('/screenshot')) {
         return json({ ok: true, mimeType: 'image/jpeg', width: 960, height: 540, base64: Buffer.from('JPEGDATA').toString('base64') });
       }
       if (path === '/act') {
         tv.onAct?.(call.body);
-        return json({ ok: true, action: call.body?.action, detail: 'done' });
+        const act = call.body?.action;
+        if (tv.agentV1 && (act === 'set_volume' || act === 'media' || act === 'key' || act === 'sequence')) {
+          return json({ ok: false, action: act, detail: `Unsupported action: ${act}` });
+        }
+        if (act === 'set_volume') {
+          const before = tv.volume;
+          if (call.body.mute !== undefined) tv.muted = Boolean(call.body.mute);
+          if (call.body.percent !== undefined) {
+            tv.volume = Math.max(0, Math.min(tv.maxVolume, Math.round((call.body.percent * tv.maxVolume) / 100)));
+          } else if (call.body.level !== undefined) {
+            tv.volume = Math.max(0, Math.min(tv.maxVolume, Math.round(call.body.level)));
+          } else if (call.body.delta !== undefined) {
+            tv.volume = Math.max(0, Math.min(tv.maxVolume, before + Math.round(call.body.delta)));
+          }
+          const newPct = tv.maxVolume > 0 ? Math.round((tv.volume * 100) / tv.maxVolume) : 0;
+          return json({
+            ok: true, action: 'set_volume', via: 'audio_manager',
+            before, volume: tv.volume, maxVolume: tv.maxVolume, volumePercent: newPct, muted: tv.muted,
+          });
+        }
+        if (act === 'media') {
+          const op = call.body.op;
+          if (op === 'play' || op === 'resume') { tv.playbackState = 'playing'; tv.isPlaying = true; tv.audioActive = true; }
+          if (op === 'pause') { tv.playbackState = 'paused'; tv.isPlaying = false; tv.audioActive = false; }
+          if (op === 'stop') { tv.playbackState = 'stopped'; tv.isPlaying = false; tv.audioActive = false; }
+          if (op === 'seek' && typeof call.body.positionMs === 'number') { tv.positionMs = call.body.positionMs; }
+          return json({
+            ok: true, action: 'media', op, via: 'media_session:test',
+            playbackState: tv.playbackState, isPlaying: tv.isPlaying, audioActive: tv.audioActive,
+            mediaTitle: tv.mediaTitle, positionMs: tv.positionMs, durationMs: tv.durationMs,
+          });
+        }
+        if (act === 'key' || act === 'sequence') {
+          return json({
+            ok: true, action: act, via: 'agent_native', changed: true, elapsedMs: 42,
+            packageName: tv.pkg, focusedText: tv.focusedText || '历史记录',
+            playbackState: tv.playbackState, isPlaying: tv.isPlaying, audioActive: tv.audioActive,
+            ...(act === 'sequence' ? { stepCount: (call.body.keys ?? []).reduce((s: number, k: any) => s + (k.count ?? 1), 0) } : {}),
+          });
+        }
+        if (act === 'launch_app') {
+          return json({
+            ok: true, action: 'launch_app', detail: `launched:${call.body.package}`,
+            ...(call.body.waitForegroundMs ? { foregroundMatched: false } : {}),
+          });
+        }
+        return json({ ok: true, action: act, detail: 'done' });
       }
       return json({ ok: false }, 404);
     }
@@ -187,8 +275,11 @@ async function withTmp<T>(fn: (dir: string) => Promise<T>) {
 // status
 // ---------------------------------------------------------------------------
 
-test('tv-agent status reports online power state, foreground app, a11yBound, exact DLNA volume and apps', async () => {
-  const m = createMockTv({ volume: 33, muted: true, pkg: 'com.bili.tv.bili_tv_app' });
+test('tv-agent status reports online power state, foreground app, a11yBound, native AudioManager volume/playback and apps', async () => {
+  const m = createMockTv({
+    volume: 33, muted: true, pkg: 'com.bili.tv.bili_tv_app',
+    playbackState: 'playing', isPlaying: true, audioActive: true, mediaTitle: '神雕侠侣', focusedText: '历史记录',
+  });
   const r = await executeTvAgentAction('status', {}, m.deps);
   assert.equal(r.ok, true);
   assert.equal(r.data.powerState, 'online');
@@ -196,11 +287,17 @@ test('tv-agent status reports online power state, foreground app, a11yBound, exa
   assert.equal(r.data.appName, '哔哩哔哩');
   assert.equal(r.data.a11yBound, true);
   assert.equal(r.data.volume, 33);
-  assert.equal(r.data.volumeSource, 'dlna');
+  assert.equal(r.data.volumeSource, 'agent');
   assert.equal(r.data.muted, true);
+  assert.equal(r.data.playbackState, 'playing');
+  assert.equal(r.data.isPlaying, true);
+  assert.equal(r.data.mediaTitle, '神雕侠侣');
+  assert.equal(r.data.focusedText, '历史记录');
   assert.equal(r.data.friendlyName, '客厅电视');
   assert.equal(r.data.apps.length, 3);
+  assert.equal(m.soapActions().length, 0);
   assert.match(r.message, /电视在线/);
+  assert.match(r.message, /正在播放《神雕侠侣》/);
 });
 
 test('tv-agent status reports standby_or_off when both :8989 and :49152 are unreachable', async () => {
@@ -211,12 +308,13 @@ test('tv-agent status reports standby_or_off when both :8989 and :49152 are unre
   assert.equal(r.data.volume, undefined);
 });
 
-test('tv-agent status falls back to agent volume when DLNA is down', async () => {
-  const m = createMockTv({ dlnaUp: false });
+test('tv-agent status falls back to DLNA volume when :8989 Agent is down', async () => {
+  const m = createMockTv({ agentUp: false, volume: 27, muted: true });
   const r = await executeTvAgentAction('status', {}, m.deps);
   assert.equal(r.data.powerState, 'online');
-  assert.equal(r.data.volume, 7);
-  assert.equal(r.data.volumeSource, 'agent');
+  assert.equal(r.data.volume, 27);
+  assert.equal(r.data.volumeSource, 'dlna');
+  assert.equal(r.data.muted, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -297,90 +395,80 @@ test('tv-agent power on with agent alive but screen asleep tries wake before IR'
 });
 
 // ---------------------------------------------------------------------------
-// volume
+// volume (v2 AudioManager first, IR fallback, explicit via='dlna')
 // ---------------------------------------------------------------------------
 
-test('tv-agent volume reads exact volume via SOAP GetVolume', async () => {
-  const m = createMockTv({ volume: 42 });
+test('tv-agent volume reads exact volume via native :8989 AudioManager by default', async () => {
+  const m = createMockTv({ volume: 42, muted: false });
   const r = await executeTvAgentAction('volume', {}, m.deps);
   assert.equal(r.ok, true);
   assert.equal(r.data.volume, 42);
-  assert.equal(r.data.via, 'dlna');
-  const get = m.tv.calls.find(c => c.soap?.includes('GetVolume'))!;
-  assert.equal(get.url, `${DLNA}/smartshare/render/_urn:schemas-upnp-org:service:RenderingControl_control`);
-  assert.equal(get.headers?.SOAPACTION, '"urn:schemas-upnp-org:service:RenderingControl:1#GetVolume"');
-  assert.match(get.soap!, /<InstanceID>0<\/InstanceID><Channel>Master<\/Channel>/);
+  assert.equal(r.data.via, 'agent');
+  assert.equal(m.soapActions().length, 0);
   assert.equal(m.irCalls.length, 0);
 });
 
-test('tv-agent volume level sets SetVolume with clamping', async () => {
-  const m = createMockTv({ volume: 20 });
+test('tv-agent volume level/delta/mute use native :8989 set_volume with clamping (no DLNA SetVolume)', async () => {
+  const m = createMockTv({ volume: 20, maxVolume: 100 });
   const r = await executeTvAgentAction('volume', { level: 35 }, m.deps);
+  assert.equal(r.ok, true);
+  assert.equal(r.data.via, 'agent');
+  assert.equal(r.data.before, 20);
   assert.equal(r.data.volume, 35);
   assert.equal(m.tv.volume, 35);
-  const set = m.tv.calls.find(c => c.soap?.includes('<u:SetVolume'))!;
-  assert.match(set.soap!, /<DesiredVolume>35<\/DesiredVolume>/);
+  assert.equal(m.soapActions().length, 0);
 
   await executeTvAgentAction('volume', { level: 250 }, m.deps);
   assert.equal(m.tv.volume, 100);
   await executeTvAgentAction('volume', { level: -9 }, m.deps);
   assert.equal(m.tv.volume, 0);
-});
 
-test('tv-agent volume delta reads GetVolume first then SetVolume(cur + delta), clamped', async () => {
-  const m = createMockTv({ volume: 20 });
-  const r = await executeTvAgentAction('volume', { delta: 8 }, m.deps);
-  assert.equal(r.data.before, 20);
-  assert.equal(r.data.volume, 28);
-  assert.deepEqual(m.soapActions().slice(0, 2), ['GetVolume', 'SetVolume']);
+  const up = await executeTvAgentAction('volume', { delta: 8 }, m.deps);
+  assert.equal(up.data.before, 0);
+  assert.equal(up.data.volume, 8);
 
-  const down = await executeTvAgentAction('volume', { delta: -50 }, m.deps);
-  assert.equal(down.data.volume, 0);
-  m.tv.volume = 95;
-  const up = await executeTvAgentAction('volume', { delta: 30 }, m.deps);
-  assert.equal(up.data.volume, 100);
-});
-
-test('tv-agent volume mute toggles via SetMute', async () => {
-  const m = createMockTv();
-  const r = await executeTvAgentAction('volume', { mute: true }, m.deps);
-  assert.equal(r.ok, true);
+  const muted = await executeTvAgentAction('volume', { mute: true }, m.deps);
+  assert.equal(muted.ok, true);
   assert.equal(m.tv.muted, true);
-  assert.equal(r.data.muted, true);
-  const set = m.tv.calls.find(c => c.soap?.includes('<u:SetMute'))!;
-  assert.match(set.soap!, /<DesiredMute>1<\/DesiredMute>/);
+  assert.equal(muted.data.muted, true);
   await executeTvAgentAction('volume', { mute: false }, m.deps);
   assert.equal(m.tv.muted, false);
 });
 
-test('tv-agent volume falls back to tv-ir vol_up/vol_down only when DLNA fails', async () => {
-  const m = createMockTv({ dlnaUp: false });
+test('tv-agent volume supports explicit via=dlna SOAP RenderingControl path', async () => {
+  const m = createMockTv({ volume: 20 });
+  const r = await executeTvAgentAction('volume', { delta: 8, via: 'dlna' }, m.deps);
+  assert.equal(r.ok, true);
+  assert.equal(r.data.via, 'dlna');
+  assert.equal(r.data.before, 20);
+  assert.equal(r.data.volume, 28);
+  assert.deepEqual(m.soapActions().slice(0, 2), ['GetVolume', 'SetVolume']);
+});
+
+test('tv-agent volume falls back cleanly to tv-ir when :8989 is offline or v1 APK lacks set_volume', async () => {
+  const m = createMockTv({ agentUp: false, dlnaUp: false });
   const up = await executeTvAgentAction('volume', { delta: 3 }, m.deps);
   assert.equal(up.ok, true);
   assert.equal(up.data.via, 'ir');
   assert.deepEqual(m.irCalls, [{ action: 'press', args: { key: 'vol_up', count: 3 } }]);
 
-  const soapFail = createMockTv({ soapFail: true });
-  const down = await executeTvAgentAction('volume', { delta: -2 }, soapFail.deps);
-  assert.deepEqual(soapFail.irCalls, [{ action: 'press', args: { key: 'vol_down', count: 2 } }]);
-  assert.equal(down.data.via, 'ir');
+  // v1 APK lacks set_volume -> reads current volume from /status (7/15) and steps IR
+  const v1 = createMockTv({ agentV1: true, volume: 7, maxVolume: 15, dlnaUp: false });
+  await executeTvAgentAction('volume', { level: 67 }, v1.deps);
+  assert.deepEqual(v1.irCalls, [{ action: 'press', args: { key: 'vol_up', count: 3 } }]);
 
-  // level fallback converts DLNA 0-100 percentage against maxVolume (15): 67% -> 10 steps (10 - 7 = +3)
-  const lvl = createMockTv({ dlnaUp: false });
-  await executeTvAgentAction('volume', { level: 67 }, lvl.deps);
-  assert.deepEqual(lvl.irCalls, [{ action: 'press', args: { key: 'vol_up', count: 3 } }]);
-
-  // 20% of 15 = 3 steps -> 3 - 7 = -4 (vol_down x4), and simultaneous mute is explicitly flagged as unapplied
-  const lvlDown = createMockTv({ dlnaUp: false });
-  const downRes = await executeTvAgentAction('volume', { level: 20, mute: true }, lvlDown.deps);
+  const v1Down = createMockTv({ agentV1: true, volume: 7, maxVolume: 15, dlnaUp: false });
+  const downRes = await executeTvAgentAction('volume', { level: 20, mute: true }, v1Down.deps);
   assert.equal(downRes.ok, true);
-  assert.deepEqual(lvlDown.irCalls, [{ action: 'press', args: { key: 'vol_down', count: 4 } }]);
+  assert.deepEqual(v1Down.irCalls, [{ action: 'press', args: { key: 'vol_down', count: 4 } }]);
   assert.equal(downRes.data.muteIgnored, true);
   assert.match(downRes.message, /静音/);
 
-  const none = createMockTv({ dlnaUp: false });
-  await executeTvAgentAction('volume', {}, none.deps);
-  assert.equal(none.irCalls.length, 0);
+  // mute-only fallback tries DLNA SetMute when :8989 fails
+  const muteDlna = createMockTv({ agentV1: true, dlnaUp: true });
+  const mRes = await executeTvAgentAction('volume', { mute: true }, muteDlna.deps);
+  assert.equal(mRes.ok, true);
+  assert.equal(mRes.data.via, 'dlna');
 });
 
 test('tv-agent volume rejects non-numeric level', async () => {
@@ -388,6 +476,69 @@ test('tv-agent volume rejects non-numeric level', async () => {
   const r = await executeTvAgentAction('volume', { level: 'loud' }, m.deps);
   assert.equal(r.ok, false);
   assert.equal(m.tv.calls.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// media / key / sequence (v2 native controls + IR fallback)
+// ---------------------------------------------------------------------------
+
+test('tv-agent media reads real playback state and controls playback/seek via :8989', async () => {
+  const m = createMockTv({ playbackState: 'paused', isPlaying: false, mediaTitle: '觉醒年代 第10集', positionMs: 65000, durationMs: 2700000 });
+  const st = await executeTvAgentAction('media', { op: 'status' }, m.deps);
+  assert.equal(st.ok, true);
+  assert.equal(st.data.playbackState, 'paused');
+  assert.match(st.message, /已暂停《觉醒年代 第10集》/);
+
+  const play = await executeTvAgentAction('media', { op: 'play' }, m.deps);
+  assert.equal(play.ok, true);
+  assert.equal(play.data.isPlaying, true);
+  assert.match(play.message, /正在播放/);
+
+  const seek = await executeTvAgentAction('media', { op: 'seek', position: '02:30' }, m.deps);
+  assert.equal(seek.ok, true);
+  assert.equal(seek.data.positionMs, 150000);
+
+  const badOp = await executeTvAgentAction('media', { op: 'warp' }, m.deps);
+  assert.equal(badOp.ok, false);
+  assert.equal(parsePositionMs('1:05'), 65000);
+  assert.equal(parsePositionMs(90), 90000);
+});
+
+test('tv-agent key and sequence route native keys to :8989, IR-only keys to tv-ir, and fallback when Agent is down', async () => {
+  assert.equal(normalizeTvKey('确认'), 'ok');
+  assert.equal(normalizeTvKey('往下'), 'down');
+  assert.equal(normalizeTvKey('音量加'), 'vol_up');
+  assert.equal(parseKeySequence('down*2, 确认, ok').totalPresses, 4);
+
+  const m = createMockTv({ focusedText: '历史记录' });
+  const k = await executeTvAgentAction('key', { key: '向下', count: 2, waitChangeMs: 800 }, m.deps);
+  assert.equal(k.ok, true);
+  assert.equal(k.data.via, 'agent');
+  assert.equal(k.data.changed, true);
+  assert.equal(m.irCalls.length, 0);
+  assert.deepEqual(m.actBodies(), [{ action: 'key', key: 'down', count: 2, waitChangeMs: 800, settleMs: 200 }]);
+
+  // IR-only key (menu) goes straight to tv-ir
+  const menuRes = await executeTvAgentAction('key', { key: '菜单' }, m.deps);
+  assert.equal(menuRes.ok, true);
+  assert.equal(menuRes.data.via, 'ir');
+  assert.deepEqual(m.irCalls, [{ action: 'press', args: { key: 'menu', count: 1 } }]);
+
+  // Atomic sequence executed natively on :8989
+  const seq = await executeTvAgentAction('sequence', { keys: ['down', 'ok', 'ok'] }, m.deps);
+  assert.equal(seq.ok, true);
+  assert.equal(seq.data.via, 'agent');
+  assert.equal(seq.data.stepCount, 3);
+
+  // Offline Agent falls back cleanly to tv-ir for both key and sequence
+  const off = createMockTv({ agentUp: false });
+  const offKey = await executeTvAgentAction('key', { key: 'ok' }, off.deps);
+  assert.equal(offKey.ok, true);
+  assert.equal(offKey.data.via, 'ir_fallback');
+  const offSeq = await executeTvAgentAction('sequence', { keys: ['down', 'ok'] }, off.deps);
+  assert.equal(offSeq.ok, true);
+  assert.equal(offSeq.data.via, 'ir_fallback');
+  assert.equal(off.irCalls.length, 2);
 });
 
 // ---------------------------------------------------------------------------
@@ -474,7 +625,7 @@ test('tv-agent open_app resolves built-in aliases (Chinese + English) to package
     const m = createMockTv();
     const r = await executeTvAgentAction('open_app', { app: alias }, m.deps);
     assert.equal(r.ok, true, alias);
-    assert.deepEqual(m.actBodies(), [{ action: 'launch_app', package: pkg }], alias);
+    assert.deepEqual(m.actBodies(), [{ action: 'launch_app', package: pkg, waitForegroundMs: 2500, settleMs: 350 }], alias);
     // aliases never need the app list
     assert.equal(m.tv.calls.some(c => c.url.endsWith('/status')), false, alias);
   }
@@ -488,6 +639,7 @@ test('tv-agent open_app resolves built-in aliases (Chinese + English) to package
     const m = createMockTv();
     const r = await executeTvAgentAction('open_app', {
       app: alias,
+      waitForegroundMs: 0,
       appAliases: {
         'com.example.livetv': ['直播', 'livetv'],
         'com.example.mediabox': ['mediabox', '媒体箱'],
@@ -502,11 +654,11 @@ test('tv-agent open_app resolves built-in aliases (Chinese + English) to package
 
 test('tv-agent open_app accepts exact package names, fuzzy installed labels, and uri', async () => {
   const exact = createMockTv();
-  await executeTvAgentAction('open_app', { app: 'com.foo.bar' }, exact.deps);
+  await executeTvAgentAction('open_app', { app: 'com.foo.bar', waitForegroundMs: 0 }, exact.deps);
   assert.deepEqual(exact.actBodies(), [{ action: 'launch_app', package: 'com.foo.bar' }]);
 
   const fuzzy = createMockTv();
-  const r = await executeTvAgentAction('open_app', { app: 'super music' }, fuzzy.deps);
+  const r = await executeTvAgentAction('open_app', { app: 'super music', waitForegroundMs: 0 }, fuzzy.deps);
   assert.equal(r.ok, true);
   assert.deepEqual(fuzzy.actBodies(), [{ action: 'launch_app', package: 'com.example.music' }]);
 
@@ -633,11 +785,11 @@ test('tv-agent navigate multi-step: click → set_text search injection → goal
   assert.equal(r.data.goalReached, true);
   assert.equal(r.data.steps, 3);
 
-  // wake first, then click, then set_text; no click on the final (goal reached) step
+  // wake first, then click, then set_text (with submit + IME bridge enabled); no click on final step
   assert.deepEqual(m.actBodies(), [
     { action: 'wake' },
     { action: 'click', id: 'n1' },
-    { action: 'set_text', id: 'n1', text: '周杰伦' },
+    { action: 'set_text', id: 'n1', text: '周杰伦', submit: true, useIme: true },
   ]);
 
   // rich text tree => plain string input and no screenshot calls
@@ -721,7 +873,7 @@ test('tv-agent navigate launches app first (args.app or goal alias) and waits fo
   m.deps.sleep = async (ms: number) => { sleeps.push(ms); };
   const r = await executeTvAgentAction('navigate', { ...NAV_ARGS, goal: '打开 B站 看推荐' }, m.deps);
   assert.equal(r.ok, true);
-  assert.deepEqual(m.actBodies(), [{ action: 'wake' }, { action: 'launch_app', package: 'com.bili.tv.bili_tv_app' }]);
+  assert.deepEqual(m.actBodies(), [{ action: 'wake' }, { action: 'launch_app', package: 'com.bili.tv.bili_tv_app', waitForegroundMs: 2000, settleMs: 350 }]);
   assert.deepEqual(sleeps, [1400]);
 
   // already foreground => no re-launch from goal alias
@@ -740,7 +892,8 @@ test('tv-agent navigate launches app first (args.app or goal alias) and waits fo
     launchSettleMs: 5,
   }, ex.deps);
   assert.equal(rr.ok, true);
-  assert.deepEqual(ex.actBodies()[1], { action: 'launch_app', package: 'com.example.mediabox' });
+  assert.equal(ex.actBodies()[1].action, 'launch_app');
+  assert.equal(ex.actBodies()[1].package, 'com.example.mediabox');
 
   // goals that mention the desktop/launcher must be navigated by the model, not short-circuited
   const desk = createMockTv({ trees: [homeTree], decisions: [{ goal: 0.1, choice: 'click_n2' }, { goal: 0.9 }] });
@@ -822,7 +975,7 @@ test('tv-agent navigate uses explicit searchText for set_text on a search box wi
   });
   const r = await executeTvAgentAction('navigate', { ...NAV_ARGS, goal: '搜索歌手', searchText: '陈奕迅' }, m.deps);
   assert.equal(r.ok, true);
-  assert.deepEqual(m.actBodies()[1], { action: 'set_text', id: 'n1', text: '陈奕迅' });
+  assert.deepEqual(m.actBodies()[1], { action: 'set_text', id: 'n1', text: '陈奕迅', submit: true, useIme: true });
 });
 
 test('tv-agent navigate credentials: reads model-hub.json (decision then google provider) and fails clearly without a key', async () => {

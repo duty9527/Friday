@@ -3,7 +3,6 @@ package local.friday.tvagent;
 import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.media.AudioManager;
 import android.net.Uri;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -42,10 +41,12 @@ import org.json.JSONException;
 
 public final class TvAgentHttpServer {
     public static final int PORT = 8989;
-    public static final String VERSION = "1.0.0";
+    public static final String VERSION = "2.0.0";
     private static final int MAX_HEADER_LINE_BYTES = 8192;
     private static final int MAX_HEADER_COUNT = 64;
     private static final int MAX_BODY_BYTES = 262_144;
+    private static final int MAX_KEY_COUNT = 20;
+    private static final int MAX_SEQUENCE_PRESSES = 20;
     private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     private static final Object LOCK = new Object();
@@ -231,6 +232,10 @@ public final class TvAgentHttpServer {
                 sendJson(client, 200, handleStatus());
                 return;
             }
+            if ("GET".equals(method) && "/media".equals(path)) {
+                sendJson(client, 200, handleMedia());
+                return;
+            }
             if ("GET".equals(method) && "/tree".equals(path)) {
                 int maxNodes = parseIntParam(parsedUri, "maxNodes", 80);
                 sendJson(client, 200, handleTree(maxNodes));
@@ -299,28 +304,23 @@ public final class TvAgentHttpServer {
 
         String pkg = "";
         String cls = "";
+        String focusedText = "";
+        String focusedViewId = "";
         if (svc != null) {
             String[] pc = svc.getCurrentPackageAndClass();
             pkg = pc[0];
             cls = pc[1];
+            JSONObject focused = svc.getFocusedSummary();
+            focusedText = focused.optString("focusedText", "");
+            focusedViewId = focused.optString("focusedViewId", "");
         } else {
             pkg = TvAgentAccessibilityService.getLastPackageName();
             cls = TvAgentAccessibilityService.getLastClassName();
+            focusedText = TvAgentAccessibilityService.getLastFocusedText();
+            focusedViewId = TvAgentAccessibilityService.getLastFocusedViewId();
         }
 
-        int volume = 0;
-        int maxVolume = 100;
-        if (ctx != null) {
-            try {
-                AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-                if (am != null) {
-                    volume = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    maxVolume = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                }
-            } catch (Throwable ignored) {
-            }
-        }
-
+        JSONObject media = TvAgentMediaMonitor.getPlaybackState(ctx);
         JSONArray apps = TvAgentSelfHealer.getLaunchableApps(ctx);
 
         JSONObject res = new JSONObject();
@@ -329,12 +329,93 @@ public final class TvAgentHttpServer {
         res.put("awake", awake);
         res.put("a11yBound", a11yBound);
         res.put("guardedLauncherEnabled", guardedLauncherEnabled);
+        res.put("imeBridgeReady", TvAgentImeService.isBridgeAvailable(ctx));
         res.put("packageName", pkg != null ? pkg : "");
         res.put("className", cls != null ? cls : "");
-        res.put("volume", volume);
-        res.put("maxVolume", maxVolume);
+        res.put("focusedText", focusedText);
+        res.put("focusedViewId", focusedViewId);
+        res.put("uiVersion", TvAgentAccessibilityService.getUiVersion());
+        copyMediaInto(media, res);
         res.put("apps", apps);
         return res;
+    }
+
+    private static JSONObject handleMedia() throws Exception {
+        Context ctx = appContext;
+        TvAgentSelfHealer.ensureAccessibilityEnabled(ctx);
+        TvAgentAccessibilityService svc = waitForServiceIfHealing(ctx, 200L);
+        JSONObject res = new JSONObject();
+        res.put("ok", true);
+        res.put("version", VERSION);
+        res.put("awake", isScreenAwake(ctx));
+        res.put("a11yBound", svc != null);
+        attachUiSnapshot(svc, res);
+        copyMediaInto(TvAgentMediaMonitor.getPlaybackState(ctx), res);
+        return res;
+    }
+
+    private static void copyMediaInto(JSONObject media, JSONObject dst) throws Exception {
+        if (media == null || dst == null) return;
+        String[] fields = {
+                "volume", "maxVolume", "volumePercent", "muted",
+                "audioActive", "activePlaybackCount",
+                "playbackState", "isPlaying",
+                "mediaPackage", "mediaTitle", "mediaSubtitle",
+                "positionMs", "durationMs", "mediaSessions"
+        };
+        for (String key : fields) {
+            if (media.has(key)) {
+                dst.put(key, media.get(key));
+            }
+        }
+    }
+
+    private static void attachUiSnapshot(TvAgentAccessibilityService svc, JSONObject dst) throws Exception {
+        String pkg = "";
+        String cls = "";
+        String focusedText = "";
+        String focusedViewId = "";
+        if (svc != null) {
+            String[] pc = svc.getCurrentPackageAndClass();
+            pkg = pc[0];
+            cls = pc[1];
+            JSONObject focused = svc.getFocusedSummary();
+            focusedText = focused.optString("focusedText", "");
+            focusedViewId = focused.optString("focusedViewId", "");
+        } else {
+            pkg = TvAgentAccessibilityService.getLastPackageName();
+            cls = TvAgentAccessibilityService.getLastClassName();
+            focusedText = TvAgentAccessibilityService.getLastFocusedText();
+            focusedViewId = TvAgentAccessibilityService.getLastFocusedViewId();
+        }
+        dst.put("packageName", pkg != null ? pkg : "");
+        dst.put("className", cls != null ? cls : "");
+        dst.put("focusedText", focusedText);
+        dst.put("focusedViewId", focusedViewId);
+        dst.put("uiVersion", TvAgentAccessibilityService.getUiVersion());
+    }
+
+    private static void attachPostState(
+            Context ctx,
+            TvAgentAccessibilityService svc,
+            TvAgentAccessibilityService.UiWaitResult waitRes,
+            JSONObject dst) throws Exception {
+        if (waitRes != null) {
+            dst.put("changed", waitRes.changed);
+            dst.put("elapsedMs", waitRes.elapsedMs);
+        }
+        attachUiSnapshot(svc, dst);
+        JSONObject media = TvAgentMediaMonitor.getPlaybackState(ctx);
+        dst.put("volume", media.optInt("volume", 0));
+        dst.put("maxVolume", media.optInt("maxVolume", 100));
+        dst.put("volumePercent", media.optInt("volumePercent", 0));
+        dst.put("muted", media.optBoolean("muted", false));
+        dst.put("audioActive", media.optBoolean("audioActive", false));
+        dst.put("playbackState", media.optString("playbackState", "none"));
+        dst.put("isPlaying", media.optBoolean("isPlaying", false));
+        if (!media.optString("mediaTitle", "").isEmpty()) {
+            dst.put("mediaTitle", media.optString("mediaTitle", ""));
+        }
     }
 
     private static JSONObject handleTree(int maxNodes) throws Exception {
@@ -430,11 +511,39 @@ public final class TvAgentHttpServer {
             return res;
         }
 
+        if ("set_volume".equals(action) || "volume".equals(action)) {
+            Integer level = body.has("level") && !body.isNull("level") ? Integer.valueOf(body.optInt("level")) : null;
+            Integer percent = body.has("percent") && !body.isNull("percent") ? Integer.valueOf(body.optInt("percent")) : null;
+            Integer delta = body.has("delta") && !body.isNull("delta") ? Integer.valueOf(body.optInt("delta")) : null;
+            Boolean mute = body.has("mute") && !body.isNull("mute") ? Boolean.valueOf(body.optBoolean("mute")) : null;
+            boolean showUi = body.optBoolean("showUi", true);
+            return TvAgentMediaMonitor.setVolume(ctx, level, percent, delta, mute, showUi);
+        }
+
+        if ("media".equals(action)) {
+            String op = body.optString("op", body.optString("command", "status")).trim();
+            Long positionMs = body.has("positionMs") && !body.isNull("positionMs") ? Long.valueOf(body.optLong("positionMs")) : null;
+            Long deltaMs = body.has("deltaMs") && !body.isNull("deltaMs") ? Long.valueOf(body.optLong("deltaMs")) : null;
+            return TvAgentMediaMonitor.controlMedia(ctx, op, positionMs, deltaMs);
+        }
+
         if ("launch_app".equals(action)) {
             String pkg = body.optString("package", body.optString("pkg", "")).trim();
+            long waitFgMs = clampLong(body.optLong("waitForegroundMs", 0L), 0L, 8000L);
+            long settleMs = clampLong(body.optLong("settleMs", 300L), 0L, 2000L);
             boolean ok = TvAgentSelfHealer.launchApp(ctx, pkg);
             res.put("ok", ok);
             res.put("detail", (ok ? "launched:" : "launch_failed:") + pkg);
+            if (ok && waitFgMs > 0L) {
+                TvAgentAccessibilityService svcWait = waitForServiceIfHealing(ctx, 500L);
+                if (svcWait != null) {
+                    TvAgentAccessibilityService.UiWaitResult wr =
+                            svcWait.waitForForegroundPackage(pkg, waitFgMs, settleMs);
+                    res.put("foregroundMatched", wr.changed);
+                    res.put("elapsedMs", wr.elapsedMs);
+                }
+                attachUiSnapshot(svcWait, res);
+            }
             return res;
         }
 
@@ -449,8 +558,24 @@ public final class TvAgentHttpServer {
 
         TvAgentAccessibilityService svc = waitForServiceIfHealing(ctx, 800L);
 
+        if ("key".equals(action)) {
+            return handleKeyAct(ctx, svc, body);
+        }
+
+        if ("sequence".equals(action)) {
+            return handleSequenceAct(ctx, svc, body);
+        }
+
         if ("global".equals(action)) {
             String name = body.optString("name", body.optString("key", "")).trim().toLowerCase(Locale.ROOT);
+            long waitChangeMs = clampLong(body.optLong("waitChangeMs", 0L), 0L, 5000L);
+            long settleMs = clampLong(body.optLong("settleMs", 220L), 0L, 2000L);
+            long beforeVer = TvAgentAccessibilityService.getUiVersion();
+            long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
+            String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
+            String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+            boolean navOnly = isDirectionalKey(name);
+
             int globalId = mapGlobalAction(name);
             boolean ok = false;
             if (svc != null && globalId != -1) {
@@ -460,10 +585,20 @@ public final class TvAgentHttpServer {
                 ok = TvAgentSelfHealer.launchHomeFallback(ctx);
                 res.put("ok", ok);
                 res.put("detail", ok ? "home_intent_fallback" : "home_failed");
+                if (ok && waitChangeMs > 0L && svc != null) {
+                    TvAgentAccessibilityService.UiWaitResult wr =
+                            svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, false);
+                    attachPostState(ctx, svc, wr, res);
+                }
                 return res;
             }
             res.put("ok", ok);
             res.put("detail", (ok ? "global:" : "global_failed:") + name);
+            if (ok && waitChangeMs > 0L && svc != null) {
+                TvAgentAccessibilityService.UiWaitResult wr =
+                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, navOnly);
+                attachPostState(ctx, svc, wr, res);
+            }
             return res;
         }
 
@@ -478,7 +613,19 @@ public final class TvAgentHttpServer {
             boolean hasCoords = body.has("x") && body.has("y");
             int x = body.optInt("x", 0);
             int y = body.optInt("y", 0);
-            return svc.performClickAction(id, x, y, hasCoords);
+            long waitChangeMs = clampLong(body.optLong("waitChangeMs", 0L), 0L, 5000L);
+            long settleMs = clampLong(body.optLong("settleMs", 220L), 0L, 2000L);
+            long beforeVer = TvAgentAccessibilityService.getUiVersion();
+            long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
+            String[] beforePc = svc.getCurrentPackageAndClass();
+            String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+            JSONObject clickRes = svc.performClickAction(id, x, y, hasCoords);
+            if (clickRes.optBoolean("ok", false) && waitChangeMs > 0L) {
+                TvAgentAccessibilityService.UiWaitResult wr =
+                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, false);
+                attachPostState(ctx, svc, wr, clickRes);
+            }
+            return clickRes;
         }
 
         if ("focus".equals(action)) {
@@ -489,18 +636,281 @@ public final class TvAgentHttpServer {
         if ("set_text".equals(action)) {
             String id = body.optString("id", body.optString("nodeId", "")).trim();
             String text = body.optString("text", body.optString("value", ""));
-            return svc.performSetTextAction(id, text);
+            boolean submit = body.optBoolean("submit", false);
+            boolean clear = body.optBoolean("clear", true);
+            boolean useIme = body.optBoolean("useIme", true);
+            boolean forceIme = "ime".equalsIgnoreCase(body.optString("method", "").trim());
+            long waitChangeMs = clampLong(body.optLong("waitChangeMs", 0L), 0L, 5000L);
+            long settleMs = clampLong(body.optLong("settleMs", 220L), 0L, 2000L);
+            long beforeVer = TvAgentAccessibilityService.getUiVersion();
+            long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
+            String[] beforePc = svc.getCurrentPackageAndClass();
+            String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+            JSONObject textRes = svc.performSetTextAction(id, text, submit, clear, useIme, forceIme);
+            if (textRes.optBoolean("ok", false) && waitChangeMs > 0L) {
+                TvAgentAccessibilityService.UiWaitResult wr =
+                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, false);
+                attachPostState(ctx, svc, wr, textRes);
+            }
+            return textRes;
         }
 
         if ("scroll".equals(action)) {
             String id = body.optString("id", body.optString("nodeId", "")).trim();
             String direction = body.optString("direction", body.optString("dir", "down")).trim();
-            return svc.performScrollAction(id, direction);
+            long waitChangeMs = clampLong(body.optLong("waitChangeMs", 0L), 0L, 5000L);
+            long settleMs = clampLong(body.optLong("settleMs", 220L), 0L, 2000L);
+            long beforeVer = TvAgentAccessibilityService.getUiVersion();
+            long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
+            String[] beforePc = svc.getCurrentPackageAndClass();
+            String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+            JSONObject scrollRes = svc.performScrollAction(id, direction);
+            if (scrollRes.optBoolean("ok", false) && waitChangeMs > 0L) {
+                TvAgentAccessibilityService.UiWaitResult wr =
+                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, false);
+                attachPostState(ctx, svc, wr, scrollRes);
+            }
+            return scrollRes;
         }
 
         res.put("ok", false);
         res.put("detail", "Unsupported action: " + action);
         return res;
+    }
+
+    private static JSONObject handleKeyAct(
+            Context ctx,
+            TvAgentAccessibilityService svc,
+            JSONObject body) throws Exception {
+        JSONObject res = new JSONObject();
+        res.put("action", "key");
+        String rawKey = body.optString("key", body.optString("name", "")).trim().toLowerCase(Locale.ROOT);
+        if (rawKey.isEmpty()) {
+            res.put("ok", false);
+            res.put("detail", "key action requires key");
+            return res;
+        }
+        int count = (int) clampLong(body.optLong("count", 1L), 1L, MAX_KEY_COUNT);
+        long intervalMs = clampLong(body.optLong("intervalMs", 110L), 0L, 2000L);
+        long waitChangeMs = clampLong(body.optLong("waitChangeMs", 0L), 0L, 5000L);
+        long settleMs = clampLong(body.optLong("settleMs", 200L), 0L, 2000L);
+
+        res.put("key", rawKey);
+        res.put("count", count);
+
+        long beforeVer = TvAgentAccessibilityService.getUiVersion();
+        long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
+        String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
+        String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+        boolean navOnly = isDirectionalKey(rawKey);
+
+        boolean allOk = true;
+        String lastDetail = "";
+        if (("vol_up".equals(rawKey) || "volume_up".equals(rawKey)
+                || "vol_down".equals(rawKey) || "volume_down".equals(rawKey)) && count > 1) {
+            int delta = ("vol_up".equals(rawKey) || "volume_up".equals(rawKey)) ? count : -count;
+            JSONObject volRes = TvAgentMediaMonitor.setVolume(ctx, null, null, delta, null, true);
+            allOk = volRes.optBoolean("ok", false);
+            lastDetail = volRes.optString("detail", "");
+        } else {
+            for (int i = 0; i < count; i++) {
+                JSONObject single = dispatchSingleNativeKey(ctx, svc, rawKey);
+                lastDetail = single.optString("detail", "");
+                if (!single.optBoolean("ok", false)) {
+                    allOk = false;
+                    break;
+                }
+                if (i + 1 < count && intervalMs > 0L) {
+                    SystemClock.sleep(intervalMs);
+                }
+            }
+        }
+
+        TvAgentAccessibilityService.UiWaitResult wr = null;
+        if (allOk && waitChangeMs > 0L && svc != null) {
+            wr = svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, navOnly);
+        }
+        res.put("ok", allOk);
+        res.put("via", "agent_native");
+        res.put("detail", allOk ? ("key_ok:" + rawKey + "x" + count + "(" + lastDetail + ")") : ("key_failed:" + rawKey + ":" + lastDetail));
+        attachPostState(ctx, svc, wr, res);
+        return res;
+    }
+
+    private static JSONObject handleSequenceAct(
+            Context ctx,
+            TvAgentAccessibilityService svc,
+            JSONObject body) throws Exception {
+        JSONObject res = new JSONObject();
+        res.put("action", "sequence");
+        JSONArray rawKeys = body.optJSONArray("keys");
+        if (rawKeys == null || rawKeys.length() == 0) {
+            res.put("ok", false);
+            res.put("detail", "sequence requires non-empty keys array");
+            return res;
+        }
+        long defaultIntervalMs = clampLong(body.optLong("intervalMs", 150L), 0L, 2000L);
+        boolean hasGlobalWait = body.has("waitChangeMs") && !body.isNull("waitChangeMs");
+        long globalWaitChangeMs = clampLong(body.optLong("waitChangeMs", 1100L), 0L, 5000L);
+        long defaultSettleMs = clampLong(body.optLong("settleMs", 220L), 0L, 2000L);
+        boolean stopOnNoChange = body.optBoolean("stopOnNoChange", false);
+
+        JSONArray stepResults = new JSONArray();
+        int totalPresses = 0;
+        boolean allOk = true;
+        String failReason = "";
+
+        for (int i = 0; i < rawKeys.length(); i++) {
+            Object item = rawKeys.get(i);
+            String stepKey;
+            int stepCount = 1;
+            long stepWaitChangeMs;
+            long stepDelayMs = -1L;
+
+            if (item instanceof String) {
+                stepKey = ((String) item).trim().toLowerCase(Locale.ROOT);
+                stepWaitChangeMs = hasGlobalWait ? globalWaitChangeMs : defaultWaitForSequenceKey(stepKey);
+            } else if (item instanceof JSONObject) {
+                JSONObject obj = (JSONObject) item;
+                stepKey = obj.optString("key", obj.optString("name", "")).trim().toLowerCase(Locale.ROOT);
+                stepCount = (int) clampLong(obj.optLong("count", 1L), 1L, MAX_KEY_COUNT);
+                if (obj.has("waitChangeMs") && !obj.isNull("waitChangeMs")) {
+                    stepWaitChangeMs = clampLong(obj.optLong("waitChangeMs", 0L), 0L, 5000L);
+                } else {
+                    stepWaitChangeMs = hasGlobalWait ? globalWaitChangeMs : defaultWaitForSequenceKey(stepKey);
+                }
+                if (obj.has("delayMs") && !obj.isNull("delayMs")) {
+                    stepDelayMs = clampLong(obj.optLong("delayMs", 0L), 0L, 5000L);
+                }
+            } else {
+                continue;
+            }
+
+            if (stepKey.isEmpty()) continue;
+            if (totalPresses + stepCount > MAX_SEQUENCE_PRESSES) {
+                allOk = false;
+                failReason = "sequence exceeds max " + MAX_SEQUENCE_PRESSES + " presses";
+                break;
+            }
+
+            for (int c = 0; c < stepCount; c++) {
+                totalPresses++;
+                long beforeVer = TvAgentAccessibilityService.getUiVersion();
+                long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
+                String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
+                String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+                boolean navOnly = isDirectionalKey(stepKey);
+
+                JSONObject single = dispatchSingleNativeKey(ctx, svc, stepKey);
+                boolean stepOk = single.optBoolean("ok", false);
+
+                JSONObject stepLog = new JSONObject();
+                stepLog.put("index", totalPresses - 1);
+                stepLog.put("key", stepKey);
+                stepLog.put("ok", stepOk);
+                stepLog.put("detail", single.optString("detail", ""));
+
+                if (!stepOk) {
+                    stepResults.put(stepLog);
+                    allOk = false;
+                    failReason = single.optString("detail", "step_failed:" + stepKey);
+                    break;
+                }
+
+                boolean isLast = (i == rawKeys.length() - 1) && (c == stepCount - 1);
+                long effectiveWait = stepWaitChangeMs;
+                if (effectiveWait > 0L && svc != null) {
+                    TvAgentAccessibilityService.UiWaitResult wr = svc.waitForUiChange(
+                            beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, effectiveWait, defaultSettleMs, navOnly);
+                    stepLog.put("changed", wr.changed);
+                    stepLog.put("elapsedMs", wr.elapsedMs);
+                    if (stopOnNoChange && !wr.changed && !isLast) {
+                        stepResults.put(stepLog);
+                        allOk = false;
+                        failReason = "no_ui_change_after:" + stepKey;
+                        break;
+                    }
+                } else if (!isLast) {
+                    long pause = stepDelayMs >= 0L ? stepDelayMs : defaultIntervalMs;
+                    if (pause > 0L) SystemClock.sleep(pause);
+                }
+
+                if (stepDelayMs > 0L && effectiveWait > 0L && !isLast) {
+                    SystemClock.sleep(stepDelayMs);
+                }
+
+                stepResults.put(stepLog);
+            }
+            if (!allOk) break;
+        }
+
+        res.put("ok", allOk);
+        res.put("via", "agent_native");
+        res.put("stepCount", totalPresses);
+        res.put("steps", stepResults);
+        res.put("detail", allOk ? ("sequence_ok:" + totalPresses + "_steps") : ("sequence_failed:" + failReason));
+        attachPostState(ctx, svc, null, res);
+        return res;
+    }
+
+    private static boolean isDirectionalKey(String key) {
+        return "up".equals(key) || "down".equals(key) || "left".equals(key) || "right".equals(key)
+                || "dpad_up".equals(key) || "dpad_down".equals(key) || "dpad_left".equals(key) || "dpad_right".equals(key);
+    }
+
+    private static long defaultWaitForSequenceKey(String key) {
+        if ("ok".equals(key) || "enter".equals(key) || "center".equals(key) || "dpad_center".equals(key)
+                || "back".equals(key) || "home".equals(key)) {
+            return 1200L;
+        }
+        if ("up".equals(key) || "down".equals(key) || "left".equals(key) || "right".equals(key)
+                || "dpad_up".equals(key) || "dpad_down".equals(key) || "dpad_left".equals(key) || "dpad_right".equals(key)) {
+            return 450L;
+        }
+        return 200L;
+    }
+
+    private static JSONObject dispatchSingleNativeKey(
+            Context ctx,
+            TvAgentAccessibilityService svc,
+            String key) throws Exception {
+        JSONObject out = new JSONObject();
+        if ("vol_up".equals(key) || "volume_up".equals(key)) {
+            return TvAgentMediaMonitor.setVolume(ctx, null, null, 1, null, true);
+        }
+        if ("vol_down".equals(key) || "volume_down".equals(key)) {
+            return TvAgentMediaMonitor.setVolume(ctx, null, null, -1, null, true);
+        }
+        if ("mute".equals(key)) {
+            return TvAgentMediaMonitor.setVolume(ctx, null, null, null, Boolean.TRUE, true);
+        }
+        if ("unmute".equals(key)) {
+            return TvAgentMediaMonitor.setVolume(ctx, null, null, null, Boolean.FALSE, true);
+        }
+        if ("play".equals(key) || "pause".equals(key) || "play_pause".equals(key)
+                || "stop".equals(key) || "next".equals(key) || "previous".equals(key) || "prev".equals(key)) {
+            return TvAgentMediaMonitor.controlMedia(ctx, key, null, null);
+        }
+        int globalId = mapGlobalAction(key);
+        if (globalId == -1) {
+            out.put("ok", false);
+            out.put("detail", "unsupported_native_key:" + key);
+            return out;
+        }
+        boolean ok = false;
+        if (svc != null) {
+            ok = svc.performGlobalAction(globalId);
+        }
+        if (!ok && "home".equals(key)) {
+            ok = TvAgentSelfHealer.launchHomeFallback(ctx);
+        }
+        out.put("ok", ok);
+        out.put("detail", (ok ? "global:" : "global_failed:") + key);
+        return out;
+    }
+
+    private static long clampLong(long value, long min, long max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     private static int mapGlobalAction(String name) {
