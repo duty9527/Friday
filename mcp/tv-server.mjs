@@ -1069,6 +1069,13 @@ function runStdioServer() {
   const send = obj => {
     process.stdout.write(`${JSON.stringify(obj)}\n`);
   };
+  let pending = 0;
+  let stdinClosed = false;
+  const maybeExit = () => {
+    if (stdinClosed && pending === 0) {
+      process.exit(0);
+    }
+  };
 
   rl.on('line', line => {
     const trimmed = line.trim();
@@ -1080,13 +1087,20 @@ function runStdioServer() {
       send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
       return;
     }
-    void handleJsonRpcMessage(parsed, { homeDir }).then(reply => {
-      if (reply) send(reply);
-    });
+    pending++;
+    void handleJsonRpcMessage(parsed, { homeDir })
+      .then(reply => {
+        if (reply) send(reply);
+      })
+      .finally(() => {
+        pending--;
+        maybeExit();
+      });
   });
 
   rl.on('close', () => {
-    process.exit(0);
+    stdinClosed = true;
+    maybeExit();
   });
 }
 
