@@ -29,7 +29,7 @@ const execFileAsync = promisify(execFile);
 
 export const SERVER_INFO = Object.freeze({
   name: 'friday-tv-mcp',
-  version: '2.0.0',
+  version: '2.1.0',
 });
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -85,6 +85,7 @@ const IR_ONLY_KEYS = new Set(['power', 'power_alt', 'menu', 'source']);
 const HELPER_BOOTSTRAP_COOLDOWN_MS = 5 * 60 * 1000;
 let lastHelperBootstrapAtMs = 0;
 let helperBootstrapInFlight = null;
+let lastPreviewPlayerNodeId = '';
 
 const TV_KEY_ALIASES = new Map([
   ['up', 'up'], ['dpad_up', 'up'], ['上', 'up'], ['向上', 'up'], ['往上', 'up'], ['上键', 'up'], ['方向上', 'up'],
@@ -186,7 +187,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'media',
-    description: 'Read real TV playback status or send native MediaSession transport commands (play, pause, play_pause, stop, next, previous, fast_forward, rewind, seek).',
+    description: 'Read real TV playback status or send native MediaSession transport commands (play, pause, play_pause, stop, next, previous, fast_forward, rewind, seek). If stop/pause still returns isPlaying=true (app has no MediaSession, e.g. Bilibili TV), exit playback via keys(["back","back"]) or act({action:"force_stop"}) and verify isPlaying=false.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -218,7 +219,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'keys',
-    description: 'Send one or more TV remote keys (e.g. ["down*2","ok"], ["menu"], or [{key:"ok",longPress:true}]) via native :8989 agent + local uinput helper (supports menu, source, settings, del, page/channel keys, and longPress), falling back to LX06 IR when helper is offline or useIr=true.',
+    description: 'Send one or more TV remote keys (e.g. ["down*2","ok"], ["back","back"], ["menu"], or [{key:"ok",longPress:true}]) via native :8989 agent + local uinput helper. Never blindly chain multiple "ok" across loading transitions. Exiting Bilibili TV playback requires ["back","back"]. Always verify returned packageName/focusedText/isPlaying and warnings before reporting.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -257,7 +258,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'ui_tree',
-    description: 'Inspect the current TV Accessibility UI tree (foreground package, focused node, clickable/editable/text nodes with ids and bounds) before navigating or clicking.',
+    description: 'Inspect the current TV Accessibility UI tree (foreground package, specific leaf focused node, clickable/editable/text nodes with ids and bounds) before navigating or clicking. When asked to pick something good to watch, read all candidate titles here and match the user\'s interests (call search_memory if needed) instead of blindly opening the first card.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -268,7 +269,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'act',
-    description: 'Perform a UI or system action on the TV: click (by node id, clickText, or x/y), focus (by id), set_text (Chinese/Unicode input via invisible IME bridge, auto-restoring user IME), scroll, global action, open_uri, force_stop (kill a stuck app by package or alias), or wake.',
+    description: 'Perform a UI or system action on the TV: click (by node id, clickText, or x/y), focus (by id), set_text (Chinese/Unicode via IME bridge), scroll, global, open_uri, force_stop, or wake. In 影视仓 DetailActivity, clicking a result only opens a small preview — also click com.huawei.himovceie:id/previewPlayerBlock for fullscreen. On custom TV apps (e.g. Bilibili), if click returns changed=false or a warning, do NOT claim it opened; navigate with DPAD keys + ok instead.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -751,6 +752,114 @@ function compactTreeNode(node) {
   return out;
 }
 
+function boundsArea(bounds) {
+  if (Array.isArray(bounds) && bounds.length === 4) {
+    const w = Math.max(0, Number(bounds[2]) - Number(bounds[0]));
+    const h = Math.max(0, Number(bounds[3]) - Number(bounds[1]));
+    return w * h;
+  }
+  if (bounds && typeof bounds === 'object') {
+    const w = Math.max(0, Number(bounds.right ?? 0) - Number(bounds.left ?? 0));
+    const h = Math.max(0, Number(bounds.bottom ?? 0) - Number(bounds.top ?? 0));
+    return w * h;
+  }
+  return Infinity;
+}
+
+/**
+ * Picks the most specific focused UI node, avoiding full-screen root containers
+ * (like Bilibili TV's n0 [0,0,1280,720]) that otherwise mask the actual focused card.
+ */
+export function pickBestFocusedNode(nodes) {
+  if (!Array.isArray(nodes)) return undefined;
+  const focusedNodes = nodes.filter(n => n?.focused);
+  if (focusedNodes.length === 0) return undefined;
+  if (focusedNodes.length === 1) return focusedNodes[0];
+
+  let maxArea = 0;
+  for (const n of nodes) {
+    const a = boundsArea(n?.bounds);
+    if (Number.isFinite(a) && a > maxArea) maxArea = a;
+  }
+  const fullScreenThreshold = maxArea > 0 ? maxArea * 0.85 : Infinity;
+
+  const ranked = focusedNodes.map((node, idx) => {
+    const area = boundsArea(node.bounds);
+    const hasMeta = Boolean(node.text || node.desc || node.viewId || node.clickable || node.editable);
+    const isFullScreenContainer = area >= fullScreenThreshold && !node.text && !node.desc && !node.clickable && !node.editable;
+    return { node, idx, area, hasMeta, isFullScreenContainer };
+  });
+
+  ranked.sort((a, b) => {
+    if (a.isFullScreenContainer !== b.isFullScreenContainer) {
+      return a.isFullScreenContainer ? 1 : -1;
+    }
+    if (a.hasMeta !== b.hasMeta) {
+      return a.hasMeta ? -1 : 1;
+    }
+    if (a.area !== b.area) {
+      return a.area - b.area;
+    }
+    return b.idx - a.idx;
+  });
+  return ranked[0]?.node;
+}
+
+function attachPostActionHints(kind, meta, res) {
+  if (!res || typeof res !== 'object') return res;
+  const pkg = String(res.packageName ?? '');
+  const cls = String(res.className ?? '');
+  const isPlaying = Boolean(res.isPlaying);
+  const audioActive = Boolean(res.audioActive);
+  const warnings = [];
+  const hints = [];
+
+  if (kind === 'media' && (meta.command === 'stop' || meta.command === 'pause')) {
+    if (isPlaying || audioActive) {
+      warnings.push('media_command_did_not_stop_playback');
+      hints.push('Playback is still active (isPlaying=true/audioActive=true); the foreground app may not honor MediaSession keys. Exit playback via keys(["back","back"]) or act({action:"force_stop"}) and verify isPlaying=false.');
+    }
+  }
+
+  if (kind === 'keys') {
+    const keys = Array.isArray(meta.keys) ? meta.keys : [];
+    const lastKey = keys.at(-1);
+    if (lastKey === 'back' && (isPlaying || audioActive)) {
+      warnings.push('still_playing_after_back');
+      hints.push('TV is STILL playing (isPlaying=true/audioActive=true) after back. Many TV players (e.g. Bilibili TV) require pressing back twice (keys:["back","back"]) to exit playback — do NOT claim you returned to home/feed yet.');
+    }
+    if (lastKey === 'home') {
+      const stillInPlayerApp = pkg && pkg !== 'com.spocky.projengmenu' && !pkg.includes('launcher');
+      if (stillInPlayerApp || isPlaying || audioActive) {
+        warnings.push('still_in_app_or_playing_after_home');
+        hints.push(`Home key returned with packageName="${pkg}" and isPlaying=${isPlaying}. Verify with status or exit playback (back*2 / force_stop) before claiming playback stopped or launcher opened.`);
+      }
+    }
+  }
+
+  if (kind === 'act' && meta.action === 'click') {
+    const noNav = res.navChanged === false || res.changed === false;
+    if (res.ok && noNav && !isPlaying) {
+      warnings.push('click_no_nav_change');
+      hints.push('Click produced no navigation/focus change (common on Flutter/TV custom cards like Bilibili TV). Do NOT claim the item opened — inspect ui_tree and use DPAD keys + ok to select and verify.');
+    }
+  }
+
+  if ((kind === 'act' || kind === 'keys') && pkg === 'com.huawei.himovceie' && cls.includes('DetailActivity')) {
+    const clickedPreview = meta.action === 'click' && Boolean(meta.clickedPreviewPlayer);
+    if (!clickedPreview && !(isPlaying && audioActive)) {
+      hints.push('Landed on 影视仓 DetailActivity (small-window preview, NOT fullscreen yet). Call ui_tree and click node with viewId "com.huawei.himovceie:id/previewPlayerBlock" to enter fullscreen playback before reporting.');
+    }
+  }
+
+  if (warnings.length === 0 && hints.length === 0) return res;
+  return {
+    ...res,
+    ...(warnings.length ? { warning: warnings[0], warnings } : {}),
+    ...(hints.length ? { hint: hints.join(' ') } : {}),
+  };
+}
+
 function findNodeByText(nodes, needle) {
   const q = needle.trim().toLowerCase();
   if (!q || !Array.isArray(nodes)) return undefined;
@@ -944,7 +1053,7 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
         body.deltaMs = Math.round(Number(args.deltaSec) * 1000);
       }
       const res = await tvHttpRequest(cfg, '/act', { method: 'POST', body }, deps);
-      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      return { content: [{ type: 'text', text: JSON.stringify(attachPostActionHints('media', { command }, res), null, 2) }] };
     }
 
     case 'open_app': {
@@ -1049,7 +1158,12 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
             },
             timeoutMs: Math.max(AGENT_TIMEOUT_MS, only.count * (intervalMs + (only.durationMs ?? 0)) + waitChangeMs + 3000),
           }, deps);
-          return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify(attachPostActionHints('keys', { keys: [only.key] }, res), null, 2),
+            }],
+          };
         }
 
         const intervalMs = clampInt(args.intervalMs, 150, 0, 2000);
@@ -1065,7 +1179,12 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
           body,
           timeoutMs: Math.max(AGENT_TIMEOUT_MS, parsed.totalPresses * 1500 + 3000),
         }, deps);
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify(attachPostActionHints('keys', { keys: parsed.steps.map(s => s.key) }, res), null, 2),
+          }],
+        };
       }
 
       // Check if any non-native step cannot be satisfied by IR (e.g. longPress or non-IR helper-only key when helper is offline)
@@ -1120,7 +1239,14 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
       const maxNodes = clampInt(args.maxNodes, 120, 10, 300);
       const tree = await tvHttpRequest(cfg, `/tree?maxNodes=${maxNodes}`, { method: 'GET' }, deps);
       const nodes = Array.isArray(tree.nodes) ? tree.nodes.map(compactTreeNode) : [];
-      const focused = nodes.find(n => n.focused);
+      const focused = pickBestFocusedNode(nodes);
+      const previewNode = tree.packageName === 'com.huawei.himovceie'
+        ? nodes.find(n => n.viewId === 'com.huawei.himovceie:id/previewPlayerBlock')
+        : undefined;
+      lastPreviewPlayerNodeId = previewNode?.id ? String(previewNode.id) : '';
+      const hint = previewNode
+        ? `影视仓 DetailActivity small-window preview detected: click id="${previewNode.id}" (previewPlayerBlock) to enter fullscreen playback.`
+        : undefined;
       return {
         content: [{
           type: 'text',
@@ -1132,6 +1258,7 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
             className: tree.className ?? '',
             windowCount: tree.windowCount ?? 0,
             ...(focused ? { focused } : {}),
+            ...(hint ? { hint } : {}),
             nodeCount: nodes.length,
             nodes,
             ...(tree.error ? { error: tree.error } : {}),
@@ -1213,7 +1340,21 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
         body,
         timeoutMs: Math.max(AGENT_TIMEOUT_MS, waitChangeMs + 4000),
       }, deps);
-      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      const clickedPreviewPlayer = action === 'click'
+        && (
+          (lastPreviewPlayerNodeId !== '' && body.id !== undefined && String(body.id) === lastPreviewPlayerNodeId)
+          || String(args.clickText ?? '').includes('全屏')
+          || String(res.focusedViewId ?? '').includes('previewPlayerBlock')
+        );
+      if (clickedPreviewPlayer) {
+        lastPreviewPlayerNodeId = '';
+      }
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify(attachPostActionHints('act', { action, clickedPreviewPlayer }, res), null, 2),
+        }],
+      };
     }
 
     case 'screenshot': {
@@ -1270,7 +1411,7 @@ export async function handleJsonRpcMessage(msg, deps = {}) {
             protocolVersion,
             capabilities: { tools: {} },
             serverInfo: SERVER_INFO,
-            instructions: 'Local smart TV control via on-TV :8989 HTTP agent (volume, media, apps, event-driven keys, UI tree, IME text input, screenshot) with LX06 IR power fallback. Read skill "tv-control" for operation rules.',
+            instructions: 'Local smart TV control via on-TV :8989 HTTP agent (v3.1) + uinput/tap helper with LX06 IR power fallback. Critical rules: (1) Always verify returned packageName/focusedText/isPlaying/changed/warning before claiming success; never claim stopped or exited while isPlaying=true. (2) In 影视仓 DetailActivity, clicking a result only opens small-window preview — also click previewPlayerBlock to enter fullscreen. (3) In Bilibili TV, exiting playback requires keys:["back","back"], and if node click has no nav change use DPAD keys + ok. (4) When asked to pick something good to watch, inspect ui_tree titles and match user preferences (search_memory if needed) instead of blindly picking the first item. Read skill "tv-control" for full SOP.',
           },
         };
       }

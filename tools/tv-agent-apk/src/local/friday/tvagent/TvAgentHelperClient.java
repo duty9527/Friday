@@ -103,6 +103,23 @@ public final class TvAgentHelperClient {
         }
     }
 
+    public static JSONObject tap(Context ctx, int x, int y) {
+        if (x < 0 || y < 0 || x > 4096 || y > 4096) return null;
+        try {
+            JSONObject body = new JSONObject();
+            body.put("x", x);
+            body.put("y", y);
+            JSONObject resp = requestJson(ctx, "POST", "/tap", body, 3500);
+            if (resp != null && resp.optBoolean("ok", false)) {
+                cachedReady = true;
+            }
+            return resp;
+        } catch (Throwable t) {
+            cachedReady = false;
+            return null;
+        }
+    }
+
     public static JSONObject forceStopPackage(Context ctx, String pkg) {
         try {
             JSONObject body = new JSONObject();

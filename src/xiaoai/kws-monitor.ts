@@ -1982,7 +1982,7 @@ export class XiaoaiKwsMonitor {
     worker.liveAsrSession = undefined;
     worker.liveAsrSampleCount = 0;
 
-    const hotwords = collectVoiceHotwords(this.options.homeDir).slice(0, 100);
+    const hotwords = collectVoiceHotwords(this.options.homeDir).slice(0, 150);
     if (this.options.liveAsrSessionFactory) {
       const custom = this.options.liveAsrSessionFactory({ hotwords, sampleRate: SAMPLE_RATE });
       if (custom?.isUsable()) {
@@ -4335,8 +4335,10 @@ export class XiaoaiKwsMonitor {
     if (worker.currentEndSilenceMs < DEFAULT_END_SILENCE_MS || preferFastLocal) {
       baseEndSilenceMs = worker.currentEndSilenceMs;
     } else if (hasActiveInterference) {
-      // TV interference active: keep silence window compact so TV dialogue cannot hijack the tail.
-      baseEndSilenceMs = Math.min(worker.currentEndSilenceMs, 750);
+      // TV interference active: keep silence window compact so TV dialogue cannot hijack the tail,
+      // while granting a tiny cushion (+100ms) for brief (<1.2s) phrases to reduce mid-clause chops.
+      const tvCapMs = activeSpeechSamples < msToSamples(1_200) ? 850 : 750;
+      baseEndSilenceMs = Math.min(worker.currentEndSilenceMs, tvCapMs);
     } else if (activeSpeechSamples < msToSamples(SHORT_UTTERANCE_SPEECH_MS)) {
       baseEndSilenceMs = Math.max(worker.currentEndSilenceMs, DEFAULT_SHORT_UTTERANCE_END_SILENCE_MS);
     } else {
@@ -4387,6 +4389,7 @@ export class XiaoaiKwsMonitor {
         checkEpoch,
         pauseEpoch,
         probeAudio,
+        activeSpeechSamples,
         hasActiveInterference,
         baseEndSilenceMs,
       );
@@ -4442,6 +4445,7 @@ export class XiaoaiKwsMonitor {
     checkEpoch: number,
     pauseEpoch: number,
     probeAudio: Float32Array,
+    activeSpeechSamples: number,
     hasActiveInterference: boolean,
     baseEndSilenceMs: number,
   ): Promise<void> {
@@ -4466,9 +4470,14 @@ export class XiaoaiKwsMonitor {
       }
       let action: 'early_end' | 'extend' | 'default' = 'default';
       if (hasActiveInterference) {
-        // TV mode: never extend into TV dialogue; allow high-confidence early cut with >= 550ms silence floor.
-        if (res.probability >= 0.80) {
+        // TV mode: protect short phrases (<1.4s) from premature chopping; only early_end high-confidence
+        // completed longer commands (>=1.4s, prob>=0.90) with a 600ms floor. For unmistakably unfinished
+        // mid-sentence hesitations (prob<=0.12), allow a bounded grace extension (1150ms) without letting
+        // ambiguous TV audio (e.g. prob=0.25) stretch the tail.
+        if (res.probability >= 0.90 && activeSpeechSamples >= msToSamples(1_400)) {
           action = 'early_end';
+        } else if (res.probability <= 0.12) {
+          action = 'extend';
         }
       } else if (res.probability <= 0.40) {
         // Quiet mode: extend-only (never prematurely chop multi-clause long commands before 900/1150ms).
@@ -4478,7 +4487,7 @@ export class XiaoaiKwsMonitor {
         `[xiaoai-turn] ${worker.channel.id}/${worker.target.id}: prob=${res.probability.toFixed(2)} ms=${res.latencyMs} tv=${hasActiveInterference ? 1 : 0} action=${action}`,
       );
       if (action === 'early_end') {
-        const tvEarlyMs = Math.min(baseEndSilenceMs, 550);
+        const tvEarlyMs = Math.min(baseEndSilenceMs, 600);
         worker.dynamicEndSilenceMs = tvEarlyMs;
         if (worker.silenceSamples >= msToSamples(tvEarlyMs)) {
           this.finishCaptureAndTranscribe(worker, spotter, false);
@@ -4486,7 +4495,10 @@ export class XiaoaiKwsMonitor {
         return;
       }
       if (action === 'extend') {
-        worker.dynamicEndSilenceMs = Math.max(baseEndSilenceMs, this.localTurnExtendSilenceMs);
+        const extendCapMs = hasActiveInterference
+          ? Math.min(this.localTurnExtendSilenceMs, 1_150)
+          : this.localTurnExtendSilenceMs;
+        worker.dynamicEndSilenceMs = Math.max(baseEndSilenceMs, extendCapMs);
         return;
       }
       if (worker.silenceSamples >= msToSamples(baseEndSilenceMs)) {

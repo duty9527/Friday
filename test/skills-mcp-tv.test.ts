@@ -30,6 +30,7 @@ import {
   handleJsonRpcMessage,
   normalizeTvKey,
   parseKeySequence,
+  pickBestFocusedNode,
   TOOL_DEFINITIONS,
 } from '../mcp/tv-server.mjs';
 
@@ -69,6 +70,9 @@ test('1. Skills discovery, user override, member allowlist, prompt summary, and 
     assert.equal(tvSkill.relativePath, 'SKILL.md');
     assert.match(tvSkill.content, /mcp__tv__volume/);
     assert.match(tvSkill.content, /mcp__tv__power/);
+    assert.match(tvSkill.content, /previewPlayerBlock/);
+    assert.match(tvSkill.content, /\["back", "back"\]/);
+    assert.match(tvSkill.content, /search_memory/);
 
     const camSkill = readSkillFile(home, 'camera-control');
     assert.match(camSkill.content, /presets/);
@@ -479,6 +483,154 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
   assert.equal(shotImg.type, 'image');
   assert.equal(shotImg.mimeType, 'image/jpeg');
   assert.equal(shotImg.data, 'RkFLRV9KUEVH');
+});
+
+test('3b. TV MCP leaf focus selection and anti-false-success warnings (Bilibili & 影视仓)', async () => {
+  // pickBestFocusedNode skips full-screen root n0 [0,0,1280,720] and picks real focused card n8
+  const best = pickBestFocusedNode([
+    { id: 'n0', bounds: [0, 0, 1280, 720], focused: true },
+    { id: 'n7', text: '3D打印', bounds: [142, 133, 397, 356], clickable: true },
+    { id: 'n8', desc: '大咖视野', bounds: [423, 133, 678, 356], focused: true },
+  ]);
+  assert.equal(best?.id, 'n8');
+
+  let treeMode: 'bili' | 'himovceie_detail' = 'bili';
+  let actResponse: Record<string, unknown> = {};
+  const deps = {
+    config: {
+      homeDir: '/tmp/unused',
+      configPath: '/tmp/unused/config.json',
+      tvHost: '192.0.2.182',
+      tvToken: 'tok',
+      agentPort: 8989,
+      irSshTarget: '',
+      adbTarget: '',
+      appAliases: {},
+    },
+    sleepFn: async () => {},
+    fetchFn: async (url: string) => {
+      const u = new URL(url);
+      if (u.pathname === '/tree') {
+        if (treeMode === 'bili') {
+          return new Response(JSON.stringify({
+            ok: true,
+            awake: true,
+            a11yBound: true,
+            packageName: 'com.bili.tv.bili_tv_app',
+            className: 'com.bili.tv.bili_tv_app.MainActivity',
+            nodes: [
+              { id: 'n0', bounds: [0, 0, 1280, 720], focused: true },
+              { id: 'n8', desc: '小Lin说', bounds: [423, 133, 678, 356], focused: true },
+            ],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          ok: true,
+          awake: true,
+          a11yBound: true,
+          packageName: 'com.huawei.himovceie',
+          className: 'com.github.tvbox.osc.ui.activity.DetailActivity',
+          nodes: [
+            { id: 'n0', text: '复仇者联盟5', viewId: 'com.huawei.himovceie:id/tvName', bounds: [550, 10, 1230, 48] },
+            { id: 'n11', viewId: 'com.huawei.himovceie:id/previewPlayerBlock', bounds: [50, 10, 530, 330], focused: true, clickable: true },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify(actResponse), { status: 200 });
+    },
+  };
+
+  // Bilibili ui_tree exposes leaf focused card n8, not full-screen n0
+  const biliTree = JSON.parse(firstText(await executeTvTool('ui_tree', {}, deps)));
+  assert.equal(biliTree.focused?.id, 'n8');
+  assert.equal(biliTree.hint, undefined);
+
+  // 影视仓 DetailActivity ui_tree surfaces explicit fullscreen hint for previewPlayerBlock
+  treeMode = 'himovceie_detail';
+  const detailTree = JSON.parse(firstText(await executeTvTool('ui_tree', {}, deps)));
+  assert.match(detailTree.hint ?? '', /previewPlayerBlock/);
+  assert.match(detailTree.hint ?? '', /n11/);
+
+  // Clicking previewPlayerBlock id="n11" does not emit a redundant small-window hint
+  actResponse = {
+    action: 'click',
+    ok: true,
+    changed: true,
+    navChanged: true,
+    packageName: 'com.huawei.himovceie',
+    className: 'com.github.tvbox.osc.ui.activity.DetailActivity',
+    focusedViewId: 'com.huawei.himovceie:id/seriesItem',
+    isPlaying: true,
+    audioActive: true,
+  };
+  const clickFull = JSON.parse(firstText(await executeTvTool('act', { action: 'click', id: 'n11' }, deps)));
+  assert.equal(clickFull.warning, undefined);
+  assert.equal(clickFull.hint, undefined);
+
+  // Clicking search result landing on DetailActivity small preview (isPlaying=false) emits fullscreen hint
+  actResponse = {
+    action: 'click',
+    ok: true,
+    changed: true,
+    navChanged: true,
+    packageName: 'com.huawei.himovceie',
+    className: 'com.github.tvbox.osc.ui.activity.DetailActivity',
+    isPlaying: false,
+    audioActive: false,
+  };
+  const clickResult = JSON.parse(firstText(await executeTvTool('act', { action: 'click', id: 'n16' }, deps)));
+  assert.match(clickResult.hint ?? '', /previewPlayerBlock/);
+
+  // Click returning ok=true but navChanged=false warns against false-success claims
+  actResponse = {
+    action: 'click',
+    ok: true,
+    changed: false,
+    navChanged: false,
+    packageName: 'com.bili.tv.bili_tv_app',
+    className: 'com.bili.tv.bili_tv_app.MainActivity',
+    isPlaying: false,
+    audioActive: false,
+  };
+  const clickNoop = JSON.parse(firstText(await executeTvTool('act', { action: 'click', id: 'n14' }, deps)));
+  assert.equal(clickNoop.warning, 'click_no_nav_change');
+  assert.match(clickNoop.hint ?? '', /DPAD/);
+
+  // Single back while still playing warns to use double-back
+  actResponse = {
+    action: 'key',
+    key: 'back',
+    ok: true,
+    changed: true,
+    packageName: 'com.bili.tv.bili_tv_app',
+    isPlaying: true,
+    audioActive: true,
+  };
+  const backPlaying = JSON.parse(firstText(await executeTvTool('keys', { keys: ['back'] }, deps)));
+  assert.equal(backPlaying.warning, 'still_playing_after_back');
+
+  // media stop while still playing warns to use back*2 / force_stop
+  actResponse = {
+    action: 'media',
+    op: 'stop',
+    ok: true,
+    isPlaying: true,
+    audioActive: true,
+  };
+  const stopPlaying = JSON.parse(firstText(await executeTvTool('media', { command: 'stop' }, deps)));
+  assert.equal(stopPlaying.warning, 'media_command_did_not_stop_playback');
+
+  // home key while still in Bilibili or playing warns
+  actResponse = {
+    action: 'key',
+    key: 'home',
+    ok: true,
+    packageName: 'com.bili.tv.bili_tv_app',
+    isPlaying: true,
+    audioActive: true,
+  };
+  const homeStillInApp = JSON.parse(firstText(await executeTvTool('keys', { keys: ['home'] }, deps)));
+  assert.equal(homeStillInApp.warning, 'still_in_app_or_playing_after_home');
 });
 
 test('4. CS80 scene classifier & XiaoAI voice ack for MCP TV tools distinguish mutating vs read-only calls', () => {

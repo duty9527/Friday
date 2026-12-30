@@ -13,12 +13,31 @@ export const DEFAULT_GEMINI_LIVE_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1';
 export const DEFAULT_GEMINI_TRANSCRIBE_TIMEOUT_MS = 9_000;
 export const DEFAULT_GEMINI_LIVE_FINISH_TIMEOUT_MS = 1_800;
 const HOTWORD_CACHE_TTL_MS = 60_000;
-const DEFAULT_MAX_HOTWORDS = 100;
+const DEFAULT_MAX_HOTWORDS = 150;
 
 const CURATED_DEFAULT_HOTWORDS: readonly string[] = [
   '星期五',
   '你好星期五',
   'Friday',
+  '影视仓',
+  '久久影视',
+  '红果TV',
+  '全屏',
+  '切全屏',
+  '全屏播放',
+  '打开电视',
+  '关闭电视',
+  '打开电视屏幕',
+  '关掉电视屏幕',
+  '息屏听歌',
+  '电影模式',
+  '背光',
+  '回首页',
+  '回桌面',
+  'B站',
+  '打开B站',
+  '小Lin说',
+  '影视飓风',
   '尼特利',
   '尼特利鱼缸灯',
   '鱼缸灯',
@@ -43,7 +62,6 @@ const CURATED_DEFAULT_HOTWORDS: readonly string[] = [
   '书房灯',
   '客厅空调',
   '卧室空调',
-  '打开B站',
   '打印机',
   '刷牙',
   '听歌',
@@ -279,6 +297,22 @@ export function collectVoiceHotwords(
   } else if (presets && typeof presets === 'object') {
     for (const key of Object.keys(presets)) {
       pushHotword(out, seen, key, maxTerms);
+    }
+  }
+
+  // 5b. TV MCP configured app aliases (e.g. 影视仓, 久久影视, 电视直播, B站)
+  const tvCfg = readJsonFileSafe(join(homeDir, 'mcp', 'tv', 'config.json'));
+  const tvAliases = tvCfg?.appAliases;
+  if (tvAliases && typeof tvAliases === 'object' && !Array.isArray(tvAliases)) {
+    for (const names of Object.values(tvAliases as Record<string, unknown>)) {
+      if (!Array.isArray(names)) continue;
+      for (const alias of names) {
+        if (typeof alias !== 'string') continue;
+        const trimmed = alias.trim();
+        // Skip very short ASCII abbreviations like "yt" to avoid spurious ASR bias
+        if (/^[A-Za-z0-9]{1,3}$/.test(trimmed)) continue;
+        pushHotword(out, seen, trimmed, maxTerms);
+      }
     }
   }
 

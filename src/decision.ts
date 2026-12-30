@@ -1300,9 +1300,9 @@ function defaultVoiceDecisionTimeoutMs(stage: VoiceAudioDecisionStage): number {
     case 'live_idle_gate':
       return 1_000;
     case 'wake_verify':
-      return 1_100;
+      return 1_800;
     case 'followup_gate':
-      return 1_400;
+      return 2_800;
   }
 }
 

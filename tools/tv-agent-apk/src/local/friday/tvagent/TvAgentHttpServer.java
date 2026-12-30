@@ -41,7 +41,7 @@ import org.json.JSONException;
 
 public final class TvAgentHttpServer {
     public static final int PORT = 8989;
-    public static final String VERSION = "3.0.0";
+    public static final String VERSION = "3.1.0";
     private static final int MAX_HEADER_LINE_BYTES = 8192;
     private static final int MAX_HEADER_COUNT = 64;
     private static final int MAX_BODY_BYTES = 262_144;
@@ -452,6 +452,8 @@ public final class TvAgentHttpServer {
             JSONObject dst) throws Exception {
         if (waitRes != null) {
             dst.put("changed", waitRes.changed);
+            dst.put("navChanged", waitRes.navChanged);
+            dst.put("contentChanged", waitRes.contentChanged);
             dst.put("elapsedMs", waitRes.elapsedMs);
         }
         attachUiSnapshot(svc, dst);
@@ -703,8 +705,9 @@ public final class TvAgentHttpServer {
             res.put("ok", ok);
             res.put("detail", (ok ? "global:" : "global_failed:") + name);
             if (ok && waitChangeMs > 0L && svc != null) {
+                boolean requirePkg = "home".equals(name) && beforePc[0] != null && !beforePc[0].isEmpty();
                 TvAgentAccessibilityService.UiWaitResult wr =
-                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, navOnly);
+                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, true, requirePkg);
                 attachPostState(ctx, svc, wr, res);
             }
             return res;
@@ -727,10 +730,38 @@ public final class TvAgentHttpServer {
             long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
             String[] beforePc = svc.getCurrentPackageAndClass();
             String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+            TvAgentAccessibilityService.NodeSnapshot snapBefore =
+                    (id != null && !id.isEmpty()) ? svc.getCachedNodeSnapshot(id) : null;
             JSONObject clickRes = svc.performClickAction(id, x, y, hasCoords);
             if (clickRes.optBoolean("ok", false) && waitChangeMs > 0L) {
+                // Use navOnly=true so background video/clock content ticks never fake changed=true.
                 TvAgentAccessibilityService.UiWaitResult wr =
-                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, false);
+                        svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, true, false);
+                // If A11y ACTION_CLICK had no navigation effect (common on Flutter/TV custom cards like Bilibili),
+                // automatically retry once with helper `input tap` at node center.
+                if (!wr.changed
+                        && "a11y_click".equals(clickRes.optString("via", ""))
+                        && snapBefore != null
+                        && TvAgentHelperClient.isHelperReady(ctx)) {
+                    long retryVer = TvAgentAccessibilityService.getUiVersion();
+                    long retryNavVer = TvAgentAccessibilityService.getNavEventVersion();
+                    String[] retryPc = svc.getCurrentPackageAndClass();
+                    String retryFocused = TvAgentAccessibilityService.getLastFocusedText();
+                    JSONObject tapRes = TvAgentHelperClient.tap(ctx, snapBefore.cx, snapBefore.cy);
+                    if (tapRes != null && tapRes.optBoolean("ok", false)) {
+                        TvAgentAccessibilityService.UiWaitResult retryWr = svc.waitForUiChange(
+                                retryVer, retryNavVer, retryPc[0], retryPc[1], retryFocused,
+                                Math.min(waitChangeMs, 700L), settleMs, true, false);
+                        wr = new TvAgentAccessibilityService.UiWaitResult(
+                                retryWr.changed,
+                                retryWr.navChanged,
+                                wr.contentChanged || retryWr.contentChanged,
+                                wr.elapsedMs + retryWr.elapsedMs,
+                                retryWr.uiVersion);
+                        clickRes.put("via", "a11y_click+helper_input_tap");
+                        clickRes.put("detail", "action_click_then_helper_tap:" + id + "@(" + snapBefore.cx + "," + snapBefore.cy + ")");
+                    }
+                }
                 attachPostState(ctx, svc, wr, clickRes);
             }
             return clickRes;
@@ -813,7 +844,8 @@ public final class TvAgentHttpServer {
         long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
         String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
         String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
-        boolean navOnly = isDirectionalKey(rawKey) && !longPress;
+        boolean navOnly = isNavigationKey(rawKey) && !longPress;
+        boolean requirePkgChange = "home".equals(rawKey) && !longPress && beforePc[0] != null && !beforePc[0].isEmpty();
 
         boolean allOk = true;
         String lastDetail = "";
@@ -844,7 +876,7 @@ public final class TvAgentHttpServer {
 
         TvAgentAccessibilityService.UiWaitResult wr = null;
         if (allOk && waitChangeMs > 0L && svc != null) {
-            wr = svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, navOnly);
+            wr = svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, navOnly, requirePkgChange);
         }
         res.put("ok", allOk);
         res.put("via", lastVia);
@@ -919,7 +951,8 @@ public final class TvAgentHttpServer {
                 long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
                 String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
                 String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
-                boolean navOnly = isDirectionalKey(stepKey) && !stepLongPress;
+                boolean navOnly = isNavigationKey(stepKey) && !stepLongPress;
+                boolean requirePkgChange = "home".equals(stepKey) && !stepLongPress && beforePc[0] != null && !beforePc[0].isEmpty();
 
                 JSONObject single = dispatchSingleNativeKey(ctx, svc, stepKey, stepLongPress, stepDurationMs);
                 boolean stepOk = single.optBoolean("ok", false);
@@ -941,8 +974,9 @@ public final class TvAgentHttpServer {
                 long effectiveWait = stepWaitChangeMs;
                 if (effectiveWait > 0L && svc != null) {
                     TvAgentAccessibilityService.UiWaitResult wr = svc.waitForUiChange(
-                            beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, effectiveWait, defaultSettleMs, navOnly);
+                            beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, effectiveWait, defaultSettleMs, navOnly, requirePkgChange);
                     stepLog.put("changed", wr.changed);
+                    stepLog.put("navChanged", wr.navChanged);
                     stepLog.put("elapsedMs", wr.elapsedMs);
                     if (stopOnNoChange && !wr.changed && !isLast) {
                         stepResults.put(stepLog);
@@ -976,6 +1010,12 @@ public final class TvAgentHttpServer {
     private static boolean isDirectionalKey(String key) {
         return "up".equals(key) || "down".equals(key) || "left".equals(key) || "right".equals(key)
                 || "dpad_up".equals(key) || "dpad_down".equals(key) || "dpad_left".equals(key) || "dpad_right".equals(key);
+    }
+
+    private static boolean isNavigationKey(String key) {
+        return isDirectionalKey(key)
+                || "ok".equals(key) || "enter".equals(key) || "center".equals(key) || "dpad_center".equals(key)
+                || "back".equals(key) || "home".equals(key) || "recents".equals(key) || "menu".equals(key);
     }
 
     private static long defaultWaitForSequenceKey(String key) {

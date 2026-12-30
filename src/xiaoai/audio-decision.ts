@@ -18,6 +18,7 @@ export const DEFAULT_IDLE_AUDIO_GATE_VERIFY_MS = 750;
 export const MAX_ENDPOINT_PROBES_PER_UTTERANCE = 2;
 
 const MAX_PROBE_AUDIO_MS = 5_000;
+const MAX_FOLLOWUP_GATE_AUDIO_MS = 2_800;
 const MAX_GATE_AUDIO_MS = 1_600;
 const MIN_AUDIO_DECISION_MS = 180;
 
@@ -230,9 +231,9 @@ export function createXiaoaiAudioDecisionGate(options: {
         });
       }
 
-      const maxMs = req.stage === 'endpoint_probe' || req.stage === 'followup_gate'
+      const maxMs = req.stage === 'endpoint_probe'
         ? MAX_PROBE_AUDIO_MS
-        : MAX_GATE_AUDIO_MS;
+        : (req.stage === 'followup_gate' ? MAX_FOLLOWUP_GATE_AUDIO_MS : MAX_GATE_AUDIO_MS);
       const sliced = sliceTrailingAudio(req.samples, safeRate, maxMs);
       const normalized = normalizeUtteranceSamples(sliced);
       const wavBuf = encodeFloat32ToWavBuffer(normalized, safeRate);

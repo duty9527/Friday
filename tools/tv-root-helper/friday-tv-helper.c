@@ -10,6 +10,7 @@
  *   - Strictly allowlisted structured actions only (NO arbitrary shell execution endpoint):
  *       GET  /health      - daemon status, pid, uid, uinput readiness, uptime
  *       POST /key         - fast /dev/uinput key & native long-press injection (with `input` fallback)
+ *       POST /tap         - coordinate tap injection via `/system/bin/input tap <x> <y>`
  *       POST /force_stop  - `am force-stop <pkg>` with strict package validation & critical-pkg guard
  *       GET  /screencap   - raw framebuffer capture via `screencap` (bypasses A11y 1s cooldown)
  *       GET  /sysinfo     - MemTotal/MemAvailable/Swap, uptime, thermal & AudioFlinger active tracks
@@ -38,7 +39,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define HELPER_VERSION "1.0.0"
+#define HELPER_VERSION "1.1.0"
 #define DEFAULT_PORT 8990
 #define DEFAULT_TOKEN_PATH "/data/local/tmp/friday-tv-helper.token"
 #define DEFAULT_PID_PATH "/data/local/tmp/friday-tv-helper.pid"
@@ -486,6 +487,26 @@ static void handle_key(int client_fd, const char *body) {
     send_json(client_fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error", resp);
 }
 
+static void handle_tap(int client_fd, const char *body) {
+    int x = -1, y = -1;
+    if (!json_extract_int(body, "x", &x) || !json_extract_int(body, "y", &y)
+        || x < 0 || x > 4096 || y < 0 || y > 4096) {
+        send_json(client_fd, 400, "Bad Request", "{\"ok\":false,\"detail\":\"tap requires integer x,y in 0..4096\"}");
+        return;
+    }
+    char x_str[16], y_str[16];
+    snprintf(x_str, sizeof(x_str), "%d", x);
+    snprintf(y_str, sizeof(y_str), "%d", y);
+    char *argv[] = { "/system/bin/input", "tap", x_str, y_str, NULL };
+    int rc = run_exec_capture(argv, NULL, NULL, 4096);
+    bool ok = (rc == 0);
+    char resp[256];
+    snprintf(resp, sizeof(resp),
+             "{\"ok\":%s,\"action\":\"click\",\"via\":\"helper_input_tap\",\"x\":%d,\"y\":%d,\"detail\":\"input_tap:%d,%d(rc=%d)\"}",
+             ok ? "true" : "false", x, y, x, y, rc);
+    send_json(client_fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error", resp);
+}
+
 static void handle_force_stop(int client_fd, const char *body) {
     char pkg[160] = {0};
     if (!json_extract_string(body, "package", pkg, sizeof(pkg)) || !is_valid_android_package(pkg)) {
@@ -659,6 +680,8 @@ static void handle_client(int client_fd) {
         handle_sysinfo(client_fd);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/key") == 0) {
         handle_key(client_fd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/tap") == 0) {
+        handle_tap(client_fd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/force_stop") == 0) {
         handle_force_stop(client_fd, body);
     } else {

@@ -365,6 +365,16 @@ test('createXiaoaiAudioDecisionGate encodes WAV and caps trailing audio length',
   assert.equal(decoded.subarray(0, 4).toString('ascii'), 'RIFF');
   assert.equal(decoded.subarray(8, 12).toString('ascii'), 'WAVE');
   assert.equal(verdict.endpointAction, 'early_end');
+
+  // 8 seconds of audio should be capped to 2.8s for followup_gate to keep upload fast and avoid timeouts
+  await gate.evaluate({
+    stage: 'followup_gate',
+    mode: 'follow_up',
+    samples: longTone,
+    sampleRate: 16_000,
+  });
+  assert.equal(capturedInputs.length, 2);
+  assert.equal(capturedInputs[1]!.audioDurationMs, 2_800);
 });
 
 test('XiaoaiLiveCallController blocks backchannel barge-in without interrupting playback, and allows real barge-in', async () => {
@@ -1601,7 +1611,7 @@ test('XiaoaiKwsMonitor local smart-turn-v3 adapts between quiet room and active 
       await delay(40);
     }
 
-    // 3. TV mode active: owner speaks with simultaneous TV -> prob=0.25 must NOT extend (cuts at 750ms)
+    // 3. TV mode active: owner speaks with simultaneous TV -> ambiguous prob=0.25 must NOT extend (cuts by 850ms)
     //    AND proactive TV spatial null runs to clean TV out of owner capture!
     verifyScoreMode = 'owner_pass';
     nextTurnProb = 0.25;
@@ -1613,26 +1623,62 @@ test('XiaoaiKwsMonitor local smart-turn-v3 adapts between quiet room and active 
     streamOut.write(silence120ms8ch); // 240ms >= 200ms TV trigger
     await until(() => turnProbes.length > prevProbes);
     await delay(25);
-    // Feed 600ms more silence (total 840ms >= 750ms TV compact cutoff, < 900ms quiet cutoff): MUST cut cleanly!
-    for (let i = 0; i < 5; i++) streamOut.write(silence120ms8ch);
+    // Feed 720ms more silence (total 960ms >= 850ms short-TV cap): MUST cut cleanly without extending to 1150ms!
+    for (let i = 0; i < 6; i++) streamOut.write(silence120ms8ch);
     await until(() => utterances.length === 2);
     assert.equal(proactiveNullSeen, true, 'Expected proactive TV spatial nulling to boost owner signal');
 
-    // 4. TV mode active with high-confidence prob=0.85 -> early_end cuts at 550ms floor (not 240ms, faster than 750ms)
+    // 4. TV mode short-phrase protection: <1.4s speech with prob=0.85 MUST NOT early_end at 600ms
     await delay(30);
     nextTurnProb = 0.85;
     prevProbes = turnProbes.length;
     assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
     streamOut.write(mix200ms8ch);
-    streamOut.write(mix200ms8ch);
+    streamOut.write(mix200ms8ch); // 400ms speech (< 1400ms)
     streamOut.write(silence120ms8ch);
-    streamOut.write(silence120ms8ch); // 240ms silence -> probe fires prob=0.85 -> sets tvEarlyMs=550ms (must NOT cut yet!)
+    streamOut.write(silence120ms8ch); // 240ms silence -> probe fires prob=0.85 -> action=default
     await until(() => turnProbes.length > prevProbes);
     await delay(25);
+    // 600ms total silence: MUST STILL BE CAPTURING so short phrase isn't chopped!
+    for (let i = 0; i < 3; i++) streamOut.write(silence120ms8ch);
+    await delay(25);
     assert.equal(utterances.length, 2);
-    // Feed 360ms more silence (total 600ms >= 550ms tvEarlyMs, < 750ms TV compact cutoff) -> finishes cleanly!
+    // Reaching >= 850ms short-TV cap completes cleanly
     for (let i = 0; i < 3; i++) streamOut.write(silence120ms8ch);
     await until(() => utterances.length === 3);
+
+    // 5. TV mode long completed command (>=1.4s speech, prob=0.93) -> early_end cuts at 600ms floor (faster than 750ms)
+    await delay(30);
+    nextTurnProb = 0.93;
+    prevProbes = turnProbes.length;
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
+    for (let i = 0; i < 8; i++) streamOut.write(mix200ms8ch); // 1600ms speech >= 1400ms
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 240ms silence -> probe fires prob=0.93 -> sets tvEarlyMs=600ms
+    await until(() => turnProbes.length > prevProbes);
+    await delay(25);
+    assert.equal(utterances.length, 3);
+    // Feed 360ms more silence (total 600ms == tvEarlyMs, < 750ms) -> finishes cleanly!
+    for (let i = 0; i < 3; i++) streamOut.write(silence120ms8ch);
+    await until(() => utterances.length === 4);
+
+    // 6. TV mode unmistakable mid-sentence hesitation (prob=0.05 <= 0.12) gets bounded 1150ms grace
+    await delay(30);
+    nextTurnProb = 0.05;
+    prevProbes = turnProbes.length;
+    assert.equal(monitor.enterFollowUpCapture(channel.id, 'lx06', { waitMs: 5_000, discardMs: 0, endSilenceMs: 900 }), true);
+    for (let i = 0; i < 7; i++) streamOut.write(mix200ms8ch); // 1400ms speech
+    streamOut.write(silence120ms8ch);
+    streamOut.write(silence120ms8ch); // 240ms silence -> probe fires prob=0.05 -> bounded extend 1150ms
+    await until(() => turnProbes.length > prevProbes);
+    await delay(25);
+    // Total 840ms silence (> 750ms): MUST STILL BE CAPTURING!
+    for (let i = 0; i < 5; i++) streamOut.write(silence120ms8ch);
+    await delay(25);
+    assert.equal(utterances.length, 4);
+    // Reaching >= 1150ms bounded cap finishes cleanly!
+    for (let i = 0; i < 3; i++) streamOut.write(silence120ms8ch);
+    await until(() => utterances.length === 5);
   } finally {
     monitor.close();
     await rm(home, { recursive: true, force: true });

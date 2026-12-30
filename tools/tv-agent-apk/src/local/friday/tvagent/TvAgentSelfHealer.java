@@ -42,6 +42,10 @@ public final class TvAgentSelfHealer {
             "local.friday.tvagent/local.friday.tvagent.TvAgentAccessibilityService";
     public static final ComponentName SELF_A11Y_COMPONENT = new ComponentName(
             PACKAGE_NAME, "local.friday.tvagent.TvAgentAccessibilityService");
+    public static final String SHORT_NOTIF_LISTENER_NAME =
+            "local.friday.tvagent/.TvAgentNotificationListenerService";
+    public static final ComponentName SELF_NOTIF_COMPONENT = new ComponentName(
+            PACKAGE_NAME, "local.friday.tvagent.TvAgentNotificationListenerService");
 
     private static final String PREFS_NAME = "tv_agent_prefs";
     private static final String PREF_LAUNCHER_PACKAGE = "launcher_package";
@@ -207,6 +211,41 @@ public final class TvAgentSelfHealer {
                 || flattened.equalsIgnoreCase(target.flattenToString());
     }
 
+    public static synchronized boolean ensureNotificationListenerEnabled(Context context) {
+        if (context == null) return false;
+        try {
+            ContentResolver cr = context.getContentResolver();
+            String current = Settings.Secure.getString(cr, "enabled_notification_listeners");
+            Set<String> entries = new LinkedHashSet<>();
+            boolean selfPresent = false;
+            if (current != null && !current.trim().isEmpty()) {
+                for (String part : current.split(":")) {
+                    String token = part.trim();
+                    if (token.isEmpty()) continue;
+                    entries.add(token);
+                    if (isSameComponent(token, SELF_NOTIF_COMPONENT)) {
+                        selfPresent = true;
+                    }
+                }
+            }
+            if (selfPresent) {
+                return true;
+            }
+            entries.add(SHORT_NOTIF_LISTENER_NAME);
+            StringBuilder sb = new StringBuilder();
+            for (String entry : entries) {
+                if (sb.length() > 0) sb.append(':');
+                sb.append(entry);
+            }
+            boolean ok = Settings.Secure.putString(cr, "enabled_notification_listeners", sb.toString());
+            Log.i(TAG, "Self-healed enabled_notification_listeners -> " + sb + " (ok=" + ok + ")");
+            return ok;
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureNotificationListenerEnabled failed: " + t.getMessage());
+            return false;
+        }
+    }
+
     public static void ensureAllReady(Context context) {
         if (context == null) return;
         Context appCtx = context.getApplicationContext() != null
@@ -214,6 +253,7 @@ public final class TvAgentSelfHealer {
                 : context;
         TvAgentHttpServer.ensureStarted(appCtx);
         ensureAccessibilityEnabled(appCtx);
+        ensureNotificationListenerEnabled(appCtx);
         TvAgentAdbKeeper.ensureAdbEnabled(appCtx, "self_heal");
         TvAgentAdbKeeper.scheduleJobs(appCtx);
         TvAgentImeService.restoreDefaultImeIfStuck(appCtx);

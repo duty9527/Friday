@@ -449,6 +449,7 @@ test('asr-engine: transcribeWithGemini, collectVoiceHotwords, and createHybridAs
     await mkdir(join(home, 'plugins', 'ninebot'), { recursive: true });
     await mkdir(join(home, 'plugins', 'netlea'), { recursive: true });
     await mkdir(join(home, 'plugins', 'music'), { recursive: true });
+    await mkdir(join(home, 'mcp', 'tv'), { recursive: true });
 
     await writeFile(join(home, 'xiaoai-kws', 'hotwords.txt'), '# custom comment\n定制设备A\n小九\n');
     process.env.FRIDAY_ASR_HOTWORDS = '客厅投影, 小九';
@@ -480,18 +481,29 @@ test('asr-engine: transcribeWithGemini, collectVoiceHotwords, and createHybridAs
       JSON.stringify({ savedCustomPresets: [{ name: '水草造景模式' }] }),
     );
     await writeFile(
+      join(home, 'mcp', 'tv', 'config.json'),
+      JSON.stringify({
+        appAliases: {
+          'com.huawei.himovceie': ['tvbox', '影视仓'],
+          'org.smarttube.stable': ['yt', '油管'],
+        },
+      }),
+    );
+    await writeFile(
       join(home, 'plugins', 'music', 'library.json'),
       JSON.stringify({ tracks: [{ artist: '周杰伦 / 梁静茹' }, { artist: '陈奕迅' }, { artist: '乱码\uFFFD歌手' }, { artist: 'ctrl\u0007term' }] }),
     );
 
-    const hotwords = collectVoiceHotwords(home, { forceRefresh: true, maxTerms: 120 });
-    assert.ok(hotwords.length > 10 && hotwords.length <= 120);
+    const hotwords = collectVoiceHotwords(home, { forceRefresh: true, maxTerms: 150 });
+    assert.ok(hotwords.length > 10 && hotwords.length <= 150);
     assert.equal(hotwords[0], '定制设备A');
     assert.equal(hotwords[1], '小九');
     assert.ok(hotwords.indexOf('小九') < hotwords.indexOf('郭蛋蛋'));
     assert.ok(hotwords.indexOf('郭蛋蛋') < hotwords.indexOf('主卧加湿器'));
     assert.ok(hotwords.indexOf('主卧加湿器') < hotwords.indexOf('小九一号'));
     assert.ok(hotwords.indexOf('小九一号') < hotwords.indexOf('水草造景模式'));
+    assert.ok(hotwords.includes('影视仓') && hotwords.includes('油管') && hotwords.includes('全屏') && hotwords.includes('关闭电视'));
+    assert.ok(!hotwords.includes('yt'), 'Short 2-3 char ASCII TV alias should not pollute ASR hotwords');
     assert.ok(hotwords.includes('周杰伦') && hotwords.includes('梁静茹') && hotwords.includes('陈奕迅'));
     assert.ok(!hotwords.includes('lumi_sensor_998877'));
     assert.ok(!hotwords.some(w => /[\uFFFD\u0000-\u001F]/.test(w)), 'Replacement/control characters must be filtered');

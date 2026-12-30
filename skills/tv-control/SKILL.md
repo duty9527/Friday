@@ -30,14 +30,18 @@ description: 控制客厅智能电视（小米/红米 Android TV）：原生开�
 
 ## 2. 核心铁律（严禁违背）
 
-1. **先核状态，按实际回执汇报**：禁止猜测电视是否在播、是否已开机或已进入目标页。每次关键跳转或播放操作后，用回执字段（`awake`、`packageName`、`focusedText`、`isPlaying`、`audioActive`、`backlight`、`pictureMode`、`inputSource`）或 `ui_tree` / `screenshot` 验证真实结果再汇报。
-2. **绝不快速盲连发多个 `ok`（确认键）**：TV 应用（尤其影视仓等点播 App）加载详情页和起播需要时间，盲连发 `["ok","ok"]` 极易误触或来不及响应。必须单步操作、确认页面已切换后再执行下一步。
-3. **区分「连接/查看」与「开关机」**：用户说「帮我连电视」「看看电视状态」只调用 `mcp__tv__status`，绝不触发 `mcp__tv__power`。
-4. **区分「关电视」与「只关屏/息屏听歌」**：
+1. **先核状态，按实际回执汇报（严禁假成功）**：禁止把「发了按键 / 点了一下」当成成功，必须核对回执字段（`awake`、`packageName`、`className`、`focusedText`、`changed`/`navChanged`、`isPlaying`、`audioActive` 及 `warning`/`hint`）确认真实结果后再汇报：
+   - 只要 `isPlaying: true` 或 `audioActive: true`，**绝不可**汇报「已停止播放」或「已退回首页」；
+   - 只要 `act(click)` 返回 `changed: false`、`navChanged: false` 或焦点/页面未跳，**绝不可**汇报「已点开 / 已选上」。
+2. **绝不快速盲连发多个 `ok`（确认键）**：TV 应用（尤其影视仓等点播 App）加载详情页和起播需要时间，盲连发 `["ok","ok"]` 或 `["down","ok","ok"]` 极易误触或漏切全屏。必须单步操作、确认页面已切换后再执行下一步。
+3. **影视仓点播默认必须切全屏**：影视仓（`com.huawei.himovceie`）点进历史记录或搜索结果后，默认停在 `DetailActivity` 的左上角小窗预览（`com.huawei.himovceie:id/previewPlayerBlock`），**不是全屏**！只要老板让打开/播放某影片（而非仅看简介），进入 `DetailActivity` 后**必须自动再 `ui_tree` 找到 `previewPlayerBlock` 并点击切全屏**，确认切入全屏播放后再汇报，绝不让老板二次催促全屏。
+4. **区分「连接/查看」与「开关机」**：用户说「帮我连电视」「看看电视状态」只调用 `mcp__tv__status`，绝不触发 `mcp__tv__power`。
+5. **区分「关电视」与「只关屏/息屏听歌」**：
    - 「关电视 / 电视待机」→ `mcp__tv__power({ state: "off" })`（走原生 STR 休眠，声音与画面全停）；
    - 「关掉电视屏幕但继续放歌 / 息屏听歌 / 只关背光」→ `mcp__tv__display({ screenOff: true })`（保留音频播放）；要恢复亮屏调 `mcp__tv__display({ screenOff: false })`。
-5. **遥控语境里的「确认 / 确定」是按 OK 键**：当用户明确下达遥控指令（如「往下按两下然后按确认」「长按确认」「按一下菜单」）时，直接执行 `mcp__tv__keys`，不要反问用户是不是在口头确认。
-6. **音量只走 `mcp__tv__volume`**：电视端已原生接入 `AudioManager.STREAM_MUSIC`，支持绝对值（如 `level: 15`）、步进（`delta: +5` / `-5`）和静音（`mute: true/false`），响应精确且可信。
+6. **遥控语境里的「确认 / 确定」是按 OK 键**：当用户明确下达遥控指令（如「往下按两下然后按确认」「长按确认」「按一下菜单」）时，直接执行 `mcp__tv__keys`，不要反问用户是不是在口头确认。
+7. **音量只走 `mcp__tv__volume`**：电视端已原生接入 `AudioManager.STREAM_MUSIC`，支持绝对值（如 `level: 15`）、步进（`delta: +5` / `-5`）和静音（`mute: true/false`），响应精确且可信。
+8. **让「挑个好看的 / 换一个」时主动结合口味选播**：严禁盲点首页第 1 个或机械右移，也不要把选择题反推给老板。必须先调 `ui_tree` 通读所有可见候选标题，结合老板的观影与内容偏好（必要时先调 `search_memory` 检索兴趣记忆）精选 1 个直接打开并验证起播，再简短说明选了哪期。
 
 ---
 
@@ -66,14 +70,19 @@ description: 控制客厅智能电视（小米/红米 Android TV）：原生开�
 - 当用户说「影视仓卡死了，帮我重启一下」→ `mcp__tv__open_app({ app: "影视仓", restart: true })`（或先 `mcp__tv__act({ action: "force_stop", app: "影视仓" })`）。
 - 不确定包名时，先调 `mcp__tv__open_app({ listApps: true })` 查真实安装列表。
 
-### E. 应用内导航与「影视仓播放历史第一条」
+### E. 影视仓导航、历史播放与自动全屏
 1. 先 `mcp__tv__open_app({ app: "影视仓" })` 确保进入前台。
 2. 调 `mcp__tv__ui_tree()` 查看当前页面节点和 `focused` 焦点位置；如果海报/卡片缺少文字标签，再调 `mcp__tv__screenshot()` 视觉确认。
-3. 优先用 `mcp__tv__act({ action: "click", id })` 或 `clickText: "历史"` 精准点击；若需方向键移动、长按菜单或打开系统设置，使用 `mcp__tv__keys`（如 `["menu"]`、`[{ key: "ok", longPress: true }]`）并检查返回的 `focusedText` / `changed`。
-4. 进入历史列表后，选中第一条按一次 `ok` 进入详情页或播放器，**等待界面稳定后**再通过 `mcp__tv__media({ command: "status" })` 或 `ui_tree` 确认 `isPlaying: true` / `audioActive: true`（若停在详情页的「播放/继续播放」按钮上，再点一次确认）。
-5. 只有真正观测到播放开始才回复「已开始播放」；若停在中间页，如实说明当前停在哪个界面。
+3. 优先用 `mcp__tv__act({ action: "click", id })` 或 `clickText` 精准点击进入搜索或历史列表，再选中目标影片进入 `DetailActivity`（**严禁**一步连发 `["down","ok","ok"]`）。
+4. **必做全屏收尾**：进入 `DetailActivity` 后，影视仓默认只在左上角 `com.huawei.himovceie:id/previewPlayerBlock` 小窗预览；立刻再调 `mcp__tv__ui_tree()` 找到 `previewPlayerBlock` 节点并 `mcp__tv__act({ action: "click", id })` 切到全屏，确认画面/播放态正常后再回复已开始全屏播放。
 
-### F. 中文搜索与文字输入
+### F. B 站 TV（`com.bili.tv.bili_tv_app`）选片、退播与停止播放
+1. **退出当前播放页**：B 站 TV 播放中单次 `back` 往往只弹“再按一次退出”提示、视频仍在播放。要退回推荐列表请发 `mcp__tv__keys({ keys: ["back", "back"] })`，并确认回执 `isPlaying: false` 且 `focusedText` 已回到视频卡片列表，再继续选片。
+2. **停止播放并回桌面**：先尝试 `mcp__tv__media({ command: "stop" })`；若回执仍显示 `isPlaying: true` 或 `audioActive: true`（B 站常不注册 MediaSession），先 `keys(["back", "back"])` 退出播放页（或 `act({ action: "force_stop", app: "B站" })`）确认停播后，再发 `keys(["home"])` 并核对 `packageName` 已回到桌面且 `isPlaying: false`。
+3. **打开选定视频卡片**：B 站部分自绘卡片会静默忽略无障碍 `ACTION_CLICK`；若 `act({ action: "click", id })` 回执 `changed: false`、`navChanged: false` 或出现 `warning`，立刻依据 `ui_tree` 中当前 `focused` 卡片与目标卡片的相对位置，改用 `mcp__tv__keys`（方向键 + `ok`）选中并核验进入播放页（`focusedText` 变成播放页时间/进度或 `isPlaying: true`）后再汇报。
+4. **按老板口味主动挑片**：先调 `ui_tree({ maxNodes: 80 })` 读全屏推荐卡片标题（必要时先 `search_memory` 查老板的观影/B 站兴趣偏好），从中主动选最贴合口味的 1 个直接打开并验播，不在语音里反问推给老板选。
+
+### G. 中文搜索与文字输入
 1. 用 `ui_tree` 找到搜索框（`editable: true` 或搜索入口），先点击/聚焦输入框。
 2. 调用 `mcp__tv__act({ action: "set_text", id, text: "关键词", submit: true })`（TV 端会通过无痕 IME 桥接自动写入中文并恢复原搜狗输入法）。
 3. 再用 `ui_tree` 或 `screenshot` 核对搜索结果并选择播放。
