@@ -77,6 +77,9 @@ public final class TvAgentNotificationListenerService extends NotificationListen
             getContentResolver().registerContentObserver(
                     Settings.Secure.getUriFor(Settings.Secure.ACCESSIBILITY_ENABLED),
                     false, settingsObserver);
+            getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor(TvAgentAdbKeeper.KEY_ADB_ENABLED),
+                    false, settingsObserver);
         } catch (Throwable t) {
             Log.w(TvAgentSelfHealer.TAG, "registerContentObserver failed: " + t.getMessage());
         }

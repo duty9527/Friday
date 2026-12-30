@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="local.friday.tvagent"
-    android:versionCode="2"
-    android:versionName="2.0.0">
+    android:versionCode="3"
+    android:versionName="3.0.0">
 
     <uses-sdk
         android:minSdkVersion="30"
@@ -22,6 +22,10 @@
         android:icon="@android:drawable/ic_menu_view"
         android:label="Friday TV Agent"
         android:usesCleartextTraffic="true">
+
+        <uses-library
+            android:name="droidlogic.software.core"
+            android:required="false" />
 
         <service
             android:name=".TvAgentAccessibilityService"
@@ -64,6 +68,13 @@
                 android:name="android.view.im"
                 android:resource="@xml/ime_bridge" />
         </service>
+
+        <service
+            android:name=".TvAgentKeepAliveJobService"
+            android:directBootAware="true"
+            android:enabled="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <receiver
             android:name=".TvAgentBootReceiver"

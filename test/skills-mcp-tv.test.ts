@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { buildAgentSystemPrompts, realFactory } from '../src/agent.js';
 import { classifyMcpToolCs80Scene } from '../src/cs80-scene.js';
+import { resolveMcpVoiceActionAckText } from '../src/xiaoai/action-ack.js';
 import {
   buildMcpStatusView,
   createFridayMcpSessionBundle,
@@ -247,10 +248,13 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
   } | null;
   assert.equal(listRes?.result?.tools?.length, TOOL_DEFINITIONS.length);
 
-  // Mock HTTP TV Agent v2 + mock LX06 IR SSH
+  // Mock HTTP TV Agent v3 + mock LX06 IR SSH
   const requests: Array<{ path: string; method: string; body?: Record<string, unknown>; token?: string }> = [];
   const sshCommands: string[] = [];
   let awake = true;
+  let screenOff = false;
+  let tvServiceReady = true;
+  let helperReady = true;
   const mockConfig = {
     homeDir: '/tmp/unused',
     configPath: '/tmp/unused/config.json',
@@ -258,6 +262,7 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
     tvToken: 'SUPER_SECRET_TV_TOKEN_DO_NOT_LEAK',
     agentPort: 8989,
     irSshTarget: 'root@192.0.2.104',
+    adbTarget: '',
     appAliases: {
       'com.huawei.himovceie': ['tvbox', '影视仓'],
       'com.bili.tv.bili_tv_app': ['bili', 'b站'],
@@ -281,10 +286,21 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
       if (u.pathname === '/status') {
         return new Response(JSON.stringify({
           ok: true,
-          version: '2.0.0',
+          version: '3.0.0',
           awake,
+          screenOff,
           a11yBound: true,
           imeBridgeReady: true,
+          adbEnabled: true,
+          adbPortOpen: true,
+          tvServiceReady,
+          systemControlReady: true,
+          helperReady,
+          uinputReady: helperReady,
+          backlight: 100,
+          pictureMode: 'standard',
+          inputSource: 'android',
+          audioOutput: 'speaker',
           packageName: 'com.huawei.himovceie',
           focusedText: '历史',
           volume: 15,
@@ -295,6 +311,21 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
           playbackState: 'playing',
           isPlaying: true,
           apps: [{ packageName: 'com.huawei.himovceie', label: '影视仓' }],
+        }), { status: 200 });
+      }
+      if (u.pathname === '/display') {
+        return new Response(JSON.stringify({
+          ok: true,
+          version: '3.0.0',
+          tvServiceReady,
+          systemControlReady: true,
+          screenOff,
+          backlight: 100,
+          pictureMode: 'standard',
+          inputSource: 'android',
+          audioOutput: 'speaker',
+          helperReady,
+          uinputReady: helperReady,
         }), { status: 200 });
       }
       if (u.pathname === '/media') {
@@ -313,10 +344,23 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
         }), { status: 200 });
       }
       if (u.pathname === '/screenshot') {
-        return new Response(JSON.stringify({ ok: true, width: 960, height: 540, mimeType: 'image/jpeg', base64: 'RkFLRV9KUEVH' }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, source: 'helper_screencap', width: 960, height: 540, mimeType: 'image/jpeg', base64: 'RkFLRV9KUEVH' }), { status: 200 });
       }
       if (u.pathname === '/act') {
-        return new Response(JSON.stringify({ ok: true, action: body?.action, changed: true, packageName: 'com.huawei.himovceie' }), { status: 200 });
+        if (body?.action === 'sleep') {
+          awake = false;
+          return new Response(JSON.stringify({ ok: true, action: 'sleep', via: 'tvservice_5600' }), { status: 200 });
+        }
+        if (body?.action === 'wake') {
+          awake = true;
+          screenOff = false;
+          return new Response(JSON.stringify({ ok: true, action: 'wake' }), { status: 200 });
+        }
+        if (body?.action === 'display') {
+          if (typeof body.screenOff === 'boolean') screenOff = body.screenOff;
+          return new Response(JSON.stringify({ ok: true, action: 'display', ...body }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, action: body?.action, via: helperReady ? 'helper_uinput' : 'a11y_global', changed: true, packageName: 'com.huawei.himovceie' }), { status: 200 });
       }
       return new Response(JSON.stringify({ ok: false, error: 'not found' }), { status: 404 });
     },
@@ -330,6 +374,8 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
   const stJson = JSON.parse(stText);
   assert.equal(stJson.online, true);
   assert.equal(stJson.isPlaying, true);
+  assert.equal(stJson.helperReady, true);
+  assert.equal(stJson.backlight, 100);
   assert.equal(requests[0]?.token, 'SUPER_SECRET_TV_TOKEN_DO_NOT_LEAK');
 
   // power("on") when already awake is idempotent noop (0 IR frames sent!)
@@ -337,15 +383,44 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
   assert.equal(JSON.parse(firstText(pwrOnNoop)).noop, true);
   assert.equal(sshCommands.length, 0);
 
-  // power("off") sends LX06 IR power frame and verifies awake transitioned to false
-  const pwrOff = await executeTvTool('power', { state: 'off' }, deps);
-  const pwrOffJson = JSON.parse(firstText(pwrOff));
-  assert.equal(pwrOffJson.ok, true);
-  assert.equal(pwrOffJson.via, 'lx06_ir');
-  assert.equal(pwrOffJson.afterAwake, false);
+  // power("off") prefers native TvService STR sleep (0 IR frames sent!)
+  const pwrOffNative = await executeTvTool('power', { state: 'off' }, deps);
+  const pwrOffNativeJson = JSON.parse(firstText(pwrOffNative));
+  assert.equal(pwrOffNativeJson.ok, true);
+  assert.equal(pwrOffNativeJson.via, 'tvservice_5600');
+  assert.equal(pwrOffNativeJson.afterAwake, false);
+  assert.equal(sshCommands.length, 0);
+
+  // power("off") falls back to LX06 IR when tvServiceReady is false
+  awake = true;
+  tvServiceReady = false;
+  const pwrOffIr = await executeTvTool('power', { state: 'off' }, deps);
+  const pwrOffIrJson = JSON.parse(firstText(pwrOffIr));
+  assert.equal(pwrOffIrJson.ok, true);
+  assert.equal(pwrOffIrJson.via, 'lx06_ir');
+  assert.equal(pwrOffIrJson.afterAwake, false);
   assert.equal(sshCommands.length, 1);
   assert.match(sshCommands[0] ?? '', /ubus -t 3 call ir_agent play/);
   awake = true;
+  tvServiceReady = true;
+
+  // display: read state, enable screenOff audio-only mode, wake back via power("on") without IR, and adjust backlight/pictureMode/inputSource
+  const dispRead = await executeTvTool('display', {}, deps);
+  assert.equal(JSON.parse(firstText(dispRead)).backlight, 100);
+  await executeTvTool('display', { screenOff: true }, deps);
+  assert.equal(screenOff, true);
+  const wakeFromScreenOff = await executeTvTool('power', { state: 'on' }, deps);
+  assert.equal(JSON.parse(firstText(wakeFromScreenOff)).via, 'tvservice_4301_wake');
+  assert.equal(sshCommands.length, 1);
+  await executeTvTool('display', { backlight: 65, pictureMode: 'movie', eyeProtection: true, inputSource: 'hdmi1', audioOutput: 'arc' }, deps);
+  assert.deepEqual(requests.at(-1)?.body, {
+    action: 'display',
+    backlight: 65,
+    pictureMode: 'movie',
+    eyeProtection: true,
+    inputSource: 'hdmi1',
+    audioOutput: 'arc',
+  });
 
   // volume set & media seek
   await executeTvTool('volume', { level: 20 }, deps);
@@ -353,18 +428,36 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
   await executeTvTool('media', { command: 'seek', positionSec: 95.5 }, deps);
   assert.deepEqual(requests.at(-1)?.body, { action: 'media', op: 'seek', positionMs: 95500 });
 
-  // open_app resolves Chinese alias -> packageName
-  const appRes = await executeTvTool('open_app', { app: '影视仓' }, deps);
+  // open_app resolves Chinese alias -> packageName and forwards restart flag
+  const appRes = await executeTvTool('open_app', { app: '影视仓', restart: true }, deps);
   assert.equal(JSON.parse(firstText(appRes)).resolvedPackage, 'com.huawei.himovceie');
   assert.equal(requests.at(-1)?.body?.action, 'launch_app');
+  assert.equal(requests.at(-1)?.body?.restart, true);
 
-  // keys routes native sequence to :8989 and menu to LX06 IR
+  // keys routes native sequence, longPress, and menu to :8989 when helperReady=true (0 extra IR calls)
   await executeTvTool('keys', { keys: ['下*2', '确认'] }, deps);
   assert.equal(requests.at(-1)?.body?.action, 'sequence');
   assert.deepEqual(requests.at(-1)?.body?.keys, [{ key: 'down', count: 2 }, { key: 'ok', count: 1 }]);
 
-  const menuRes = await executeTvTool('keys', { keys: ['menu'] }, deps);
-  assert.equal(JSON.parse(firstText(menuRes)).steps[0].via, 'lx06_ir');
+  const longPressRes = await executeTvTool('keys', { keys: ['long_ok'] }, deps);
+  assert.equal(JSON.parse(firstText(longPressRes)).via, 'helper_uinput');
+  assert.equal(requests.at(-1)?.body?.longPress, true);
+
+  const menuNativeRes = await executeTvTool('keys', { keys: ['menu'] }, deps);
+  assert.equal(JSON.parse(firstText(menuNativeRes)).via, 'helper_uinput');
+  assert.equal(sshCommands.length, 1);
+
+  // When helperReady=false, menu automatically falls back to LX06 IR
+  helperReady = false;
+  const menuIrRes = await executeTvTool('keys', { keys: ['menu'] }, deps);
+  assert.equal(JSON.parse(firstText(menuIrRes)).steps[0].via, 'lx06_ir');
+  assert.equal(sshCommands.length, 2);
+  helperReady = true;
+
+  // act force_stop resolves app alias -> package
+  await executeTvTool('act', { action: 'force_stop', app: '影视仓' }, deps);
+  assert.equal(requests.at(-1)?.body?.action, 'force_stop');
+  assert.equal(requests.at(-1)?.body?.package, 'com.huawei.himovceie');
 
   // act clickText finds node in /tree and posts click with node id
   await executeTvTool('act', { action: 'click', clickText: '历史记录' }, deps);
@@ -388,17 +481,24 @@ test('3. TV MCP server tools & JSON-RPC 2.0 handlers: status, idempotent power+I
   assert.equal(shotImg.data, 'RkFLRV9KUEVH');
 });
 
-test('4. CS80 scene classifier for MCP TV tools distinguishes mutating vs read-only calls', () => {
+test('4. CS80 scene classifier & XiaoAI voice ack for MCP TV tools distinguish mutating vs read-only calls', () => {
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__status', {}), undefined);
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__ui_tree', {}), undefined);
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__screenshot', {}), undefined);
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__media', { command: 'status' }), undefined);
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__volume', {}), undefined);
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__display', {}), undefined);
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__volume', { level: 18 })?.scene, 'operating_tv');
+  assert.equal(classifyMcpToolCs80Scene('mcp__tv__display', { pictureMode: 'movie' })?.scene, 'operating_tv');
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__power', { state: 'on' })?.scene, 'operating_tv');
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__open_app', { app: '影视仓' })?.scene, 'operating_tv');
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__keys', { keys: ['ok'] })?.scene, 'operating_tv');
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__media', { command: 'pause' })?.scene, 'operating_tv');
+
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__display', {}), undefined);
+  assert.match(resolveMcpVoiceActionAckText('mcp__tv__display', { screenOff: true }) ?? '', /屏幕/);
+  assert.match(resolveMcpVoiceActionAckText('mcp__tv__display', { inputSource: 'hdmi1' }) ?? '', /信号源/);
+  assert.match(resolveMcpVoiceActionAckText('mcp__tv__display', { backlight: 60 }) ?? '', /画面/);
 });
 
 test('5. Live E2E: realFactory Router connects built-in stdio TV MCP server and executes mcp__tv__volume through SDK tool loop', async () => {

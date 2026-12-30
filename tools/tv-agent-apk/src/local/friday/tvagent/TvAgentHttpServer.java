@@ -41,7 +41,7 @@ import org.json.JSONException;
 
 public final class TvAgentHttpServer {
     public static final int PORT = 8989;
-    public static final String VERSION = "2.0.0";
+    public static final String VERSION = "3.0.0";
     private static final int MAX_HEADER_LINE_BYTES = 8192;
     private static final int MAX_HEADER_COUNT = 64;
     private static final int MAX_BODY_BYTES = 262_144;
@@ -236,6 +236,10 @@ public final class TvAgentHttpServer {
                 sendJson(client, 200, handleMedia());
                 return;
             }
+            if ("GET".equals(method) && "/display".equals(path)) {
+                sendJson(client, 200, handleDisplay());
+                return;
+            }
             if ("GET".equals(method) && "/tree".equals(path)) {
                 int maxNodes = parseIntParam(parsedUri, "maxNodes", 80);
                 sendJson(client, 200, handleTree(maxNodes));
@@ -245,7 +249,8 @@ public final class TvAgentHttpServer {
                 int maxWidth = parseIntParam(parsedUri, "maxWidth", 960);
                 int quality = parseIntParam(parsedUri, "quality", 70);
                 String savePath = parsedUri.getQueryParameter("savePath");
-                sendJson(client, 200, handleScreenshot(maxWidth, quality, savePath));
+                String sourcePref = parsedUri.getQueryParameter("source");
+                sendJson(client, 200, handleScreenshot(maxWidth, quality, savePath, sourcePref));
                 return;
             }
             if ("POST".equals(method) && "/act".equals(path)) {
@@ -322,6 +327,8 @@ public final class TvAgentHttpServer {
 
         JSONObject media = TvAgentMediaMonitor.getPlaybackState(ctx);
         JSONArray apps = TvAgentSelfHealer.getLaunchableApps(ctx);
+        JSONObject hw = TvAgentHardwareBridge.getHardwareState(ctx, false);
+        JSONObject helperHealth = TvAgentHelperClient.probeHealth(ctx, false);
 
         JSONObject res = new JSONObject();
         res.put("ok", true);
@@ -330,6 +337,11 @@ public final class TvAgentHttpServer {
         res.put("a11yBound", a11yBound);
         res.put("guardedLauncherEnabled", guardedLauncherEnabled);
         res.put("imeBridgeReady", TvAgentImeService.isBridgeAvailable(ctx));
+        res.put("adbEnabled", TvAgentAdbKeeper.isAdbEnabled(ctx));
+        res.put("adbPortOpen", TvAgentAdbKeeper.isAdbPortOpen());
+        res.put("helperReady", helperHealth.optBoolean("ok", false));
+        res.put("uinputReady", helperHealth.optBoolean("uinputReady", false));
+        copyHardwareInto(hw, res);
         res.put("packageName", pkg != null ? pkg : "");
         res.put("className", cls != null ? cls : "");
         res.put("focusedText", focusedText);
@@ -338,6 +350,44 @@ public final class TvAgentHttpServer {
         copyMediaInto(media, res);
         res.put("apps", apps);
         return res;
+    }
+
+    private static JSONObject handleDisplay() throws Exception {
+        Context ctx = appContext;
+        JSONObject res = new JSONObject();
+        res.put("ok", true);
+        res.put("version", VERSION);
+        res.put("awake", isScreenAwake(ctx));
+        JSONObject hw = TvAgentHardwareBridge.getHardwareState(ctx, true);
+        copyHardwareInto(hw, res);
+        if (hw.has("tvInputs")) {
+            res.put("tvInputs", hw.get("tvInputs"));
+        }
+        JSONObject helperHealth = TvAgentHelperClient.probeHealth(ctx, true);
+        res.put("helperReady", helperHealth.optBoolean("ok", false));
+        res.put("uinputReady", helperHealth.optBoolean("uinputReady", false));
+        if (helperHealth.optBoolean("ok", false)) {
+            JSONObject sysInfo = TvAgentHelperClient.getSysInfo(ctx);
+            if (sysInfo != null && sysInfo.optBoolean("ok", false)) {
+                res.put("sysInfo", sysInfo);
+            }
+        }
+        return res;
+    }
+
+    private static void copyHardwareInto(JSONObject hw, JSONObject dst) throws Exception {
+        if (hw == null || dst == null) return;
+        String[] fields = {
+                "tvServiceReady", "systemControlReady", "screenOff", "resolution",
+                "backlight", "pictureModeCode", "pictureMode",
+                "colorTempCode", "colorTemp", "eyeProtection", "hdrType",
+                "inputSourceId", "inputSource", "audioOutputId", "audioOutput"
+        };
+        for (String key : fields) {
+            if (hw.has(key)) {
+                dst.put(key, hw.get(key));
+            }
+        }
     }
 
     private static JSONObject handleMedia() throws Exception {
@@ -437,16 +487,10 @@ public final class TvAgentHttpServer {
         return svc.dumpTreeJson(maxNodes, awake);
     }
 
-    private static JSONObject handleScreenshot(int maxWidth, int quality, String savePath) throws Exception {
+    private static JSONObject handleScreenshot(int maxWidth, int quality, String savePath, String sourcePref) throws Exception {
         Context ctx = appContext;
         TvAgentSelfHealer.ensureAccessibilityEnabled(ctx);
         TvAgentAccessibilityService svc = waitForServiceIfHealing(ctx, 900L);
-        if (svc == null) {
-            JSONObject err = new JSONObject();
-            err.put("ok", false);
-            err.put("error", "AccessibilityService is not bound");
-            return err;
-        }
         Context storageCtx = ctx != null ? ctx : svc;
         File validatedOut = null;
         if (savePath != null && !savePath.trim().isEmpty()) {
@@ -455,7 +499,23 @@ public final class TvAgentHttpServer {
                 throw new SecurityException("savePath must stay within app filesDir or cacheDir");
             }
         }
-        JSONObject result = svc.takeScreenshotJson(maxWidth, quality);
+        JSONObject result = null;
+        boolean forceA11y = "a11y".equalsIgnoreCase(sourcePref != null ? sourcePref.trim() : "");
+        if (!forceA11y && TvAgentHelperClient.isHelperReady(ctx)) {
+            result = TvAgentHelperClient.captureScreenshotJpeg(ctx, maxWidth, quality);
+        }
+        if (result == null || !result.optBoolean("ok", false)) {
+            if (svc == null) {
+                JSONObject err = new JSONObject();
+                err.put("ok", false);
+                err.put("error", "AccessibilityService is not bound and helper screencap unavailable");
+                return err;
+            }
+            result = svc.takeScreenshotJson(maxWidth, quality);
+            if (result.optBoolean("ok", false) && !result.has("source")) {
+                result.put("source", "a11y");
+            }
+        }
         if (validatedOut != null && result.optBoolean("ok", true) && result.has("base64")) {
             byte[] jpeg = Base64.decode(result.getString("base64"), Base64.DEFAULT);
             File parent = validatedOut.getParentFile();
@@ -506,8 +566,48 @@ public final class TvAgentHttpServer {
 
         if ("wake".equals(action)) {
             boolean ok = TvAgentSelfHealer.wakeScreen(ctx);
+            if (TvAgentHardwareBridge.isScreenOffTracked()) {
+                TvAgentHardwareBridge.setScreenPower(true);
+            }
             res.put("ok", ok);
             res.put("detail", ok ? "wake_lock_acquired" : "wake_failed");
+            return res;
+        }
+
+        if ("sleep".equals(action)) {
+            return TvAgentHardwareBridge.sleepNow();
+        }
+
+        if ("screen_power".equals(action)) {
+            boolean on = body.optBoolean("on", true);
+            return TvAgentHardwareBridge.setScreenPower(on);
+        }
+
+        if ("display".equals(action)) {
+            return handleDisplayAct(ctx, body);
+        }
+
+        if ("force_stop".equals(action)) {
+            String pkg = body.optString("package", body.optString("pkg", "")).trim();
+            if (pkg.isEmpty()) {
+                res.put("ok", false);
+                res.put("detail", "force_stop requires package");
+                return res;
+            }
+            JSONObject helperRes = TvAgentHelperClient.forceStopPackage(ctx, pkg);
+            if (helperRes != null) {
+                return helperRes;
+            }
+            res.put("ok", false);
+            res.put("detail", "friday-tv-helper is not running on 127.0.0.1:8990");
+            return res;
+        }
+
+        if ("heal_adb".equals(action)) {
+            boolean ok = TvAgentAdbKeeper.ensureAdbEnabled(ctx, "http_api");
+            res.put("ok", ok);
+            res.put("adbEnabled", TvAgentAdbKeeper.isAdbEnabled(ctx));
+            res.put("adbPortOpen", TvAgentAdbKeeper.isAdbPortOpen());
             return res;
         }
 
@@ -529,8 +629,16 @@ public final class TvAgentHttpServer {
 
         if ("launch_app".equals(action)) {
             String pkg = body.optString("package", body.optString("pkg", "")).trim();
+            boolean restart = body.optBoolean("restart", false);
             long waitFgMs = clampLong(body.optLong("waitForegroundMs", 0L), 0L, 8000L);
             long settleMs = clampLong(body.optLong("settleMs", 300L), 0L, 2000L);
+            if (restart && !pkg.isEmpty()) {
+                JSONObject stopRes = TvAgentHelperClient.forceStopPackage(ctx, pkg);
+                res.put("forceStopped", stopRes != null && stopRes.optBoolean("ok", false));
+                if (stopRes != null && stopRes.optBoolean("ok", false)) {
+                    SystemClock.sleep(300L);
+                }
+            }
             boolean ok = TvAgentSelfHealer.launchApp(ctx, pkg);
             res.put("ok", ok);
             res.put("detail", (ok ? "launched:" : "launch_failed:") + pkg);
@@ -694,28 +802,36 @@ public final class TvAgentHttpServer {
         long intervalMs = clampLong(body.optLong("intervalMs", 110L), 0L, 2000L);
         long waitChangeMs = clampLong(body.optLong("waitChangeMs", 0L), 0L, 5000L);
         long settleMs = clampLong(body.optLong("settleMs", 200L), 0L, 2000L);
+        boolean longPress = body.optBoolean("longPress", false);
+        int durationMs = (int) clampLong(body.optLong("durationMs", longPress ? 800L : 0L), 0L, 5000L);
 
         res.put("key", rawKey);
         res.put("count", count);
+        if (longPress) res.put("longPress", true);
 
         long beforeVer = TvAgentAccessibilityService.getUiVersion();
         long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
         String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
         String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
-        boolean navOnly = isDirectionalKey(rawKey);
+        boolean navOnly = isDirectionalKey(rawKey) && !longPress;
 
         boolean allOk = true;
         String lastDetail = "";
-        if (("vol_up".equals(rawKey) || "volume_up".equals(rawKey)
+        String lastVia = "agent_native";
+        if (!longPress && ("vol_up".equals(rawKey) || "volume_up".equals(rawKey)
                 || "vol_down".equals(rawKey) || "volume_down".equals(rawKey)) && count > 1) {
             int delta = ("vol_up".equals(rawKey) || "volume_up".equals(rawKey)) ? count : -count;
             JSONObject volRes = TvAgentMediaMonitor.setVolume(ctx, null, null, delta, null, true);
             allOk = volRes.optBoolean("ok", false);
             lastDetail = volRes.optString("detail", "");
+            lastVia = volRes.optString("via", "audio_manager");
         } else {
             for (int i = 0; i < count; i++) {
-                JSONObject single = dispatchSingleNativeKey(ctx, svc, rawKey);
+                JSONObject single = dispatchSingleNativeKey(ctx, svc, rawKey, longPress, durationMs);
                 lastDetail = single.optString("detail", "");
+                if (!single.optString("via", "").isEmpty()) {
+                    lastVia = single.optString("via", lastVia);
+                }
                 if (!single.optBoolean("ok", false)) {
                     allOk = false;
                     break;
@@ -731,7 +847,7 @@ public final class TvAgentHttpServer {
             wr = svc.waitForUiChange(beforeVer, beforeNavVer, beforePc[0], beforePc[1], beforeFocused, waitChangeMs, settleMs, navOnly);
         }
         res.put("ok", allOk);
-        res.put("via", "agent_native");
+        res.put("via", lastVia);
         res.put("detail", allOk ? ("key_ok:" + rawKey + "x" + count + "(" + lastDetail + ")") : ("key_failed:" + rawKey + ":" + lastDetail));
         attachPostState(ctx, svc, wr, res);
         return res;
@@ -766,6 +882,8 @@ public final class TvAgentHttpServer {
             int stepCount = 1;
             long stepWaitChangeMs;
             long stepDelayMs = -1L;
+            boolean stepLongPress = false;
+            int stepDurationMs = 0;
 
             if (item instanceof String) {
                 stepKey = ((String) item).trim().toLowerCase(Locale.ROOT);
@@ -774,6 +892,8 @@ public final class TvAgentHttpServer {
                 JSONObject obj = (JSONObject) item;
                 stepKey = obj.optString("key", obj.optString("name", "")).trim().toLowerCase(Locale.ROOT);
                 stepCount = (int) clampLong(obj.optLong("count", 1L), 1L, MAX_KEY_COUNT);
+                stepLongPress = obj.optBoolean("longPress", false);
+                stepDurationMs = (int) clampLong(obj.optLong("durationMs", stepLongPress ? 800L : 0L), 0L, 5000L);
                 if (obj.has("waitChangeMs") && !obj.isNull("waitChangeMs")) {
                     stepWaitChangeMs = clampLong(obj.optLong("waitChangeMs", 0L), 0L, 5000L);
                 } else {
@@ -799,9 +919,9 @@ public final class TvAgentHttpServer {
                 long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
                 String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
                 String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
-                boolean navOnly = isDirectionalKey(stepKey);
+                boolean navOnly = isDirectionalKey(stepKey) && !stepLongPress;
 
-                JSONObject single = dispatchSingleNativeKey(ctx, svc, stepKey);
+                JSONObject single = dispatchSingleNativeKey(ctx, svc, stepKey, stepLongPress, stepDurationMs);
                 boolean stepOk = single.optBoolean("ok", false);
 
                 JSONObject stepLog = new JSONObject();
@@ -870,31 +990,122 @@ public final class TvAgentHttpServer {
         return 200L;
     }
 
+    private static JSONObject handleDisplayAct(Context ctx, JSONObject body) throws Exception {
+        JSONObject res = new JSONObject();
+        res.put("action", "display");
+        JSONArray ops = new JSONArray();
+        boolean anyApplied = false;
+        boolean allOk = true;
+
+        if (body.has("screenOff") && !body.isNull("screenOff")) {
+            anyApplied = true;
+            boolean screenOff = body.optBoolean("screenOff", false);
+            JSONObject r = TvAgentHardwareBridge.setScreenPower(!screenOff);
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+        if (body.has("backlight") && !body.isNull("backlight")) {
+            anyApplied = true;
+            JSONObject r = TvAgentHardwareBridge.setBacklight(body.optInt("backlight", 50));
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+        if (body.has("pictureMode") && !body.isNull("pictureMode")) {
+            anyApplied = true;
+            JSONObject r = TvAgentHardwareBridge.setPictureMode(body.optString("pictureMode", ""));
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+        if (body.has("colorTemp") && !body.isNull("colorTemp")) {
+            anyApplied = true;
+            JSONObject r = TvAgentHardwareBridge.setColorTemp(body.optString("colorTemp", ""));
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+        if (body.has("eyeProtection") && !body.isNull("eyeProtection")) {
+            anyApplied = true;
+            JSONObject r = TvAgentHardwareBridge.setEyeProtection(ctx, body.optBoolean("eyeProtection", false));
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+        if (body.has("audioOutput") && !body.isNull("audioOutput")) {
+            anyApplied = true;
+            JSONObject r = TvAgentHardwareBridge.setAudioOutput(body.optString("audioOutput", ""));
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+        if (body.has("inputSource") && !body.isNull("inputSource")) {
+            anyApplied = true;
+            JSONObject r = TvAgentHardwareBridge.switchInputSource(ctx, body.optString("inputSource", ""));
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+        if (body.has("ledMode") && !body.isNull("ledMode")) {
+            anyApplied = true;
+            JSONObject r = TvAgentHardwareBridge.setLedMode(
+                    body.optInt("ledMode", 0),
+                    body.optInt("ledFrequency", 0));
+            ops.put(r);
+            if (!r.optBoolean("ok", false)) allOk = false;
+        }
+
+        if (!anyApplied) {
+            return handleDisplay();
+        }
+        res.put("ok", allOk);
+        res.put("ops", ops);
+        copyHardwareInto(TvAgentHardwareBridge.getHardwareState(ctx, false), res);
+        return res;
+    }
+
     private static JSONObject dispatchSingleNativeKey(
             Context ctx,
             TvAgentAccessibilityService svc,
-            String key) throws Exception {
+            String key,
+            boolean longPress,
+            int durationMs) throws Exception {
         JSONObject out = new JSONObject();
-        if ("vol_up".equals(key) || "volume_up".equals(key)) {
-            return TvAgentMediaMonitor.setVolume(ctx, null, null, 1, null, true);
+        if (!longPress) {
+            if ("vol_up".equals(key) || "volume_up".equals(key)) {
+                return TvAgentMediaMonitor.setVolume(ctx, null, null, 1, null, true);
+            }
+            if ("vol_down".equals(key) || "volume_down".equals(key)) {
+                return TvAgentMediaMonitor.setVolume(ctx, null, null, -1, null, true);
+            }
+            if ("mute".equals(key)) {
+                return TvAgentMediaMonitor.setVolume(ctx, null, null, null, Boolean.TRUE, true);
+            }
+            if ("unmute".equals(key)) {
+                return TvAgentMediaMonitor.setVolume(ctx, null, null, null, Boolean.FALSE, true);
+            }
+            if ("play".equals(key) || "pause".equals(key) || "play_pause".equals(key)
+                    || "stop".equals(key) || "next".equals(key) || "previous".equals(key) || "prev".equals(key)) {
+                return TvAgentMediaMonitor.controlMedia(ctx, key, null, null);
+            }
         }
-        if ("vol_down".equals(key) || "volume_down".equals(key)) {
-            return TvAgentMediaMonitor.setVolume(ctx, null, null, -1, null, true);
-        }
-        if ("mute".equals(key)) {
-            return TvAgentMediaMonitor.setVolume(ctx, null, null, null, Boolean.TRUE, true);
-        }
-        if ("unmute".equals(key)) {
-            return TvAgentMediaMonitor.setVolume(ctx, null, null, null, Boolean.FALSE, true);
-        }
-        if ("play".equals(key) || "pause".equals(key) || "play_pause".equals(key)
-                || "stop".equals(key) || "next".equals(key) || "previous".equals(key) || "prev".equals(key)) {
-            return TvAgentMediaMonitor.controlMedia(ctx, key, null, null);
-        }
+
         int globalId = mapGlobalAction(key);
-        if (globalId == -1) {
+        boolean preferHelper = longPress || globalId == -1 || TvAgentHelperClient.isUinputReady(ctx);
+        if (preferHelper && TvAgentHelperClient.isHelperReady(ctx)) {
+            JSONObject helperRes = TvAgentHelperClient.injectKey(ctx, key, longPress, durationMs);
+            if (helperRes != null && helperRes.optBoolean("ok", false)) {
+                return helperRes;
+            }
+            if (globalId == -1 || longPress) {
+                out.put("ok", false);
+                out.put("via", "helper_failed");
+                out.put("detail", helperRes != null
+                        ? helperRes.optString("detail", "helper_key_failed:" + key)
+                        : ("helper_unavailable_for:" + key + (longPress ? ":longPress" : "")));
+                return out;
+            }
+        }
+
+        if (globalId == -1 || longPress) {
             out.put("ok", false);
-            out.put("detail", "unsupported_native_key:" + key);
+            out.put("detail", longPress
+                    ? ("longPress requires friday-tv-helper:" + key)
+                    : ("unsupported_native_key:" + key));
             return out;
         }
         boolean ok = false;
@@ -905,6 +1116,7 @@ public final class TvAgentHttpServer {
             ok = TvAgentSelfHealer.launchHomeFallback(ctx);
         }
         out.put("ok", ok);
+        out.put("via", "a11y_global");
         out.put("detail", (ok ? "global:" : "global_failed:") + key);
         return out;
     }

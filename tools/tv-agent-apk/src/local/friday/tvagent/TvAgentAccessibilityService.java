@@ -4,13 +4,18 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.accessibilityservice.GestureDescription;
 import android.content.Intent;
+import android.database.ContentObserver;
 import android.graphics.Bitmap;
 import android.graphics.ColorSpace;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
+import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -53,6 +58,7 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
     private final Object executorLock = new Object();
     private volatile ExecutorService screenshotExecutor = Executors.newSingleThreadExecutor();
     private final Object screenshotLock = new Object();
+    private ContentObserver adbSettingsObserver;
 
     private static final class ScreenshotCache {
         final long atMs;
@@ -207,6 +213,30 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
             Log.w(TvAgentSelfHealer.TAG, "setServiceInfo warning: " + t.getMessage());
         }
         TvAgentHttpServer.ensureStarted(getApplicationContext());
+        TvAgentAdbKeeper.ensureAdbEnabled(getApplicationContext(), "a11y_connected");
+        TvAgentAdbKeeper.scheduleJobs(getApplicationContext());
+        registerAdbObserver();
+    }
+
+    private void registerAdbObserver() {
+        try {
+            if (adbSettingsObserver != null) {
+                getContentResolver().unregisterContentObserver(adbSettingsObserver);
+                adbSettingsObserver = null;
+            }
+            adbSettingsObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange, Uri uri) {
+                    TvAgentAdbKeeper.ensureAdbEnabled(getApplicationContext(), "a11y_observer");
+                }
+            };
+            getContentResolver().registerContentObserver(
+                    Settings.Global.getUriFor(TvAgentAdbKeeper.KEY_ADB_ENABLED),
+                    false,
+                    adbSettingsObserver);
+        } catch (Throwable t) {
+            Log.w(TvAgentSelfHealer.TAG, "registerAdbObserver warning: " + t.getMessage());
+        }
     }
 
     @Override
@@ -483,6 +513,13 @@ public final class TvAgentAccessibilityService extends AccessibilityService {
 
     private void releaseResources() {
         latestNodes = Collections.emptyMap();
+        if (adbSettingsObserver != null) {
+            try {
+                getContentResolver().unregisterContentObserver(adbSettingsObserver);
+            } catch (Throwable ignored) {
+            }
+            adbSettingsObserver = null;
+        }
         synchronized (screenshotLock) {
             lastScreenshot = null;
         }

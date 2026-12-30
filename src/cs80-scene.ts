@@ -304,8 +304,18 @@ export function classifyMcpToolCs80Scene(
     return cmd === 'status' ? undefined : { scene: 'operating_tv', caption: '正在控制客厅电视播放…' };
   }
   if (action === 'volume') {
-    const mutates = args?.level !== undefined || args?.delta !== undefined || args?.mute !== undefined;
+    const mutates = args?.level !== undefined || args?.percent !== undefined || args?.delta !== undefined || args?.mute !== undefined;
     return mutates ? { scene: 'operating_tv', caption: '正在调节电视音量…' } : undefined;
+  }
+  if (action === 'display') {
+    const mutates = args?.screenOff !== undefined
+      || args?.backlight !== undefined
+      || args?.pictureMode !== undefined
+      || args?.colorTemp !== undefined
+      || args?.eyeProtection !== undefined
+      || args?.inputSource !== undefined
+      || args?.audioOutput !== undefined;
+    return mutates ? { scene: 'operating_tv', caption: '正在调节电视画面与信号源…' } : undefined;
   }
   if (action === 'power' || action === 'open_app' || action === 'keys' || action === 'act') {
     return { scene: 'operating_tv', caption: '正在操控客厅电视…' };

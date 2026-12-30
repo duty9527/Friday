@@ -29,7 +29,7 @@ const execFileAsync = promisify(execFile);
 
 export const SERVER_INFO = Object.freeze({
   name: 'friday-tv-mcp',
-  version: '1.0.0',
+  version: '2.0.0',
 });
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -75,7 +75,16 @@ const NATIVE_AGENT_KEYS = new Set([
   'play', 'pause', 'play_pause', 'stop', 'next', 'previous',
 ]);
 
+const HELPER_NATIVE_KEYS = new Set([
+  'menu', 'source', 'settings', 'info', 'del', 'escape', 'search',
+  'page_up', 'page_down', 'channel_up', 'channel_down',
+]);
+
 const IR_ONLY_KEYS = new Set(['power', 'power_alt', 'menu', 'source']);
+
+const HELPER_BOOTSTRAP_COOLDOWN_MS = 5 * 60 * 1000;
+let lastHelperBootstrapAtMs = 0;
+let helperBootstrapInFlight = null;
 
 const TV_KEY_ALIASES = new Map([
   ['up', 'up'], ['dpad_up', 'up'], ['上', 'up'], ['向上', 'up'], ['往上', 'up'], ['上键', 'up'], ['方向上', 'up'],
@@ -97,7 +106,16 @@ const TV_KEY_ALIASES = new Map([
   ['stop', 'stop'], ['停止', 'stop'], ['停止播放', 'stop'],
   ['next', 'next'], ['下一集', 'next'], ['下一首', 'next'], ['下一个', 'next'],
   ['previous', 'previous'], ['prev', 'previous'], ['上一集', 'previous'], ['上一首', 'previous'], ['上一个', 'previous'],
-  ['menu', 'menu'], ['菜单', 'menu'], ['设置', 'menu'], ['选项', 'menu'],
+  ['menu', 'menu'], ['菜单', 'menu'], ['选项', 'menu'],
+  ['settings', 'settings'], ['设置', 'settings'], ['系统设置', 'settings'],
+  ['info', 'info'], ['信息', 'info'], ['详情', 'info'],
+  ['del', 'del'], ['backspace', 'del'], ['删除', 'del'], ['退格', 'del'],
+  ['escape', 'escape'], ['取消', 'escape'],
+  ['search', 'search'], ['搜索', 'search'],
+  ['page_up', 'page_up'], ['上一页翻页', 'page_up'], ['上翻页', 'page_up'],
+  ['page_down', 'page_down'], ['下一页翻页', 'page_down'], ['下翻页', 'page_down'],
+  ['channel_up', 'channel_up'], ['频道加', 'channel_up'], ['下一个频道', 'channel_up'],
+  ['channel_down', 'channel_down'], ['频道减', 'channel_down'], ['上一个频道', 'channel_down'],
   ['power', 'power'], ['电源', 'power'], ['开关', 'power'], ['开关机', 'power'], ['待机', 'power'],
   ['power_alt', 'power_alt'], ['备用电源', 'power_alt'],
   ['source', 'source'], ['信号源', 'source'], ['输入源', 'source'], ['hdmi', 'source'],
@@ -120,7 +138,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'power',
-    description: 'Idempotently power the TV on, off, or toggle. Checks :8989 awake state first to avoid turning an already-on TV off; uses LX06 IR power frame when toggling hardware power.',
+    description: 'Idempotently power the TV on, off, or toggle. Uses native Xiaomi TvService STR sleep for "off" when :8989 is online (falling back to LX06 IR if needed), and wakes or sends LX06 IR power for "on".',
     inputSchema: {
       type: 'object',
       properties: {
@@ -131,6 +149,23 @@ export const TOOL_DEFINITIONS = [
         },
       },
       required: ['state'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'display',
+    description: 'Read or control native TV hardware display/input/audio-output settings (zero-root): screen-off audio-only mode (息屏听歌), backlight brightness (0..100), picture mode (standard/movie/game/bright/soft/colorful/monitor/sports/user), color temperature (standard/warm/cool), eye protection, direct HDMI/AV/home input switching, and speaker/HDMI ARC audio output.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        screenOff: { type: 'boolean', description: 'Set true to turn LCD panel & backlight off while keeping TV awake and audio playing (息屏听歌); set false to turn screen back on and restore saved backlight.' },
+        backlight: { type: 'integer', minimum: 0, maximum: 100, description: 'Exact TV backlight brightness (0..100).' },
+        pictureMode: { type: 'string', description: 'Picture preset: standard/标准, movie/电影, game/游戏, bright/鲜艳, soft/柔和, colorful/炫彩, monitor/显示器, sports/体育, user/自定义.' },
+        colorTemp: { type: 'string', description: 'Color temperature: standard/标准, warm/暖色, cool/冷色, warmer/偏暖, cooler/偏冷.' },
+        eyeProtection: { type: 'boolean', description: 'Toggle low-blue-light eye protection mode (护眼模式).' },
+        inputSource: { type: 'string', description: 'Direct input switch: hdmi1, hdmi2, av1, or android/home.' },
+        audioOutput: { type: 'string', description: 'Audio output device: speaker/本机扬声器 or arc/HDMI ARC.' },
+      },
       additionalProperties: false,
     },
   },
@@ -168,11 +203,12 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'open_app',
-    description: 'Launch a TV app by Chinese/English alias (e.g. 影视仓, B站, YouTube, 直播, 桌面) or Android package name, waiting until it reaches foreground. Pass listApps=true to list installed apps.',
+    description: 'Launch (or force-stop and restart) a TV app by Chinese/English alias (e.g. 影视仓, B站, YouTube, 直播, 桌面) or Android package name, waiting until it reaches foreground. Pass listApps=true to list installed apps.',
     inputSchema: {
       type: 'object',
       properties: {
         app: { type: 'string', description: 'App alias, display name, or Android package name.' },
+        restart: { type: 'boolean', description: 'Force-stop the app first via helper before relaunching (useful when an app freezes/black-screens).' },
         listApps: { type: 'boolean', description: 'Set true to return installed launchable apps and aliases without launching.' },
         waitForegroundMs: { type: 'integer', minimum: 0, maximum: 8000, description: 'Event-driven foreground wait timeout in ms (default 4000).' },
         settleMs: { type: 'integer', minimum: 0, maximum: 2000, description: 'Post-foreground settle delay in ms (default 350).' },
@@ -182,7 +218,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'keys',
-    description: 'Send one or more TV remote keys (e.g. ["down*2","ok"] or ["back"]) via native event-driven injection on :8989 (returns updated focus/foreground state), or via LX06 IR for menu/source/useIr.',
+    description: 'Send one or more TV remote keys (e.g. ["down*2","ok"], ["menu"], or [{key:"ok",longPress:true}]) via native :8989 agent + local uinput helper (supports menu, source, settings, del, page/channel keys, and longPress), falling back to LX06 IR when helper is offline or useIr=true.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -190,7 +226,7 @@ export const TOOL_DEFINITIONS = [
           type: 'array',
           minItems: 1,
           maxItems: 20,
-          description: 'Ordered list of keys (strings like "down", "down*2", "ok", "back", "home", "menu" or objects {key, count?, waitChangeMs?, delayMs?}).',
+          description: 'Ordered list of keys (strings like "down", "down*2", "ok", "long_ok", "back", "home", "menu", "source", "settings" or objects {key, count?, longPress?, durationMs?, waitChangeMs?, delayMs?}).',
           items: {
             oneOf: [
               { type: 'string' },
@@ -199,6 +235,8 @@ export const TOOL_DEFINITIONS = [
                 properties: {
                   key: { type: 'string' },
                   count: { type: 'integer', minimum: 1, maximum: 20 },
+                  longPress: { type: 'boolean' },
+                  durationMs: { type: 'integer', minimum: 400, maximum: 4500 },
                   waitChangeMs: { type: 'integer', minimum: 0, maximum: 5000 },
                   delayMs: { type: 'integer', minimum: 0, maximum: 5000 },
                 },
@@ -230,13 +268,13 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'act',
-    description: 'Perform a UI action on the TV: click (by node id, clickText, or x/y), focus (by id), set_text (Chinese/Unicode input via invisible IME bridge, auto-restoring user IME), scroll, global action, open_uri, or wake.',
+    description: 'Perform a UI or system action on the TV: click (by node id, clickText, or x/y), focus (by id), set_text (Chinese/Unicode input via invisible IME bridge, auto-restoring user IME), scroll, global action, open_uri, force_stop (kill a stuck app by package or alias), or wake.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['click', 'focus', 'set_text', 'scroll', 'global', 'open_uri', 'wake'],
+          enum: ['click', 'focus', 'set_text', 'scroll', 'global', 'open_uri', 'force_stop', 'wake'],
           description: 'Action type.',
         },
         id: { type: 'string', description: 'Node id from ui_tree (for click/focus/set_text/scroll).' },
@@ -249,7 +287,8 @@ export const TOOL_DEFINITIONS = [
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Scroll direction for action="scroll".' },
         name: { type: 'string', description: 'Global action name for action="global" (back, home, recents, notifications, power_dialog).' },
         uri: { type: 'string', description: 'Deep-link URI for action="open_uri".' },
-        package: { type: 'string', description: 'Optional target Android package for action="open_uri".' },
+        package: { type: 'string', description: 'Optional target Android package for action="open_uri" or action="force_stop".' },
+        app: { type: 'string', description: 'Optional app alias or name for action="force_stop".' },
         waitChangeMs: { type: 'integer', minimum: 0, maximum: 5000, description: 'Wait up to N ms for UI change after action (default 1000).' },
       },
       required: ['action'],
@@ -299,19 +338,29 @@ export function parseKeySequence(rawKeys) {
   for (const item of rawKeys) {
     let rawKey = '';
     let count = 1;
+    let longPress = false;
+    let durationMs;
     let waitChangeMs;
     let delayMs;
     if (typeof item === 'string') {
-      const m = /^(.+?)(?:\*|×|x)(\d+)$/i.exec(item.trim());
+      let token = item.trim();
+      const longPrefix = /^(?:long[_\-\s]+|长按)(.+)$/i.exec(token);
+      if (longPrefix) {
+        longPress = true;
+        token = longPrefix[1].trim();
+      }
+      const m = /^(.+?)(?:\*|×|x)(\d+)$/i.exec(token);
       if (m) {
         rawKey = m[1].trim();
         count = clampInt(m[2], 1, 1, MAX_SEQUENCE_PRESSES);
       } else {
-        rawKey = item.trim();
+        rawKey = token;
       }
     } else if (item && typeof item === 'object' && !Array.isArray(item)) {
       rawKey = String(item.key ?? '').trim();
       if (item.count !== undefined) count = clampInt(item.count, 1, 1, MAX_SEQUENCE_PRESSES);
+      if (item.longPress !== undefined) longPress = Boolean(item.longPress);
+      if (item.durationMs !== undefined) durationMs = clampInt(item.durationMs, 800, 400, 4500);
       if (item.waitChangeMs !== undefined) waitChangeMs = clampInt(item.waitChangeMs, 0, 0, 5000);
       if (item.delayMs !== undefined) delayMs = clampInt(item.delayMs, 0, 0, 5000);
     } else {
@@ -328,6 +377,8 @@ export function parseKeySequence(rawKeys) {
     steps.push({
       key: canonical,
       count,
+      ...(longPress ? { longPress: true } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
       ...(waitChangeMs !== undefined ? { waitChangeMs } : {}),
       ...(delayMs !== undefined ? { delayMs } : {}),
     });
@@ -393,6 +444,7 @@ export function loadTvMcpConfig(homeDir) {
   const tvToken = (process.env.FRIDAY_TV_TOKEN?.trim() || String(disk.tvToken ?? '').trim());
   const agentPort = clampInt(process.env.FRIDAY_TV_PORT ?? disk.agentPort, DEFAULT_AGENT_PORT, 1, 65535);
   const irSshTarget = (process.env.FRIDAY_TV_IR_SSH?.trim() || String(disk.irSshTarget ?? disk.sshTarget ?? '').trim());
+  const adbTarget = (process.env.FRIDAY_TV_ADB_TARGET?.trim() || String(disk.adbTarget ?? '').trim());
   const customAliases = (disk.appAliases && typeof disk.appAliases === 'object' && !Array.isArray(disk.appAliases))
     ? disk.appAliases
     : {};
@@ -410,6 +462,7 @@ export function loadTvMcpConfig(homeDir) {
     tvToken,
     agentPort,
     irSshTarget,
+    adbTarget,
     appAliases: mergedAliases,
   };
 }
@@ -534,6 +587,47 @@ async function tvHttpRequest(cfg, path, { method = 'GET', body, timeoutMs = AGEN
   }
 }
 
+async function defaultAdbBootstrap(adbTarget) {
+  const target = String(adbTarget ?? '').trim();
+  if (!target || !/^[A-Za-z0-9._:-]+$/.test(target)) return false;
+  const shellCmd = [
+    'if [ ! -w /dev/uinput ] && [ -x /data/local/tmp/rootnow ]; then /data/local/tmp/rootnow chgrp shell /dev/uinput >/dev/null 2>&1 || true; fi',
+    'if [ -x /data/local/tmp/friday-tv-helper ]; then',
+    '  TOK="$(am broadcast -a local.friday.tvagent.GET_TOKEN -n local.friday.tvagent/.TvAgentBootReceiver 2>/dev/null | sed -n \'s/.*data="\\([^"]*\\)".*/\\1/p\' | head -n 1)"',
+    '  if [ -n "$TOK" ]; then umask 077; printf "%s\\n" "$TOK" > /data/local/tmp/friday-tv-helper.token; chmod 0600 /data/local/tmp/friday-tv-helper.token; fi',
+    '  if [ -f /data/local/tmp/friday-tv-helper.pid ]; then kill "$(cat /data/local/tmp/friday-tv-helper.pid 2>/dev/null)" 2>/dev/null || true; sleep 0.2; fi',
+    '  /data/local/tmp/friday-tv-helper --daemon',
+    '  sleep 0.3',
+    '  if [ -x /data/local/tmp/rootnow ] && [ -f /data/local/tmp/friday-tv-helper.pid ] && [ -f /sys/fs/cgroup/cgroup.procs ]; then',
+    '    /data/local/tmp/rootnow sh -c "echo $(cat /data/local/tmp/friday-tv-helper.pid) > /sys/fs/cgroup/cgroup.procs" >/dev/null 2>&1 || true',
+    '  fi',
+    'fi',
+  ].join('\n');
+  try {
+    await execFileAsync('adb', ['connect', target], { timeout: 5_000, maxBuffer: 64 * 1024 });
+    await execFileAsync('adb', ['-s', target, 'shell', shellCmd], { timeout: 10_000, maxBuffer: 128 * 1024 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function maybeBootstrapHelper(cfg, probe, deps = {}) {
+  if (!probe?.online || probe.data?.helperReady || !cfg.adbTarget) return false;
+  const now = Date.now();
+  if (helperBootstrapInFlight) return helperBootstrapInFlight;
+  if (!deps.adbBootstrap && (now - lastHelperBootstrapAtMs) < HELPER_BOOTSTRAP_COOLDOWN_MS) return false;
+  lastHelperBootstrapAtMs = now;
+  const bootstrapFn = deps.adbBootstrap ?? defaultAdbBootstrap;
+  helperBootstrapInFlight = Promise.resolve()
+    .then(() => bootstrapFn(cfg.adbTarget))
+    .catch(() => false)
+    .finally(() => {
+      helperBootstrapInFlight = null;
+    });
+  return helperBootstrapInFlight;
+}
+
 async function probeStatus(cfg, deps) {
   try {
     const data = await tvHttpRequest(cfg, '/status', { method: 'GET', timeoutMs: PROBE_TIMEOUT_MS }, deps);
@@ -562,6 +656,21 @@ function summarizeStatus(probe, cfg, includeApps = false) {
     awake: Boolean(d.awake),
     a11yBound: Boolean(d.a11yBound),
     imeBridgeReady: Boolean(d.imeBridgeReady),
+    ...(d.adbEnabled !== undefined ? { adbEnabled: Boolean(d.adbEnabled) } : {}),
+    ...(d.adbPortOpen !== undefined ? { adbPortOpen: Boolean(d.adbPortOpen) } : {}),
+    ...(d.tvServiceReady !== undefined ? { tvServiceReady: Boolean(d.tvServiceReady) } : {}),
+    ...(d.systemControlReady !== undefined ? { systemControlReady: Boolean(d.systemControlReady) } : {}),
+    ...(d.helperReady !== undefined ? { helperReady: Boolean(d.helperReady) } : {}),
+    ...(d.uinputReady !== undefined ? { uinputReady: Boolean(d.uinputReady) } : {}),
+    ...(d.screenOff !== undefined ? { screenOff: Boolean(d.screenOff) } : {}),
+    ...(d.resolution ? { resolution: d.resolution } : {}),
+    ...(d.backlight !== undefined ? { backlight: d.backlight } : {}),
+    ...(d.pictureMode ? { pictureMode: d.pictureMode } : {}),
+    ...(d.colorTemp ? { colorTemp: d.colorTemp } : {}),
+    ...(d.eyeProtection !== undefined ? { eyeProtection: Boolean(d.eyeProtection) } : {}),
+    ...(d.hdrType ? { hdrType: d.hdrType } : {}),
+    ...(d.inputSource ? { inputSource: d.inputSource } : {}),
+    ...(d.audioOutput ? { audioOutput: d.audioOutput } : {}),
     packageName: d.packageName ?? '',
     className: d.className ?? '',
     focusedText: d.focusedText ?? '',
@@ -670,8 +779,9 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
       }
       const before = await probeStatus(cfg, deps);
       const isAwake = before.online && Boolean(before.data?.awake);
+      const isScreenOff = before.online && Boolean(before.data?.screenOff);
 
-      if (state === 'on' && isAwake) {
+      if (state === 'on' && isAwake && !isScreenOff) {
         return {
           content: [{ type: 'text', text: JSON.stringify({ ok: true, noop: true, state: 'on', detail: 'TV is already on and awake', awake: true, online: true }, null, 2) }],
         };
@@ -682,20 +792,67 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
         };
       }
 
-      // If turning on while HTTP agent is already awake-reachable in sleep mode, try wake first if IR is unconfigured.
-      if (state === 'on' && before.online && !isAwake && !cfg.irSshTarget) {
-        const wakeRes = await tvHttpRequest(cfg, '/act', { method: 'POST', body: { action: 'wake' } }, deps);
-        await sleepFn(600);
-        const after = await probeStatus(cfg, deps);
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ ok: Boolean(wakeRes.ok), via: 'agent_wake', requested: state, beforeAwake: isAwake, afterOnline: after.online, afterAwake: Boolean(after.data?.awake) }, null, 2) }],
-        };
+      // If turning on while screen was turned off via audio-only mode (4301), restore screen immediately without IR!
+      if (state === 'on' && before.online && (isScreenOff || !isAwake)) {
+        try {
+          const wakeRes = await tvHttpRequest(cfg, '/act', { method: 'POST', body: { action: 'wake' } }, deps);
+          await sleepFn(deps.powerVerifyDelayMs ?? 600);
+          const after = await probeStatus(cfg, deps);
+          const afterAwake = after.online && Boolean(after.data?.awake) && !Boolean(after.data?.screenOff);
+          if (wakeRes.ok && afterAwake) {
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  ok: true,
+                  via: isScreenOff ? 'tvservice_4301_wake' : 'agent_wake',
+                  requested: state,
+                  beforeAwake: isAwake,
+                  afterOnline: after.online,
+                  afterAwake,
+                }, null, 2),
+              }],
+            };
+          }
+        } catch {
+          // Fall through to IR power if agent wake did not restore display
+        }
+      }
+
+      // For turning off (or toggle while awake) when :8989 reports tvServiceReady, prefer deterministic native STR sleep (TvService 5600) over IR!
+      if ((state === 'off' || (state === 'toggle' && isAwake)) && before.online && before.data?.tvServiceReady) {
+        try {
+          const sleepRes = await tvHttpRequest(cfg, '/act', { method: 'POST', body: { action: 'sleep' } }, deps);
+          if (sleepRes?.ok) {
+            await sleepFn(deps.powerVerifyDelayMs ?? 1600);
+            const after = await probeStatus(cfg, deps);
+            const afterAwake = after.online && Boolean(after.data?.awake);
+            if (!afterAwake) {
+              return {
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    ok: true,
+                    requested: state,
+                    via: sleepRes.via || 'tvservice_5600',
+                    beforeOnline: before.online,
+                    beforeAwake: isAwake,
+                    afterOnline: after.online,
+                    afterAwake: false,
+                  }, null, 2),
+                }],
+              };
+            }
+          }
+        } catch {
+          // Fall through to LX06 IR fallback
+        }
       }
 
       if (!cfg.irSshTarget) {
         return {
           isError: true,
-          content: [{ type: 'text', text: 'Cannot toggle hardware TV power: irSshTarget is not configured in mcp/tv/config.json' }],
+          content: [{ type: 'text', text: 'Cannot toggle hardware TV power: native sleep unavailable and irSshTarget is not configured in mcp/tv/config.json' }],
         };
       }
 
@@ -703,6 +860,9 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
       await sleepFn(deps.powerVerifyDelayMs ?? 1800);
       const after = await probeStatus(cfg, deps);
       const afterAwake = after.online && Boolean(after.data?.awake);
+      if (state === 'on' && after.online && !after.data?.helperReady && cfg.adbTarget) {
+        void maybeBootstrapHelper(cfg, after, deps);
+      }
       return {
         content: [{
           type: 'text',
@@ -718,6 +878,30 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
           }, null, 2),
         }],
       };
+    }
+
+    case 'display': {
+      const hasMutation = args.screenOff !== undefined
+        || args.backlight !== undefined
+        || args.pictureMode !== undefined
+        || args.colorTemp !== undefined
+        || args.eyeProtection !== undefined
+        || args.inputSource !== undefined
+        || args.audioOutput !== undefined;
+      if (!hasMutation) {
+        const info = await tvHttpRequest(cfg, '/display', { method: 'GET' }, deps);
+        return { content: [{ type: 'text', text: JSON.stringify(info, null, 2) }] };
+      }
+      const body = { action: 'display' };
+      if (args.screenOff !== undefined) body.screenOff = Boolean(args.screenOff);
+      if (args.backlight !== undefined) body.backlight = clampInt(args.backlight, 50, 0, 100);
+      if (args.pictureMode !== undefined) body.pictureMode = String(args.pictureMode).trim();
+      if (args.colorTemp !== undefined) body.colorTemp = String(args.colorTemp).trim();
+      if (args.eyeProtection !== undefined) body.eyeProtection = Boolean(args.eyeProtection);
+      if (args.inputSource !== undefined) body.inputSource = String(args.inputSource).trim();
+      if (args.audioOutput !== undefined) body.audioOutput = String(args.audioOutput).trim();
+      const res = await tvHttpRequest(cfg, '/act', { method: 'POST', body }, deps);
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
     }
 
     case 'volume': {
@@ -794,11 +978,16 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
       }
       const waitForegroundMs = clampInt(args.waitForegroundMs, 4000, 0, 8000);
       const settleMs = clampInt(args.settleMs, 350, 0, 2000);
+      const restart = Boolean(args.restart);
+      if (restart && statusProbe.online && !statusProbe.data?.helperReady && cfg.adbTarget) {
+        await maybeBootstrapHelper(cfg, statusProbe, deps);
+      }
       const res = await tvHttpRequest(cfg, '/act', {
         method: 'POST',
         body: {
           action: 'launch_app',
           package: resolved.packageName,
+          ...(restart ? { restart: true } : {}),
           waitForegroundMs,
           settleMs,
         },
@@ -818,13 +1007,33 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
         return { isError: true, content: [{ type: 'text', text: parsed.error }] };
       }
       const useIr = Boolean(args.useIr);
-      const hasIrOnly = parsed.steps.some(step => IR_ONLY_KEYS.has(step.key));
-      const allNative = !useIr && parsed.steps.every(step => NATIVE_AGENT_KEYS.has(step.key));
+      const needsHelper = !useIr && parsed.steps.some(step => Boolean(step.longPress) || HELPER_NATIVE_KEYS.has(step.key));
+      let helperReady = false;
+      if (needsHelper) {
+        let probe = await probeStatus(cfg, deps);
+        helperReady = probe.online && Boolean(probe.data?.helperReady);
+        if (!helperReady && probe.online && cfg.adbTarget) {
+          const booted = await maybeBootstrapHelper(cfg, probe, deps);
+          if (booted) {
+            probe = await probeStatus(cfg, deps);
+            helperReady = probe.online && Boolean(probe.data?.helperReady);
+          }
+        }
+      }
+
+      const isStepNative = step => {
+        if (useIr) return false;
+        if (step.longPress) return helperReady;
+        if (NATIVE_AGENT_KEYS.has(step.key)) return true;
+        if (HELPER_NATIVE_KEYS.has(step.key)) return helperReady;
+        return false;
+      };
+      const allNative = !useIr && parsed.steps.every(isStepNative);
 
       if (allNative) {
         if (parsed.steps.length === 1) {
           const only = parsed.steps[0];
-          const defaultWait = ['ok', 'back', 'home', 'recents'].includes(only.key) ? 900 : 450;
+          const defaultWait = ['ok', 'back', 'home', 'recents', 'menu', 'source', 'settings'].includes(only.key) ? 900 : 450;
           const waitChangeMs = only.waitChangeMs ?? clampInt(args.waitChangeMs, defaultWait, 0, 5000);
           const intervalMs = clampInt(args.intervalMs, 140, 0, 2000);
           const res = await tvHttpRequest(cfg, '/act', {
@@ -833,10 +1042,12 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
               action: 'key',
               key: only.key,
               count: only.count,
+              ...(only.longPress ? { longPress: true } : {}),
+              ...(only.durationMs !== undefined ? { durationMs: only.durationMs } : {}),
               intervalMs,
               waitChangeMs,
             },
-            timeoutMs: Math.max(AGENT_TIMEOUT_MS, only.count * intervalMs + waitChangeMs + 3000),
+            timeoutMs: Math.max(AGENT_TIMEOUT_MS, only.count * (intervalMs + (only.durationMs ?? 0)) + waitChangeMs + 3000),
           }, deps);
           return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
         }
@@ -857,8 +1068,21 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
         return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
       }
 
-      // Mixed or IR-forced / IR-only sequence: execute step by step routing each step appropriately.
-      if ((useIr || hasIrOnly) && !cfg.irSshTarget) {
+      // Check if any non-native step cannot be satisfied by IR (e.g. longPress or non-IR helper-only key when helper is offline)
+      const unsupportedWithoutHelper = parsed.steps.find(step => !isStepNative(step) && (step.longPress || !IR_PRESET_KEYS[step.key]));
+      if (unsupportedWithoutHelper) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: `Key "${unsupportedWithoutHelper.key}"${unsupportedWithoutHelper.longPress ? ' (longPress)' : ''} requires friday-tv-helper running on the TV (127.0.0.1:8990).`,
+          }],
+        };
+      }
+
+      // Mixed or IR-forced / IR-fallback sequence: execute step by step routing each step appropriately.
+      const hasIrStep = useIr || parsed.steps.some(step => !isStepNative(step));
+      if (hasIrStep && !cfg.irSshTarget) {
         return {
           isError: true,
           content: [{ type: 'text', text: 'Requested IR key requires irSshTarget configured in mcp/tv/config.json' }],
@@ -868,13 +1092,20 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
       const intervalMs = clampInt(args.intervalMs, 240, 50, 2000);
       for (const step of parsed.steps) {
         for (let i = 0; i < step.count; i++) {
-          if (useIr || IR_ONLY_KEYS.has(step.key)) {
+          if (useIr || !isStepNative(step)) {
             results.push(await sendIrKey(cfg, step.key, deps));
           } else {
             const waitChangeMs = step.waitChangeMs ?? clampInt(args.waitChangeMs, 450, 0, 5000);
             results.push(await tvHttpRequest(cfg, '/act', {
               method: 'POST',
-              body: { action: 'key', key: step.key, count: 1, waitChangeMs },
+              body: {
+                action: 'key',
+                key: step.key,
+                count: 1,
+                ...(step.longPress ? { longPress: true } : {}),
+                ...(step.durationMs !== undefined ? { durationMs: step.durationMs } : {}),
+                waitChangeMs,
+              },
             }, deps));
           }
           if (step.delayMs || intervalMs) {
@@ -911,13 +1142,28 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
 
     case 'act': {
       const action = String(args.action ?? '').trim().toLowerCase();
-      if (!['click', 'focus', 'set_text', 'scroll', 'global', 'open_uri', 'wake'].includes(action)) {
+      if (!['click', 'focus', 'set_text', 'scroll', 'global', 'open_uri', 'force_stop', 'wake'].includes(action)) {
         return { isError: true, content: [{ type: 'text', text: `Unsupported act action "${action}"` }] };
       }
       const waitChangeMs = clampInt(args.waitChangeMs, 1000, 0, 5000);
       const body = { action, waitChangeMs };
 
-      if (action === 'click') {
+      if (action === 'force_stop') {
+        let pkg = typeof args.package === 'string' ? args.package.trim() : '';
+        if (!pkg && typeof args.app === 'string' && args.app.trim()) {
+          const probe = await probeStatus(cfg, deps);
+          const installed = probe.online && Array.isArray(probe.data?.apps) ? probe.data.apps : [];
+          const resolved = resolveAppPackage(args.app, cfg, installed);
+          if (!resolved) {
+            return { isError: true, content: [{ type: 'text', text: `Could not resolve app "${args.app}" for force_stop` }] };
+          }
+          pkg = resolved.packageName;
+        }
+        if (!pkg) {
+          return { isError: true, content: [{ type: 'text', text: 'force_stop requires package or app' }] };
+        }
+        body.package = pkg;
+      } else if (action === 'click') {
         if (typeof args.clickText === 'string' && args.clickText.trim() && !args.id) {
           const tree = await tvHttpRequest(cfg, '/tree?maxNodes=180', { method: 'GET' }, deps);
           const hit = findNodeByText(tree.nodes, args.clickText);

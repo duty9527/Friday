@@ -203,8 +203,22 @@ export function resolveMcpVoiceActionAckText(
     return cmd === 'status' ? undefined : '好的，正在控制电视播放。';
   }
   if (action === 'volume') {
-    const mutates = args?.level !== undefined || args?.delta !== undefined || args?.mute !== undefined;
+    const mutates = args?.level !== undefined || args?.percent !== undefined || args?.delta !== undefined || args?.mute !== undefined;
     return mutates ? '好的，正在调节电视音量。' : undefined;
+  }
+  if (action === 'display') {
+    const mutates = args?.screenOff !== undefined
+      || args?.backlight !== undefined
+      || args?.pictureMode !== undefined
+      || args?.colorTemp !== undefined
+      || args?.eyeProtection !== undefined
+      || args?.inputSource !== undefined
+      || args?.audioOutput !== undefined;
+    if (!mutates) return undefined;
+    if (args?.screenOff === true) return '好的，正在关闭电视屏幕，保留声音播放。';
+    if (args?.screenOff === false) return '好的，正在点亮电视屏幕。';
+    if (args?.inputSource !== undefined) return '好的，正在切换电视信号源。';
+    return '好的，正在调整电视画面设置。';
   }
   if (action === 'power') {
     const state = String(args?.state ?? '').trim().toLowerCase();
