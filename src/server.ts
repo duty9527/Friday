@@ -10,7 +10,9 @@ import { DEFAULT_RESUME_EXTEND_MS } from './orchestrator/worker-runner.js';
 import { buildExecutionTraceBundle } from './execution-trace.js';
 import { buildTaskDetail } from './mindmap/trace-parser.js';
 import { buildMindmapSnapshot } from './mindmap-flow.js';
+import { buildMcpStatusView } from './mcp.js';
 import { listPluginViews, runPlugin } from './plugin.js';
+import { buildSkillsStatusView, readSkillView } from './skills.js';
 import { integer, REQUEST_LIMIT, RESPONSE_LIMIT, socketPath, text, type Response } from './protocol.js';
 import type { UsagePrefsPatch } from './store.js';
 import type { ThinkingLevel, UsageCurrency, UsageGranularity, WorkflowCandidate } from './view.js';
@@ -370,6 +372,20 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
           );
           case 'timer-remove': return { removed: coordinator.removeTimer(text(command.id, 'id', 128)) };
           case 'plugin-list': return listPluginViews(home);
+          case 'skills-mcp-status': {
+            const skills = buildSkillsStatusView(home);
+            const mcp = await buildMcpStatusView(home, { probe: Boolean(command.probe) });
+            return {
+              skills: skills.skills,
+              skillDiagnostics: skills.diagnostics,
+              mcp,
+            };
+          }
+          case 'skill-read': return readSkillView(
+            home,
+            text(command.name, 'name', 64),
+            command.path === undefined ? undefined : text(command.path, 'path', 256),
+          );
           case 'plugin-run': return await runPlugin(
             home,
             text(command.plugin, 'plugin', 64),

@@ -481,6 +481,50 @@ export interface PluginView {
   /** @deprecated Raw plugin source is omitted from /api/view. */
   sourceCode?: string;
 }
+export interface SkillStatusView {
+  name: string;
+  description: string;
+  source: 'builtin' | 'user';
+  memberAllowed: boolean;
+  disableModelInvocation: boolean;
+  contentBytes: number;
+}
+export interface McpServerProbeView {
+  ok: boolean;
+  latencyMs: number;
+  toolCount?: number;
+  tools?: string[];
+  error?: string;
+}
+export interface McpServerStatusView {
+  name: string;
+  enabled: boolean;
+  transport: 'stdio' | 'http';
+  exposure: 'direct' | 'deferred' | 'codemode' | 'hidden';
+  scope: 'builtin' | 'user';
+  memberAllowed: boolean;
+  toolPrefix: string;
+  description?: string;
+  targetHint?: string;
+  probe?: McpServerProbeView;
+}
+export interface SkillsMcpStatusView {
+  skills: SkillStatusView[];
+  skillDiagnostics: Array<{ type: string; message: string }>;
+  mcp: {
+    servers: McpServerStatusView[];
+    errors: string[];
+    autoEnableCodemode: boolean;
+    configExists: boolean;
+  };
+}
+export interface SkillReadView {
+  name: string;
+  description: string;
+  relativePath: string;
+  truncated: boolean;
+  content: string;
+}
 export interface VoiceprintProfileView {
   id: string;
   name: string;

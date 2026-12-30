@@ -31,6 +31,7 @@ import {
   ArrowUpIcon,
   BikeIcon,
   BluetoothIcon,
+  BookOpenIcon,
   CheckIcon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
@@ -66,6 +67,7 @@ import {
   ViewFullButton,
   type FullContentPayload,
 } from '@/components/shared/FullContentViewer';
+import { SkillsMcpPanel } from '@/components/hubs/SkillsMcpPanel';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -269,6 +271,7 @@ export function PluginHub() {
   const detailPlugin = detailPluginName ? plugins.find(p => p.name === detailPluginName) : undefined;
   const detailClassified = detailPlugin ? classifyPluginActions(detailPlugin) : undefined;
   const detailSpecs = detailPlugin ? getPluginSpecs(detailPlugin) : [];
+  const isSkillsMcpView = pluginSurface === 'skills-mcp';
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden md:flex-row [&_button]:select-none [&_[role=button]]:select-none">
@@ -345,19 +348,36 @@ export function PluginHub() {
           </div>
         </div>
 
-        {/* Pinned Catalog Button */}
-        <div className="shrink-0 border-t pt-2">
+        {/* Pinned Catalog & Skills/MCP Buttons */}
+        <div className="shrink-0 space-y-1 border-t pt-2">
+          <Button
+            size="xs"
+            aria-label="Skills 与 MCP"
+            variant={isSkillsMcpView ? 'default' : 'outline'}
+            className={`w-full justify-start gap-2 ${sidebarCollapsed ? 'px-2 justify-center' : ''}`}
+            onClick={() => {
+              setDetailPluginName(null);
+              setPluginSurface('skills-mcp');
+            }}
+          >
+            <BookOpenIcon aria-hidden="true" className="size-3.5 shrink-0" />
+            {!sidebarCollapsed && (
+              <span className="flex flex-1 items-center justify-between text-xs">
+                <span>Skills &amp; MCP</span>
+              </span>
+            )}
+          </Button>
           <Button
             size="xs"
             aria-label="插件目录"
-            variant={pluginSurface === 'catalog' || !activeSurfaceMeta ? 'default' : 'outline'}
+            variant={pluginSurface === 'catalog' || (!activeSurfaceMeta && !isSkillsMcpView) ? 'default' : 'outline'}
             className={`w-full justify-start gap-2 ${sidebarCollapsed ? 'px-2 justify-center' : ''}`}
             onClick={() => {
               setDetailPluginName(null);
               setPluginSurface('catalog');
             }}
           >
-            <LayoutGridIcon className="size-3.5 shrink-0" />
+            <LayoutGridIcon aria-hidden="true" className="size-3.5 shrink-0" />
             {!sidebarCollapsed && (
               <span className="flex flex-1 items-center justify-between text-xs">
                 <span>插件目录</span>
@@ -370,7 +390,22 @@ export function PluginHub() {
 
       {/* Right Main Stage */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        {activeSurfaceMeta ? (
+        {isSkillsMcpView ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-2">
+              <div className="flex items-center gap-2">
+                <Button size="xs" variant="ghost" onClick={() => setPluginSurface('catalog')}>
+                  <ArrowLeftIcon aria-hidden="true" className="size-3.5" />
+                  <span>目录</span>
+                </Button>
+                <span className="text-xs font-medium text-muted-foreground">Skills &amp; MCP</span>
+              </div>
+            </div>
+            <div data-testid="plugin-hub-scroll" className="min-h-0 flex-1 overflow-y-auto overscroll-contain pe-1 pt-3">
+              <SkillsMcpPanel />
+            </div>
+          </div>
+        ) : activeSurfaceMeta ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-2">
               <div className="flex items-center gap-2">

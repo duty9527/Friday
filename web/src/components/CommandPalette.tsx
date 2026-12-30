@@ -1,5 +1,6 @@
 import {
   ActivityIcon,
+  BookOpenIcon,
   BrainIcon,
   ClockIcon,
   CompassIcon,
@@ -43,6 +44,7 @@ export function CommandPalette() {
     commandOpen,
     setCommandOpen,
     setActiveHub,
+    openPluginHub,
     leftCollapsed,
     setLeftCollapsed,
     rightCollapsed,
@@ -77,6 +79,13 @@ export function CommandPalette() {
       group: 'navigation',
       icon: <PlugIcon className="size-4" />,
       onSelect: () => setActiveHub('plugin'),
+    },
+    {
+      value: 'hub-m3-skills-mcp',
+      label: '查看 Skills 与 MCP 状态',
+      group: 'navigation',
+      icon: <BookOpenIcon className="size-4" />,
+      onSelect: () => openPluginHub('skills-mcp'),
     },
     {
       value: 'hub-m4-im',

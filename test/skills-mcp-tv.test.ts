@@ -8,6 +8,7 @@ import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { buildAgentSystemPrompts, realFactory } from '../src/agent.js';
 import { classifyMcpToolCs80Scene } from '../src/cs80-scene.js';
 import {
+  buildMcpStatusView,
   createFridayMcpSessionBundle,
   isBuiltinTvMcpConfigured,
   listEnabledMcpServerNames,
@@ -16,9 +17,11 @@ import {
 } from '../src/mcp.js';
 import {
   buildRouterSkillsPrompt,
+  buildSkillsStatusView,
   discoverSkills,
   MEMBER_ALLOWED_SKILLS,
   readSkillFile,
+  readSkillView,
 } from '../src/skills.js';
 import {
   encodeXiaomiIrFrame,
@@ -40,25 +43,39 @@ async function withTmpHome<T>(prefix: string, fn: (home: string) => Promise<T>):
 
 test('1. Skills discovery, user override, member allowlist, prompt summary, and sandboxed readSkillFile', async () => {
   await withTmpHome('friday-skills-', async home => {
-    // Built-in tv-control skill is discovered automatically
+    // Built-in skills (tv-control, camera-control, miot-home) are discovered automatically
     const base = discoverSkills(home);
     assert.ok(base.skills.some(s => s.name === 'tv-control'), 'built-in tv-control skill must be discovered');
+    assert.ok(base.skills.some(s => s.name === 'camera-control'), 'built-in camera-control skill must be discovered');
+    assert.ok(base.skills.some(s => s.name === 'miot-home'), 'built-in miot-home skill must be discovered');
 
     const promptSummary = buildRouterSkillsPrompt(home);
     assert.match(promptSummary, /tv-control:/);
+    assert.match(promptSummary, /camera-control:/);
+    assert.match(promptSummary, /miot-home:/);
     assert.ok(promptSummary.length <= 1_600);
 
-    // Full Router prompt includes tv-control skill summary and stays within prompt diet
+    // Full Router prompt includes skill summaries and stays within prompt diet
     const routerPrompt = buildAgentSystemPrompts({ home, role: 'router', native: false }).systemPrompt;
     assert.match(routerPrompt, /read_skill/);
     assert.match(routerPrompt, /tv-control/);
+    assert.match(routerPrompt, /camera-control/);
+    assert.match(routerPrompt, /miot-home/);
 
-    // Read built-in tv-control SKILL.md
+    // Read built-in SKILL.md files
     const tvSkill = readSkillFile(home, 'tv-control');
     assert.equal(tvSkill.name, 'tv-control');
     assert.equal(tvSkill.relativePath, 'SKILL.md');
     assert.match(tvSkill.content, /mcp__tv__volume/);
     assert.match(tvSkill.content, /mcp__tv__power/);
+
+    const camSkill = readSkillFile(home, 'camera-control');
+    assert.match(camSkill.content, /presets/);
+    assert.match(camSkill.content, /privacy/);
+
+    const miotSkill = readSkillFile(home, 'miot-home');
+    assert.match(miotSkill.content, /protectedDevices/);
+    assert.match(miotSkill.content, /create-schedule/);
 
     // User skill overrides built-in skill of same name and adds private skills
     const privateDir = join(home, 'skills', 'owner-secret');
@@ -74,10 +91,26 @@ test('1. Skills discovery, user override, member allowlist, prompt summary, and 
     assert.equal(merged.skills.find(s => s.name === 'tv-control')?.description, 'Custom TV override');
     assert.ok(merged.skills.some(s => s.name === 'owner-secret'));
 
-    // Member allowlist exposes only household-safe skills
+    // Member allowlist exposes only household-safe skills (miot-home + tv-control; hides camera-control & owner-secret)
     const memberSkills = discoverSkills(home, { allowedSkills: MEMBER_ALLOWED_SKILLS });
-    assert.deepEqual(memberSkills.skills.map(s => s.name), ['tv-control']);
+    assert.deepEqual(memberSkills.skills.map(s => s.name), ['miot-home', 'tv-control']);
     assert.throws(() => readSkillFile(home, 'owner-secret', undefined, { allowedSkills: MEMBER_ALLOWED_SKILLS }), /Unknown skill/);
+    assert.throws(() => readSkillFile(home, 'camera-control', undefined, { allowedSkills: MEMBER_ALLOWED_SKILLS }), /Unknown skill/);
+
+    // UI status & read views redact host filesystem paths
+    const statusView = buildSkillsStatusView(home);
+    const statusJson = JSON.stringify(statusView);
+    assert.equal(statusJson.includes(home), false, 'status view must not leak home directory path');
+    const tvStatus = statusView.skills.find(s => s.name === 'tv-control');
+    assert.equal(tvStatus?.source, 'user');
+    assert.equal(tvStatus?.memberAllowed, true);
+    const camStatus = statusView.skills.find(s => s.name === 'camera-control');
+    assert.equal(camStatus?.source, 'builtin');
+    assert.equal(camStatus?.memberAllowed, false);
+
+    const readView = readSkillView(home, 'camera-control');
+    assert.equal('filePath' in (readView as unknown as Record<string, unknown>), false);
+    assert.equal('baseDir' in (readView as unknown as Record<string, unknown>), false);
 
     // Supporting file inside skill dir is readable; traversal & symlink escape are blocked
     const subFile = readSkillFile(home, 'owner-secret', 'notes.md');
@@ -136,6 +169,47 @@ test('2. MCP config loader: conditional built-in tv activation, mcp.json overrid
     } finally {
       if (savedEnvHost !== undefined) process.env.FRIDAY_TV_HOST = savedEnvHost;
     }
+  });
+});
+
+test('2b. buildMcpStatusView redacts secrets/query strings and live stdio probe discovers built-in TV MCP tools', async () => {
+  await withTmpHome('friday-mcp-status-', async home => {
+    await mkdir(join(home, 'mcp', 'tv'), { recursive: true });
+    await writeFile(join(home, 'mcp', 'tv', 'config.json'), JSON.stringify({
+      tvHost: '192.0.2.182',
+      tvToken: 'TOP_SECRET_TV_TOKEN_123456',
+    }));
+    await writeFile(join(home, 'mcp.json'), JSON.stringify({
+      mcpServers: {
+        remote_docs: {
+          url: 'https://user:pass@docs.example.com/mcp?api_key=SECRET_QUERY_KEY',
+          headers: { Authorization: 'Bearer SECRET_HEADER_TOKEN' },
+          exposure: 'deferred',
+          description: 'Docs server',
+        },
+      },
+    }));
+
+    const view = await buildMcpStatusView(home, { probe: true });
+    const serialized = JSON.stringify(view);
+    assert.equal(serialized.includes('TOP_SECRET_TV_TOKEN_123456'), false);
+    assert.equal(serialized.includes('SECRET_QUERY_KEY'), false);
+    assert.equal(serialized.includes('SECRET_HEADER_TOKEN'), false);
+    assert.equal(serialized.includes('user:pass'), false);
+    assert.equal(serialized.includes(home), false);
+
+    const remote = view.servers.find(s => s.name === 'remote_docs');
+    assert.equal(remote?.targetHint, 'https://docs.example.com/mcp');
+    assert.equal(remote?.exposure, 'deferred');
+
+    const tv = view.servers.find(s => s.name === 'tv');
+    assert.equal(tv?.scope, 'builtin');
+    assert.equal(tv?.targetHint, 'builtin: tv-server.mjs');
+    assert.equal(tv?.memberAllowed, true);
+    assert.equal(tv?.probe?.ok, true, `expected TV MCP probe ok, got error: ${tv?.probe?.error}`);
+    assert.equal(tv?.probe?.toolCount, TOOL_DEFINITIONS.length);
+    assert.ok(tv?.probe?.tools?.includes('status'));
+    assert.ok(tv?.probe?.tools?.includes('volume'));
   });
 });
 

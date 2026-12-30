@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -6,6 +6,7 @@ import {
   type LoadSkillsResult,
   type Skill,
 } from '@earendil-works/pi-coding-agent';
+import type { SkillReadView, SkillStatusView } from './view.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BUILTIN_SKILLS_DIR = resolve(REPO_ROOT, 'skills');
@@ -14,7 +15,7 @@ const MAX_ROUTER_SKILL_DESC_CHARS = 180;
 const MAX_ROUTER_SKILLS_PROMPT_CHARS = 1_600;
 
 /** Household-safe skills exposed to family members on shared voice channels. */
-export const MEMBER_ALLOWED_SKILLS: ReadonlySet<string> = new Set(['tv-control']);
+export const MEMBER_ALLOWED_SKILLS: ReadonlySet<string> = new Set(['tv-control', 'miot-home']);
 
 export interface SkillDiscoveryOptions {
   allowedSkills?: ReadonlySet<string>;
@@ -166,5 +167,64 @@ export function readSkillFile(
     relativePath: cleanRel,
     content,
     truncated,
+  };
+}
+
+function redactHostPath(message: string, home: string): string {
+  const resolvedHome = resolve(home);
+  return message
+    .split(resolvedHome).join('<home>')
+    .split(REPO_ROOT).join('<repo>');
+}
+
+/**
+ * Builds a redacted, UI-safe status list of discovered Agent Skills (never exposes host paths).
+ */
+export function buildSkillsStatusView(
+  home: string,
+  options?: SkillDiscoveryOptions,
+): { skills: SkillStatusView[]; diagnostics: Array<{ type: string; message: string }> } {
+  const { skills, diagnostics } = discoverSkills(home, options);
+  return {
+    skills: skills.map(skill => {
+      let contentBytes = 0;
+      try {
+        contentBytes = statSync(skill.filePath).size;
+      } catch {
+        contentBytes = 0;
+      }
+      const source: 'builtin' | 'user' = skill.sourceInfo.scope === 'user' ? 'user' : 'builtin';
+      return {
+        name: skill.name,
+        description: skill.description,
+        source,
+        memberAllowed: MEMBER_ALLOWED_SKILLS.has(skill.name),
+        disableModelInvocation: skill.disableModelInvocation,
+        contentBytes,
+      };
+    }),
+    diagnostics: diagnostics.map(d => ({
+      type: d.type,
+      message: redactHostPath(d.message, home),
+    })),
+  };
+}
+
+/**
+ * Reads a skill document for Web UI presentation, omitting host filesystem paths.
+ */
+export function readSkillView(
+  home: string,
+  name: string,
+  relativePath?: string,
+  options?: SkillDiscoveryOptions,
+): SkillReadView {
+  const file = readSkillFile(home, name, relativePath, options);
+  return {
+    name: file.name,
+    description: file.description,
+    relativePath: file.relativePath,
+    truncated: file.truncated,
+    content: file.content,
   };
 }

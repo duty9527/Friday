@@ -5,7 +5,7 @@
   "entry": "index.mjs",
   "runtime": "in-process",
   "voiceFastpath": true,
-  "promptHint": "本地控制小米智能家居与 BE6500 Pro 中枢：支持蓝牙 Mesh 中枢状态与批量开关（mesh）、米家自动化极客版规则/定时/变量/日志与 8086 入口（geek）、本地米家场景触发（scene）、设备直控（set/get/devices/cook/command/say）及 protectedDevices 防误关保护。音箱喊话/原文 TTS 播报统一用 say（默认客厅 LX06 走 mibrain text_to_speech，指定 device=\"卧室小爱\" 时走 OH2P 原文播报）；command 对 LX06 仅用于发送小爱 NLP 自然语言指令（mibrain ai_service），勿用于喊话。",
+  "promptHint": "全屋米家控制与 BE6500 Pro 中枢：蓝牙 Mesh 批量开关、极客版规则/日志/变量、本地场景、空气炸锅、红外空调及小爱原字喊话（say）vs NLP（command）；详细规范与防误关红线见 miot-home 技能。",
   "actions": ["status", "dashboard", "mesh", "geek", "scene", "devices", "get", "set", "cook", "action", "command", "say", "config"],
   "actionSpecs": [
     {

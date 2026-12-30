@@ -657,6 +657,13 @@ export async function startWeb(options: StartWebOptions): Promise<{ url: string;
           case '/api/work': command = { command: 'get', taskId: search.get('taskId') }; break;
           case '/api/timers': command = { command: 'timer-list' }; break;
           case '/api/plugins': command = { command: 'plugin-list' }; break;
+          case '/api/skills-mcp': {
+            const skillName = search.get('skill')?.trim();
+            command = skillName
+              ? { command: 'skill-read', name: skillName }
+              : { command: 'skills-mcp-status', probe: search.get('probe') === '1' || search.get('probe') === 'true' };
+            break;
+          }
           case '/api/im-channels': command = { command: 'im-list' }; break;
           case '/api/models': command = { command: 'model-hub' }; break;
           case '/api/blog-status': command = { command: 'blog-status' }; break;
