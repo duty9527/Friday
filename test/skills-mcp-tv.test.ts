@@ -495,10 +495,15 @@ test('4. CS80 scene classifier & XiaoAI voice ack for MCP TV tools distinguish m
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__keys', { keys: ['ok'] })?.scene, 'operating_tv');
   assert.equal(classifyMcpToolCs80Scene('mcp__tv__media', { command: 'pause' })?.scene, 'operating_tv');
 
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__power', { state: 'off' }), '好的，开始关闭电视。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__open_app', { app: '影视仓' }), '好的，开始打开电视应用。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__open_app', { listApps: true }), undefined);
   assert.equal(resolveMcpVoiceActionAckText('mcp__tv__display', {}), undefined);
-  assert.match(resolveMcpVoiceActionAckText('mcp__tv__display', { screenOff: true }) ?? '', /屏幕/);
-  assert.match(resolveMcpVoiceActionAckText('mcp__tv__display', { inputSource: 'hdmi1' }) ?? '', /信号源/);
-  assert.match(resolveMcpVoiceActionAckText('mcp__tv__display', { backlight: 60 }) ?? '', /画面/);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__display', { screenOff: true }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__display', { inputSource: 'hdmi1' }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__display', { backlight: 60 }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__keys', { keys: ['ok'] }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__act', { action: 'click', clickText: '全屏' }), undefined);
 });
 
 test('5. Live E2E: realFactory Router connects built-in stdio TV MCP server and executes mcp__tv__volume through SDK tool loop', async () => {

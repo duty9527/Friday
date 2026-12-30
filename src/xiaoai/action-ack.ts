@@ -187,8 +187,10 @@ export function resolveVoiceActionAckText(
 }
 
 /**
- * Resolves a concise XiaoAI pre-action spoken confirmation for mutating MCP tool calls
- * (e.g. `mcp__tv__power`, `mcp__tv__open_app`), returning undefined for read-only/fast queries.
+ * Resolves a concise XiaoAI pre-action spoken confirmation ONLY for genuinely slow TV MCP
+ * operations (`mcp__tv__power` and `mcp__tv__open_app`). Fast sub-second local controls
+ * (`keys`, `act`, `volume`, `media`, `display`) and read-only queries (`status`, `ui_tree`,
+ * `screenshot`, `open_app` with `listApps`) run silently so XiaoAI speaks only the final result.
  */
 export function resolveMcpVoiceActionAckText(
   toolName: string,
@@ -197,36 +199,17 @@ export function resolveMcpVoiceActionAckText(
   const clean = toolName.trim().toLowerCase();
   if (!clean.startsWith('mcp__tv__')) return undefined;
   const action = clean.slice('mcp__tv__'.length);
-  if (action === 'status' || action === 'ui_tree' || action === 'screenshot') return undefined;
-  if (action === 'media') {
-    const cmd = String(args?.command ?? 'status').trim().toLowerCase();
-    return cmd === 'status' ? undefined : '好的，正在控制电视播放。';
-  }
-  if (action === 'volume') {
-    const mutates = args?.level !== undefined || args?.percent !== undefined || args?.delta !== undefined || args?.mute !== undefined;
-    return mutates ? '好的，正在调节电视音量。' : undefined;
-  }
-  if (action === 'display') {
-    const mutates = args?.screenOff !== undefined
-      || args?.backlight !== undefined
-      || args?.pictureMode !== undefined
-      || args?.colorTemp !== undefined
-      || args?.eyeProtection !== undefined
-      || args?.inputSource !== undefined
-      || args?.audioOutput !== undefined;
-    if (!mutates) return undefined;
-    if (args?.screenOff === true) return '好的，正在关闭电视屏幕，保留声音播放。';
-    if (args?.screenOff === false) return '好的，正在点亮电视屏幕。';
-    if (args?.inputSource !== undefined) return '好的，正在切换电视信号源。';
-    return '好的，正在调整电视画面设置。';
-  }
   if (action === 'power') {
     const state = String(args?.state ?? '').trim().toLowerCase();
     if (state === 'off') return '好的，开始关闭电视。';
     if (state === 'on') return '好的，开始打开电视。';
     return '好的，开始切换电视电源。';
   }
-  if (action === 'open_app') return '好的，开始打开电视应用。';
-  if (action === 'keys' || action === 'act') return '好的，开始操作电视。';
+  if (action === 'open_app') {
+    if (args?.listApps === true || String(args?.app ?? '').trim().toLowerCase() === 'list') {
+      return undefined;
+    }
+    return '好的，开始打开电视应用。';
+  }
   return undefined;
 }

@@ -20,13 +20,18 @@ import {
 test('1. action-ack classifies device-control/write vs read-only fast queries and sanitizes custom ack', () => {
   assert.equal(resolveMcpVoiceActionAckText('mcp__tv__power', { state: 'off' }), '好的，开始关闭电视。');
   assert.equal(resolveMcpVoiceActionAckText('mcp__tv__power', { state: 'on' }), '好的，开始打开电视。');
-  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__volume', { level: 15 }), '好的，正在调节电视音量。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__open_app', { app: '影视仓' }), '好的，开始打开电视应用。');
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__open_app', { listApps: true }), undefined);
+  // Fast local TV controls and read-only queries skip pre-ack
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__volume', { level: 15 }), undefined);
   assert.equal(resolveMcpVoiceActionAckText('mcp__tv__volume', {}), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__media', { command: 'pause' }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__media', { command: 'status' }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__display', { backlight: 60 }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__keys', { keys: ['ok'] }), undefined);
+  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__act', { action: 'click', clickText: '全屏' }), undefined);
   assert.equal(resolveMcpVoiceActionAckText('mcp__tv__status', {}), undefined);
   assert.equal(resolveMcpVoiceActionAckText('mcp__tv__ui_tree', {}), undefined);
-  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__media', { command: 'status' }), undefined);
-  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__media', { command: 'pause' }), '好的，正在控制电视播放。');
-  assert.equal(resolveMcpVoiceActionAckText('mcp__tv__open_app', { app: '影视仓' }), '好的，开始打开电视应用。');
   assert.equal(resolveVoiceActionAckText('miot', 'set', { power: false }), '好的，开始关闭设备。');
   assert.equal(resolveVoiceActionAckText('netlea', 'power', { power: true }), '好的，开始打开鱼缸灯。');
   assert.equal(resolveVoiceActionAckText('camera', 'snapshot', {}), '好的，马上拍一张看看。');
