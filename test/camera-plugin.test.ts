@@ -45,12 +45,8 @@ import {
 } from '../plugins/camera/slp.mjs';
 import {
   armPeopleOnGlobalAbsence,
-  composeGreetingViaFlash,
   computeEligiblePeople,
   formatLocalTimestamp,
-  GREETER_DECISION_MODEL,
-  identifyAndComposeGreeting,
-  isValidSpokenGreeting,
   isWithinQuietHours,
   localDateKey,
   normalizeGreeterConfig,
@@ -61,7 +57,21 @@ import {
   scanLanNeighbors,
 } from '../plugins/camera/greeter.mjs';
 import {
+  alignFaceTo112Nchw,
+  averageNormalizedEmbeddings,
+  composeLocalGreeting,
+  cosineSimilarity,
+  identifyPeopleLocally,
+  l2Normalize,
+  LOCAL_FACE_MODEL_ID,
+  matchDetectedFacesToPeople,
+  parseScrfdOutputs,
+  readImageDimensions,
+} from '../plugins/camera/local-face.mjs';
+import {
+  cropAndLetterboxRgb320,
   evaluatePrivacyGuard,
+  mapYoloBoxToImageCrop,
   NUDENET_V3_LABELS,
   normalizePrivacyGuardConfig,
   parseNudeNetOutput,
@@ -625,13 +635,12 @@ test('greeter quiet hours, away reset, multi-person eligibility, and JSON parser
   assert.equal(parsed.greeting, '老板和郭蛋蛋回来啦');
 });
 
-test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)', async () => {
+test('camera greeter plugin runs strictly locally (zero cloud uploads, enroll, download-models, test, rearm)', async () => {
   const home = makeTempDir('friday-cam-greeter-plug-');
   try {
     const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(400, 0x22), 0xff, 0xd9]);
     let cs80Called = false;
-    let jevCalls = 0;
-    let flashCalls = 0;
+    let cloudApiCalls = 0;
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       if (url.includes('/api/streams')) {
@@ -640,66 +649,42 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
       if (url.includes('/api/frame.jpeg')) {
         return new Response(fakeJpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
       }
-      if (url.endsWith('/decisions')) {
-        jevCalls += 1;
-        const body = JSON.parse(String(init?.body ?? '{}'));
-        assert.equal(body.model, GREETER_DECISION_MODEL);
-        assert.ok(Array.isArray(body.input) && body.input.some((b: any) => b.type === 'image'));
-        assert.equal(body.questions?.person_guodandan?.type, 'noul');
-        return new Response(
-          JSON.stringify({
-            answers: {
-              person_guodandan: { type: 'noul', noul: 0.91, confidence: 0.91 },
-              scene: { type: 'choice', choice: 'sitting' },
-            },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
+      if (url.includes('detection/model.onnx')) {
+        return new Response(Buffer.alloc(1_600_000, 0xaa), { status: 200 });
       }
-      if (url.includes(':generateContent')) {
-        flashCalls += 1;
-        const body = JSON.parse(String(init?.body ?? '{}'));
-        const reqParts = body?.contents?.[0]?.parts ?? [];
-        const imageCount = reqParts.filter((p: any) => Boolean(p?.inline_data)).length;
-        assert.equal(imageCount, 1);
-        return new Response(
-          JSON.stringify({
-            candidates: [
-              {
-                content: {
-                  parts: [{ text: '郭蛋蛋早上好' }],
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
+      if (url.includes('recognition/model.onnx')) {
+        return new Response(Buffer.alloc(8_200_000, 0xbb), { status: 200 });
+      }
+      if (url.includes(':generateContent') || url.endsWith('/decisions') || url.includes('googleapis.com')) {
+        cloudApiCalls += 1;
+        return new Response('cloud must never be called by greeter', { status: 500 });
       }
       if (url.includes('127.0.0.1:8788/api/control')) {
         cs80Called = true;
         const body = JSON.parse(String(init?.body ?? '{}'));
         assert.equal(body.expr, 'happy');
-        assert.equal(body.text, '郭蛋蛋早上好');
+        assert.match(String(body.text ?? ''), /郭蛋蛋/);
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       return new Response('not found', { status: 404 });
     };
 
     const nowMs = Date.now();
+    const guoEmb = l2Normalize([1, 0, 0, 0]);
     const deps = {
       homeDir: home,
       fetch: mockFetch,
-      getDecisionCredentials: () => ({ apiKey: 'test-google-key', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' }),
       nowFn: () => nowMs,
-      privacyGuardFn: async () => ({
-        blocked: false,
-        skipped: false,
-        reason: 'clean',
-        modelReady: true,
-        latencyMs: 2,
-        detections: [],
-        blockedDetections: [],
-        allowedMaleShirtless: false,
+      extractFacesFn: async () => ({
+        faces: [{
+          score: 0.92,
+          box: [100, 80, 180, 180] as [number, number, number, number],
+          kps: [[120, 110], [160, 110], [140, 135], [125, 160], [155, 160]] as Array<[number, number]>,
+          embedding: guoEmb,
+        }],
+        latencyMs: 18,
+        imageWidth: 1280,
+        imageHeight: 720,
       }),
     };
 
@@ -707,6 +692,8 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
 
     const st0 = await runCamera('greeter', { op: 'status' }, deps);
     assert.equal(st0.ok, true);
+    assert.equal((st0.data as any).greeter.localOnly, true);
+    assert.equal((st0.data as any).greeter.faceModels.ready, false);
     assert.deepEqual((st0.data as any).greeter.people.map((p: any) => p.id), ['boss', 'guodandan']);
 
     // Enroll current frame for guodandan
@@ -714,7 +701,29 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
     assert.equal(enroll.ok, true);
     const refs = (enroll.data as any).greeter.people.find((p: any) => p.id === 'guodandan').refs;
     assert.equal(refs.length, 1);
+    assert.equal(refs[0].faceDetected, true);
     assert.match(refs[0].thumbUrl, /^\/media\/camera\/ref\/guodandan\/ref-/);
+
+    // Without downloaded models & without injected extractFacesFn -> fails closed, zero cloud calls
+    const missingModelRes = await runCamera('greeter', { op: 'test' }, {
+      homeDir: home,
+      fetch: mockFetch,
+      nowFn: () => nowMs,
+    });
+    assert.equal(missingModelRes.ok, false);
+    assert.equal((missingModelRes.data as any).modelsMissing, true);
+    assert.equal(cloudApiCalls, 0);
+
+    // Download local SCRFD + ArcFace ONNX models
+    const dlModels = await runCamera('greeter', { op: 'download-models' }, deps);
+    assert.equal(dlModels.ok, true);
+    assert.equal((dlModels.data as any).ready, true);
+    assert.equal((dlModels.data as any).greeter.faceModels.ready, true);
+
+    // Config updates minSimilarity cleanly
+    const cfgSim = await runCamera('greeter', { op: 'config', minSimilarity: 0.42 }, deps);
+    assert.equal(cfgSim.ok, true);
+    assert.equal((cfgSim.data as any).greeter.config.minSimilarity, 0.42);
 
     // Serve signed ref image via src/camera-media.ts
     const refUrl = new URL(`http://127.0.0.1:3210${refs[0].thumbUrl}`);
@@ -725,15 +734,15 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
     assert.equal(refMock.getHeaders()['content-type'], 'image/jpeg');
     assert.ok(refMock.getBody().length > 100);
 
-    // Run greeter test (JEV match + Flash greeting -> triggers CS80 happy face)
+    // Run greeter test WITHOUT any Gemini credentials -> pure local recognition + local greeting -> CS80 happy face
     const testRes = await runCamera('greeter', { op: 'test' }, deps);
     assert.equal(testRes.ok, true);
-    assert.equal(jevCalls, 1);
-    assert.equal(flashCalls, 1);
+    assert.equal(cloudApiCalls, 0);
     assert.equal(cs80Called, true);
-    assert.equal((testRes.data as any).recognitionModel, GREETER_DECISION_MODEL);
-    assert.equal((testRes.data as any).greetingModel, 'gemini-helium');
-    assert.equal((testRes.data as any).greeting, '郭蛋蛋早上好');
+    assert.equal((testRes.data as any).localOnly, true);
+    assert.equal((testRes.data as any).recognitionModel, LOCAL_FACE_MODEL_ID);
+    assert.equal((testRes.data as any).greetingModel, 'local-template');
+    assert.match(String((testRes.data as any).greeting), /郭蛋蛋/);
     const gState = (testRes.data as any).greeter.people.find((p: any) => p.id === 'guodandan');
     assert.equal(gState.greetedToday, true);
 
@@ -752,150 +761,151 @@ test('camera greeter plugin actions (enroll-current, ref serving, test, rearm)',
   }
 });
 
-test('greeter hybrid JEV skips Flash on no-match and uses template fallback if Flash fails', async () => {
-  const refBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(120, 0x33), 0xff, 0xd9]);
-  const liveBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(120, 0x44), 0xff, 0xd9]);
-  const peopleWithRefs = [
-    { id: 'boss', name: '老板', role: 'owner', reason: 'first_today', refs: [{ mime: 'image/jpeg', bytes: refBytes }] },
+test('local face recognition primitives: SCRFD decoding, alignment, matching, ambiguity margin, and local greetings', async () => {
+  // 1. Embeddings & cosine math
+  const u1 = l2Normalize([3, 4, 0, 0]);
+  const u2 = l2Normalize([6, 8, 0, 0]);
+  const uOrth = l2Normalize([0, 0, 1, 0]);
+  assert.ok(Math.abs(cosineSimilarity(u1, u2) - 1) < 1e-5);
+  assert.ok(Math.abs(cosineSimilarity(u1, uOrth)) < 1e-5);
+  const avg = averageNormalizedEmbeddings([u1, uOrth]);
+  assert.ok(avg && Math.abs(cosineSimilarity(avg, u1) - Math.SQRT1_2) < 1e-5);
+
+  // 2. readImageDimensions for PNG IHDR & JPEG SOF0
+  const pngHdr = Buffer.alloc(32);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHdr, 0);
+  pngHdr.write('IHDR', 12, 'ascii');
+  pngHdr.writeUInt32BE(1280, 16);
+  pngHdr.writeUInt32BE(720, 20);
+  assert.deepEqual(readImageDimensions(pngHdr), { width: 1280, height: 720 });
+
+  const jpgHdr = Buffer.from([
+    0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08,
+    0x04, 0x38, // height = 1080
+    0x07, 0x80, // width = 1920
+    0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+    0xff, 0xd9, 0x00, 0x00,
+  ]);
+  assert.deepEqual(readImageDimensions(jpgHdr), { width: 1920, height: 1080 });
+
+  // 3. alignFaceTo112Nchw produces 3x112x112 normalized tensor and mirrors horizontally on flipHorizontal
+  const rgb = Buffer.alloc(112 * 112 * 3, 0);
+  for (let y = 0; y < 112; y += 1) {
+    for (let x = 0; x < 112; x += 1) {
+      const idx = (y * 112 + x) * 3;
+      rgb[idx] = x * 2;
+      rgb[idx + 1] = y * 2;
+      rgb[idx + 2] = 128;
+    }
+  }
+  const idKps: Array<[number, number]> = [
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
   ];
+  const aligned = alignFaceTo112Nchw(rgb, 112, 112, idKps);
+  const alignedFlip = alignFaceTo112Nchw(rgb, 112, 112, idKps, { flipHorizontal: true });
+  assert.equal(aligned.length, 3 * 112 * 112);
+  // Pixel (10, 20) in original should match pixel (101, 20) in horizontally flipped tensor
+  assert.ok(Math.abs((aligned[20 * 112 + 10] ?? 0) - (alignedFlip[20 * 112 + (111 - 10)] ?? 0)) < 1e-4);
 
-  // Case 1: JEV returns low noul probability (even though confidence = 1 - noul = 0.88) -> no match & 0 Flash calls
-  let flashCount1 = 0;
-  const noMatchFetch: typeof fetch = async (input) => {
-    const url = String(input);
-    if (url.endsWith('/decisions')) {
-      return new Response(
-        JSON.stringify({
-          answers: {
-            person_boss: { type: 'noul', noul: 0.12, confidence: 0.88 },
-            scene: { type: 'choice', choice: 'empty_or_unclear' },
-          },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
+  // 4. parseScrfdOutputs decodes stride 32 detection + landmarks & applies NMS
+  const s8Scores = new Float32Array(12800);
+  const s8Boxes = new Float32Array(12800 * 4);
+  const s8Kps = new Float32Array(12800 * 10);
+  const s16Scores = new Float32Array(3200);
+  const s16Boxes = new Float32Array(3200 * 4);
+  const s16Kps = new Float32Array(3200 * 10);
+  const s32Scores = new Float32Array(800);
+  const s32Boxes = new Float32Array(800 * 4);
+  const s32Kps = new Float32Array(800 * 10);
+  // Place a high-confidence face at stride=32 cell (row=5, col=10 -> cx=320, cy=160), anchor 0 & overlapping anchor 1
+  const cellIdx = 5 * 20 + 10;
+  for (const [anchorOffset, sc] of [[0, 0.89], [1, 0.72]] as const) {
+    const i = cellIdx * 2 + anchorOffset;
+    s32Scores[i] = sc;
+    s32Boxes[i * 4 + 0] = 1.0; // left = 320 - 32 = 288
+    s32Boxes[i * 4 + 1] = 1.0; // top = 160 - 32 = 128
+    s32Boxes[i * 4 + 2] = 1.0; // right = 320 + 32 = 352
+    s32Boxes[i * 4 + 3] = 1.5; // bottom = 160 + 48 = 208
+    for (let k = 0; k < 5; k += 1) {
+      s32Kps[i * 10 + k * 2] = (k - 2) * 0.2;
+      s32Kps[i * 10 + k * 2 + 1] = (k - 2) * 0.2;
     }
-    if (url.includes(':generateContent')) {
-      flashCount1 += 1;
-    }
-    return new Response('unexpected', { status: 500 });
-  };
-  const r1 = await identifyAndComposeGreeting({
-    apiKey: 'k',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    model: 'gemini-3.8-flash',
-    currentJpeg: liveBytes,
-    peopleWithRefs,
-    nowDate: new Date(2026, 11, 6, 9, 0),
-    minConfidence: 0.75,
-    fetchFn: noMatchFetch,
-  });
-  assert.equal(flashCount1, 0);
-  assert.deepEqual(r1.matched, []);
-  assert.equal(r1.greeting, '');
-  assert.equal(r1.scores.boss, 0.12);
-  assert.equal(r1.recognitionModel, GREETER_DECISION_MODEL);
-  assert.equal(r1.greetingModel, null);
+  }
+  const scrfdFaces = parseScrfdOutputs(
+    {
+      a: { data: s8Scores, dims: [12800, 1] },
+      b: { data: s16Scores, dims: [3200, 1] },
+      c: { data: s32Scores, dims: [800, 1] },
+      d: { data: s8Boxes, dims: [12800, 4] },
+      e: { data: s16Boxes, dims: [3200, 4] },
+      f: { data: s32Boxes, dims: [800, 4] },
+      g: { data: s8Kps, dims: [12800, 10] },
+      h: { data: s16Kps, dims: [3200, 10] },
+      i: { data: s32Kps, dims: [800, 10] },
+    },
+    ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'],
+    { scale: 0.5, imgW: 1280, imgH: 720, detThreshold: 0.45, minFacePx: 20 },
+  );
+  assert.equal(scrfdFaces.length, 1); // overlapping duplicate suppressed by NMS
+  const firstFace = scrfdFaces[0]!;
+  assert.ok(Math.abs(firstFace.score - 0.89) < 1e-4);
+  assert.deepEqual(firstFace.box.map(Math.round), [576, 256, 704, 416]);
 
-  // Case 2: JEV matches boss (noul = 0.92), Flash fails HTTP 500 -> graceful fallback template greeting
-  const flashFailFetch: typeof fetch = async (input) => {
-    const url = String(input);
-    if (url.endsWith('/decisions')) {
-      return new Response(
-        JSON.stringify({
-          answers: {
-            person_boss: { type: 'noul', noul: 0.92, confidence: 0.92 },
-            scene: { type: 'choice', choice: 'entering' },
-          },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
-    }
-    return new Response('flash error', { status: 500 });
-  };
-  const r2 = await identifyAndComposeGreeting({
-    apiKey: 'k',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    model: 'gemini-3.8-flash',
-    currentJpeg: liveBytes,
-    peopleWithRefs,
-    nowDate: new Date(2026, 11, 6, 19, 30),
-    minConfidence: 0.75,
-    fetchFn: flashFailFetch,
-  });
-  assert.equal(r2.recognitionModel, GREETER_DECISION_MODEL);
-  assert.equal(r2.greetingModel, 'fallback-template');
-  assert.equal(r2.matched.length, 1);
-  assert.equal(r2.matched[0]?.id, 'boss');
-  assert.match(r2.greeting, /老板/);
-});
+  // 5. matchDetectedFacesToPeople: multi-person match, stranger reject, ambiguity margin guard
+  const bossVec = l2Normalize([1, 0, 0, 0]);
+  const guoVec = l2Normalize([0, 1, 0, 0]);
+  const profiles = [
+    { id: 'boss', name: '老板', embeddings: [bossVec], centroid: null },
+    { id: 'guodandan', name: '郭蛋蛋', embeddings: [guoVec], centroid: null },
+  ];
+  const dummyKps: Array<[number, number]> = [[0, 0], [1, 0], [0.5, 0.5], [0, 1], [1, 1]];
+  const matchMulti = matchDetectedFacesToPeople(
+    [
+      { score: 0.88, box: [10, 10, 70, 90], kps: dummyKps, embedding: l2Normalize([0.92, 0.1, 0, 0]) },
+      { score: 0.81, box: [200, 20, 260, 100], kps: dummyKps, embedding: l2Normalize([0.05, 0.95, 0, 0]) },
+      { score: 0.75, box: [400, 20, 460, 100], kps: dummyKps, embedding: l2Normalize([0, 0, 1, 0]) }, // stranger
+      { score: 0.77, box: [600, 20, 660, 100], kps: dummyKps, embedding: l2Normalize([0.71, 0.70, 0, 0]) }, // ambiguous tie
+    ],
+    profiles,
+    { minSimilarity: 0.36, ambiguityMargin: 0.05 },
+  );
+  assert.equal(matchMulti.faceCount, 4);
+  assert.deepEqual(matchMulti.matched.map(m => m.id).sort(), ['boss', 'guodandan']);
 
-test('greeter Flash greeting strips thought parts, enforces low thinking + 1024 budget, and rejects truncated outputs', async () => {
-  const matchedPeople = [{ id: 'boss', name: '老板', reason: 'away_return', confidence: 0.92 }];
-  assert.equal(isValidSpokenGreeting('visually', matchedPeople, 'STOP'), false);
-  assert.equal(isValidSpokenGreeting('老板，', matchedPeople, 'MAX_TOKENS'), false);
-  assert.equal(isValidSpokenGreeting('老板回来啦，中午', matchedPeople, 'MAX_TOKENS'), false);
-  assert.equal(isValidSpokenGreeting('老板，', matchedPeople, 'STOP'), false);
-  assert.equal(isValidSpokenGreeting('老板，下午好，还在忙呢', matchedPeople, 'STOP'), true);
+  const ambiguousOnly = matchDetectedFacesToPeople(
+    [{ score: 0.85, box: [10, 10, 70, 90], kps: dummyKps, embedding: l2Normalize([0.71, 0.70, 0, 0]) }],
+    profiles,
+    { minSimilarity: 0.36, ambiguityMargin: 0.05 },
+  );
+  assert.equal(ambiguousOnly.matched.length, 0);
 
-  const liveBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.alloc(120, 0x44), 0xff, 0xd9]);
+  // 6. composeLocalGreeting & identifyPeopleLocally never invoke fetch
+  const gMorning = composeLocalGreeting([{ id: 'boss', name: '老板', reason: 'first_today' }], new Date(2026, 11, 6, 9, 30));
+  assert.match(gMorning, /老板/);
+  const gReturn = composeLocalGreeting(
+    [{ id: 'boss', name: '老板', reason: 'away_return' }, { id: 'guodandan', name: '郭蛋蛋', reason: 'first_today' }],
+    new Date(2026, 11, 6, 19, 30),
+  );
+  assert.match(gReturn, /老板/);
+  assert.match(gReturn, /郭蛋蛋/);
+  assert.match(gReturn, /回来|回家/);
 
-  // 1) Thought part ignored; non-thought Chinese greeting kept; generationConfig verified
-  const thoughtFetch: typeof fetch = async (_input, init) => {
-    const body = JSON.parse(String(init?.body ?? '{}'));
-    assert.equal(body.generationConfig?.maxOutputTokens, 1024);
-    assert.equal(body.generationConfig?.thinkingConfig?.thinkingLevel, 'low');
-    return new Response(
-      JSON.stringify({
-        candidates: [
-          {
-            finishReason: 'STOP',
-            content: {
-              parts: [
-                { thought: true, text: 'Let me describe this visually first...' },
-                { text: '老板中午好，回来休息会儿吧' },
-              ],
-            },
-          },
-        ],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-  };
-  const okRes = await composeGreetingViaFlash({
-    apiKey: 'k',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    model: 'gemini-3.8-flash',
-    currentJpeg: liveBytes,
-    matchedPeople,
-    nowDate: new Date(2026, 11, 6, 13, 3),
-    sceneTag: 'sitting',
-    fetchFn: thoughtFetch,
-  });
-  assert.equal(okRes.greetingModel, 'gemini-3.8-flash');
-  assert.equal(okRes.greeting, '老板中午好，回来休息会儿吧');
-
-  // 2) Truncated/leak outputs fall back cleanly to buildFallbackGreeting
-  for (const badCand of [
-    { finishReason: 'MAX_TOKENS', content: { parts: [{ text: '老板回来啦，中午' }] } },
-    { finishReason: 'STOP', content: { parts: [{ text: 'visually' }] } },
-    { finishReason: 'STOP', content: { parts: [{ text: '老板，' }] } },
-  ]) {
-    const badFetch: typeof fetch = async () => new Response(
-      JSON.stringify({ candidates: [badCand] }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    );
-    const fbRes = await composeGreetingViaFlash({
-      apiKey: 'k',
-      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-      model: 'gemini-3.8-flash',
-      currentJpeg: liveBytes,
-      matchedPeople,
-      nowDate: new Date(2026, 11, 6, 13, 3),
-      sceneTag: 'sitting',
-      fetchFn: badFetch,
+  const tmpDir = makeTempDir('friday-local-face-');
+  try {
+    const resMissing = await identifyPeopleLocally({
+      currentJpeg: Buffer.alloc(64),
+      people: [{ id: 'boss', name: '老板' }],
+      pluginDataDir: tmpDir,
     });
-    assert.equal(fbRes.greetingModel, 'fallback-template');
-    assert.equal(fbRes.greeting, '老板，回来啦');
+    assert.equal(resMissing.modelsMissing, true);
+    assert.equal(resMissing.localOnly, true);
+    assert.deepEqual(resMissing.matched, []);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -1215,6 +1225,23 @@ test('NudeNet local privacy guard: allows male shirtless, blocks sensitive expos
   assert.equal(exposedBlocked.blockedDetections.length, 1);
   assert.equal(exposedBlocked.blockedDetections[0]?.label, 'BUTTOCKS_EXPOSED');
 
+  // BELLY_EXPOSED is blocked when allowMaleShirtless is false
+  tensor[(4 + NUDENET_V3_LABELS.indexOf('BUTTOCKS_EXPOSED')) * anchors + 3] = 0;
+  tensor[(4 + NUDENET_V3_LABELS.indexOf('BELLY_EXPOSED')) * anchors + 3] = 0.72;
+  const bellyBlocked = parseNudeNetOutput(tensor, [1, 22, anchors], { threshold: 0.5, allowMaleShirtless: false });
+  assert.ok(bellyBlocked.blockedDetections.some(d => d.label === 'BELLY_EXPOSED'));
+
+  // YOLO 640x640 letterboxed box maps accurately back to 1280x720 with padding & crops cleanly to 320x320 NCHW
+  const cropBox = mapYoloBoxToImageCrop([320, 220, 420, 460], 1280, 720, 640, 0.12);
+  assert.ok(cropBox);
+  assert.ok(cropBox[0] < 640 && cropBox[2] > 840);
+  assert.ok(cropBox[1] < 160 && cropBox[3] > 640);
+  const sampleRgb = Buffer.alloc(1280 * 720 * 3, 255);
+  const cropNchw = cropAndLetterboxRgb320(sampleRgb, 1280, 720, cropBox);
+  assert.equal(cropNchw.length, 3 * 320 * 320);
+  // Center pixel of letterboxed 320x320 tensor should be white (1.0)
+  assert.ok(Math.abs((cropNchw[160 * 320 + 160] ?? 0) - 1) < 1e-4);
+
   // 2. evaluatePrivacyGuard failClosed when model missing vs disabled/failOpen
   const guardHome = makeTempDir('friday-cam-pg-');
   try {
@@ -1274,10 +1301,18 @@ test('NudeNet local privacy guard: allows male shirtless, blocks sensitive expos
     assert.equal((blockedAnalyze.data as any).privacyBlocked, true);
     assert.equal(geminiCalls, 0);
 
-    const blockedGreeter = await runCamera('greeter', { op: 'test' }, deps);
-    assert.equal(blockedGreeter.ok, true);
-    assert.equal((blockedGreeter.data as any).privacyBlocked, true);
-    assert.equal((blockedGreeter.data as any).greeter.lastEvent.privacyBlocked, true);
+    // Greeter is strictly local-only and never calls Gemini even when privacyGuard is configured
+    const localGreeter = await runCamera('greeter', { op: 'test' }, {
+      ...deps,
+      localFaceRecognizeFn: async () => ({
+        matched: [],
+        scores: { boss: 0.12 },
+        faceCount: 0,
+        latencyMs: 10,
+      }),
+    });
+    assert.equal(localGreeter.ok, true);
+    assert.equal((localGreeter.data as any).localOnly, true);
     assert.equal(geminiCalls, 0);
 
     const cfgPg = await runCamera('privacy-guard', { op: 'config', enabled: true, allowMaleShirtless: true, threshold: 0.55 }, deps);

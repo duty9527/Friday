@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statfsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, statfsSync, statSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { resolvePluginPaths, writeJsonAtomic } from '../plugins/_shared/config-store.mjs';
 import {
   buildRtspUrl,
   loadCameraConfig,
-  resolveVisionCredentials,
   sanitizeCameraError,
 } from '../plugins/camera/index.mjs';
 import {
@@ -16,7 +15,6 @@ import {
   computeGridDiff,
   computeLumaGridFromJpeg,
   expressViaCs80,
-  identifyAndComposeGreeting,
   isWithinQuietHours,
   listPersonRefs,
   loadGreeterState,
@@ -24,11 +22,15 @@ import {
   normalizePresenceHosts,
   probePersonPresence,
   reconcilePersonPresence,
-  resizeJpegForRef,
   saveGreeterState,
   scanLanNeighbors,
   speakViaXiaoai,
 } from '../plugins/camera/greeter.mjs';
+import {
+  ensureLocalFaceModels,
+  getLocalFaceModelInfo,
+  identifyPeopleLocally,
+} from '../plugins/camera/local-face.mjs';
 import {
   createPullPointSubscription,
   pullMessages,
@@ -48,7 +50,6 @@ import {
   setSegmentLabel,
 } from '../plugins/camera/recordings.mjs';
 import { getDeviceFeatures } from '../plugins/camera/slp.mjs';
-import { evaluatePrivacyGuard } from '../plugins/camera/privacy-guard.mjs';
 import {
   classifyVideoSegment,
   ensurePersonDetectorModel,
@@ -476,11 +477,62 @@ async function main() {
   await syncAllCameraClocks();
   writeStatus();
 
-  // Background multi-person greeter watcher (ONVIF PullPoint + lightweight luma diff)
+  // Shared ONNX CPU serialization lock & download backoff for N3450 (used by local face greeter + YOLO classifier)
+  const MODEL_RETRY_BACKOFF_MS = [60_000, 300_000, 900_000];
+  let yoloMutex = Promise.resolve();
+
+  /**
+   * Serialize local ONNX CPU inference so live checks, local face greeter, and offline backfill never contend on N3450.
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function withYoloLock(fn) {
+    const run = yoloMutex.then(fn, fn);
+    yoloMutex = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  // Background multi-person local-only face greeter watcher (ONVIF PullPoint + lightweight luma diff)
+  // NEVER transmits any camera frame or reference photo outside 196 LAN.
   let greeterBusy = false;
   let lastMotionPersistAt = 0;
   /** @type {Buffer | null} */
   let prevLumaGrid = null;
+  let faceModelDownloadPromise = null;
+  let faceModelBackoffIdx = 0;
+  let nextFaceModelDownloadAt = 0;
+
+  async function ensureFaceModelsBackground() {
+    if (stopping || !cfg.greeter?.enabled) return false;
+    if (getLocalFaceModelInfo(paths.pluginDataDir).ready) return true;
+    const now = Date.now();
+    if (now < nextFaceModelDownloadAt) return false;
+    if (!faceModelDownloadPromise) {
+      faceModelDownloadPromise = ensureLocalFaceModels(paths.pluginDataDir)
+        .then(res => {
+          faceModelBackoffIdx = 0;
+          nextFaceModelDownloadAt = 0;
+          console.log(
+            `[camera-greeter] local face models ready (${(res.totalSizeBytes / (1024 * 1024)).toFixed(1)} MB${res.downloaded ? `, downloaded ${res.downloadedFiles.join(', ')}` : ''})`,
+          );
+          return res.ready;
+        })
+        .catch(err => {
+          const waitMs = MODEL_RETRY_BACKOFF_MS[Math.min(faceModelBackoffIdx, MODEL_RETRY_BACKOFF_MS.length - 1)];
+          faceModelBackoffIdx += 1;
+          nextFaceModelDownloadAt = Date.now() + waitMs;
+          console.warn(
+            `[camera-greeter] local face model download failed, retrying in ${Math.round(waitMs / 1000)}s: ${sanitizeCameraError(err, cfg.cameras)}`,
+          );
+          return false;
+        })
+        .finally(() => {
+          faceModelDownloadPromise = null;
+        });
+    }
+    return await faceModelDownloadPromise;
+  }
 
   function pickGreeterCamera() {
     const reqId = cfg.greeter?.cameraId || cfg.defaultCameraId;
@@ -491,22 +543,19 @@ async function main() {
   function collectGreeterRefs() {
     /** @type {Record<string, number>} */
     const refCounts = {};
-    /** @type {Array<{ id: string; name: string; role: string; refs: Array<{ mime: string; bytes: Buffer }> }>} */
+    /** @type {Array<{ id: string; name: string; role: string }>} */
     const peopleWithRefs = [];
     for (const p of cfg.greeter?.people ?? []) {
       if (!p.enabled) continue;
-      let refs = [];
+      let count = 0;
       try {
-        refs = listPersonRefs(paths.pluginDataDir, p.id).map(r => ({
-          mime: r.mime,
-          bytes: readFileSync(r.fullPath),
-        }));
+        count = listPersonRefs(paths.pluginDataDir, p.id).length;
       } catch {
-        refs = [];
+        count = 0;
       }
-      refCounts[p.id] = refs.length;
-      if (refs.length > 0) {
-        peopleWithRefs.push({ id: p.id, name: p.name, role: p.role, refs });
+      refCounts[p.id] = count;
+      if (count > 0) {
+        peopleWithRefs.push({ id: p.id, name: p.name, role: p.role });
       }
     }
     return { refCounts, peopleWithRefs };
@@ -543,13 +592,15 @@ async function main() {
         return;
       }
 
+      const faceModelsReady = await ensureFaceModelsBackground();
+      if (!faceModelsReady) {
+        return;
+      }
+
       const features = await getDeviceFeatures(cam, { timeoutMs: 2500 }).catch(() => null);
       if (features?.privacy === true) {
         return;
       }
-
-      const creds = resolveVisionCredentials({}, paths, {});
-      if (!creds) return;
 
       const frameRes = await fetch(
         `${cfg.go2rtcUrl}/api/frame.jpeg?src=${encodeURIComponent(`${cam.id}_main`)}`,
@@ -558,27 +609,6 @@ async function main() {
       if (!frameRes.ok) return;
       const rawJpeg = Buffer.from(await frameRes.arrayBuffer());
       if (rawJpeg.length < 512) return;
-      const currentJpeg = await resizeJpegForRef(rawJpeg, 1280);
-
-      const guard = await evaluatePrivacyGuard(currentJpeg, cfg.privacyGuard, paths.pluginDataDir, {});
-      if (guard.blocked) {
-        state.lastCheckAt = nowMs;
-        state.lastEvent = {
-          at: nowMs,
-          mode: 'auto',
-          trigger: source,
-          privacyBlocked: true,
-          reason: guard.reason,
-          blockedLabels: guard.blockedDetections.map(d => d.label),
-          matched: [],
-          greeting: '',
-        };
-        saveGreeterState(paths.pluginDataDir, state);
-        console.log(
-          `[camera-greeter] local privacy guard blocked cloud upload (reason=${guard.reason}, latencyMs=${guard.latencyMs})`,
-        );
-        return;
-      }
 
       const eligibleMap = new Map(eligible.map(e => [e.id, e]));
       const candidates = peopleWithRefs
@@ -586,17 +616,20 @@ async function main() {
         .map(p => ({ ...p, reason: eligibleMap.get(p.id)?.reason || 'armed' }));
       if (candidates.length === 0) return;
 
-      state.lastCheckAt = nowMs;
-      const vision = await identifyAndComposeGreeting({
-        apiKey: creds.apiKey,
-        baseUrl: creds.baseUrl,
-        model: cfg.visionModel || 'gemini-helium',
-        currentJpeg,
-        peopleWithRefs: candidates,
-        nowDate,
-        minConfidence: cfg.greeter.minConfidence,
-      });
+      const vision = await withYoloLock(() =>
+        identifyPeopleLocally({
+          currentJpeg: rawJpeg,
+          people: candidates,
+          pluginDataDir: paths.pluginDataDir,
+          minSimilarity: cfg.greeter.minSimilarity,
+          nowDate,
+        }),
+      );
+      if (vision.modelsMissing) {
+        return;
+      }
 
+      state.lastCheckAt = nowMs;
       if (vision.matched.length > 0 && vision.greeting) {
         const today = localDateKey(nowDate);
         for (const m of vision.matched) {
@@ -623,17 +656,19 @@ async function main() {
           at: nowMs,
           mode: 'auto',
           trigger: source,
+          localOnly: true,
           recognitionModel: vision.recognitionModel,
           greetingModel: vision.greetingModel,
           sceneTag: vision.sceneTag,
+          faceCount: vision.faceCount,
+          latencyMs: vision.latencyMs,
           scores: vision.scores,
           matched: vision.matched,
           greeting: vision.greeting,
-          ...(vision.flashFallbackError ? { flashFallbackError: vision.flashFallbackError } : {}),
           xiaoaiResult,
           cs80Result,
         };
-        console.log(`[camera-greeter] (${source}) greeted: ${vision.greeting}`);
+        console.log(`[camera-greeter] (${source}, local ${vision.latencyMs}ms) greeted: ${vision.greeting}`);
       }
       lastMotionPersistAt = nowMs;
       saveGreeterState(paths.pluginDataDir, state);
@@ -750,11 +785,9 @@ async function main() {
   const LIVE_CHECK_RETENTION_MS = 45 * 60_000;
   const BACKFILL_COOLDOWN_MS = 10 * 60_000;
   const BACKFILL_TERMINAL_UNKNOWN_MAX_ATTEMPTS = 2;
-  const MODEL_RETRY_BACKOFF_MS = [60_000, 300_000, 900_000];
   let modelDownloadPromise = null;
   let modelDownloadBackoffIdx = 0;
   let nextModelDownloadAt = 0;
-  let yoloMutex = Promise.resolve();
   /** @type {Map<string, number>} */
   const backfillCooldownUntil = new Map();
   /** @type {Map<string, number>} */
@@ -790,18 +823,6 @@ async function main() {
   /** @param {string} camId */
   function markLiveOnvifMotionHint(camId) {
     getOrCreateLiveObserver(camId).onvifMotionHint = true;
-  }
-
-  /**
-   * Serialize local ONNX CPU inference so live checks and offline backfill never contend on N3450.
-   * @template T
-   * @param {() => Promise<T>} fn
-   * @returns {Promise<T>}
-   */
-  function withYoloLock(fn) {
-    const run = yoloMutex.then(fn, fn);
-    yoloMutex = run.then(() => undefined, () => undefined);
-    return run;
   }
 
   async function ensurePersonModelBackground() {

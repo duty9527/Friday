@@ -64,7 +64,6 @@ import {
   deletePersonRef,
   expressViaCs80,
   formatLocalTimestamp,
-  identifyAndComposeGreeting,
   listPersonRefs,
   loadGreeterState,
   localDateKey,
@@ -77,6 +76,14 @@ import {
   scanLanNeighbors,
   speakViaXiaoai,
 } from './greeter.mjs';
+import {
+  ensureLocalFaceModels,
+  getLocalFaceModelInfo,
+  identifyPeopleLocally,
+  inspectRefFaceCache,
+  loadOrBuildPersonEmbeddings,
+  LOCAL_FACE_MODEL_ID,
+} from './local-face.mjs';
 import {
   DEFAULT_PRIVACY_GUARD_CONFIG,
   ensurePrivacyGuardModel,
@@ -433,22 +440,35 @@ function buildPrivacyGuardView(cfg, paths) {
 function buildGreeterView(cfg, paths, secret, nowSec, nowMs) {
   const gCfg = cfg.greeter;
   const state = loadGreeterState(paths.pluginDataDir);
+  const faceModels = getLocalFaceModelInfo(paths.pluginDataDir);
+  const refFaceCache = inspectRefFaceCache(paths.pluginDataDir);
   const today = localDateKey(new Date(nowMs));
   /** @type {Record<string, number>} */
   const refCounts = {};
 
   const people = gCfg.people.map(person => {
-    const refs = listPersonRefs(paths.pluginDataDir, person.id).map(ref => ({
-      filename: ref.filename,
-      sizeBytes: ref.sizeBytes,
-      mtimeMs: ref.mtimeMs,
-      thumbUrl: signCameraMediaUrl(
-        `/media/camera/ref/${person.id}/${ref.filename}`,
-        secret,
-        `ref:${person.id}:${ref.filename}`,
-        nowSec,
-      ),
-    }));
+    const refs = listPersonRefs(paths.pluginDataDir, person.id).map(ref => {
+      const faceMeta = refFaceCache[`${person.id}/${ref.filename}`];
+      return {
+        filename: ref.filename,
+        sizeBytes: ref.sizeBytes,
+        mtimeMs: ref.mtimeMs,
+        ...(faceMeta
+          ? {
+              faceDetected: faceMeta.faceDetected,
+              faceScore: faceMeta.faceScore,
+              faceWidth: faceMeta.faceWidth,
+              faceHeight: faceMeta.faceHeight,
+            }
+          : {}),
+        thumbUrl: signCameraMediaUrl(
+          `/media/camera/ref/${person.id}/${ref.filename}`,
+          secret,
+          `ref:${person.id}:${ref.filename}`,
+          nowSec,
+        ),
+      };
+    });
     refCounts[person.id] = refs.length;
     const ps = state.people[person.id] ?? {
       lastSeenAt: 0,
@@ -486,6 +506,16 @@ function buildGreeterView(cfg, paths, secret, nowSec, nowMs) {
 
   return {
     config: gCfg,
+    localOnly: true,
+    faceModels: {
+      modelId: faceModels.modelId,
+      ready: faceModels.ready,
+      detReady: faceModels.detReady,
+      recReady: faceModels.recReady,
+      detSizeBytes: faceModels.detSizeBytes,
+      recSizeBytes: faceModels.recSizeBytes,
+      totalSizeBytes: faceModels.totalSizeBytes,
+    },
     lastMotionAt: state.lastMotionAt || null,
     lastMotionAtLocal: formatLocalTimestamp(state.lastMotionAt),
     lastCheckAt: state.lastCheckAt || null,
@@ -1999,14 +2029,62 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
     if (action === 'greeter') {
       const secret = ensureStreamSecretSync(paths.pluginDataDir);
       const op = String(args?.op ?? 'status').trim().toLowerCase();
+      const localFaceDeps = {
+        ...(deps.spawnFn ? { spawnFn: deps.spawnFn } : {}),
+        ...(deps.extractFacesFn ? { extractFacesFn: deps.extractFacesFn } : {}),
+        ...(deps.localFaceRecognizeFn ? { localFaceRecognizeFn: deps.localFaceRecognizeFn } : {}),
+      };
 
       if (op === 'status') {
         const view = buildGreeterView(cfg, paths, secret, nowSec, nowMs);
         const refTotal = view.people.reduce((sum, p) => sum + p.refs.length, 0);
         return success(
           '迎宾认人状态',
-          `迎宾${view.config.enabled ? '已开启' : '已关闭'}｜已配置 ${view.people.length} 人，共 ${refTotal} 张参考照`,
+          `纯本地迎宾${view.config.enabled ? '已开启' : '已关闭'}｜人脸模型${view.faceModels.ready ? '已就绪' : '未下载'}｜已配置 ${view.people.length} 人，共 ${refTotal} 张参考照`,
           { greeter: view },
+        );
+      }
+
+      if (op === 'download-models') {
+        const dl = await ensureLocalFaceModels(paths.pluginDataDir, {
+          fetchFn,
+          force: Boolean(args?.force),
+        });
+        let indexedMsg = '';
+        if (dl.ready) {
+          try {
+            const { profiles } = await loadOrBuildPersonEmbeddings(paths.pluginDataDir, cfg.greeter.people, localFaceDeps);
+            const okRefs = profiles.reduce((s, p) => s + p.embeddings.length, 0);
+            indexedMsg = `，已索引 ${okRefs} 张参考照人脸特征`;
+          } catch {
+            /* best-effort initial index */
+          }
+        }
+        return success(
+          '本地人脸模型已就绪',
+          `${dl.downloaded ? '已下载' : '已校验'} ${LOCAL_FACE_MODEL_ID}（${(dl.totalSizeBytes / (1024 * 1024)).toFixed(1)} MB${indexedMsg}）`,
+          {
+            ...dl,
+            greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+          },
+        );
+      }
+
+      if (op === 'index-refs') {
+        const info = getLocalFaceModelInfo(paths.pluginDataDir);
+        if (!info.ready && typeof deps.extractFacesFn !== 'function') {
+          return failure('本地人脸模型未下载', '请先下载本地人脸识别模型（SCRFD + ArcFace）后再建立参考照特征。');
+        }
+        const { profiles, refIndexStats } = await loadOrBuildPersonEmbeddings(paths.pluginDataDir, cfg.greeter.people, localFaceDeps);
+        const okCount = profiles.reduce((s, p) => s + p.embeddings.length, 0);
+        const totalRefs = Object.keys(refIndexStats).length;
+        return success(
+          '本地人脸特征已更新',
+          `共索引 ${totalRefs} 张参考照，其中 ${okCount} 张提取到清晰人脸特征`,
+          {
+            refIndexStats,
+            greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+          },
         );
       }
 
@@ -2022,6 +2100,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
             ...(args?.awayResetMinutes !== undefined ? { awayResetMinutes: args.awayResetMinutes } : {}),
             ...(args?.verifyCooldownSec !== undefined ? { verifyCooldownSec: args.verifyCooldownSec } : {}),
             ...(args?.minConfidence !== undefined ? { minConfidence: args.minConfidence } : {}),
+            ...(args?.minSimilarity !== undefined ? { minSimilarity: args.minSimilarity } : {}),
             ...(args?.xiaoaiEnabled !== undefined ? { xiaoaiEnabled: Boolean(args.xiaoaiEnabled) } : {}),
             ...(args?.cs80Enabled !== undefined ? { cs80Enabled: Boolean(args.cs80Enabled) } : {}),
           });
@@ -2029,7 +2108,7 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           writeConfig(paths.configPath, configToPersistable(current));
           return current;
         });
-        return success('迎宾策略已保存', `迎宾${updated.greeter.enabled ? '已开启' : '已关闭'}`, {
+        return success('迎宾策略已保存', `纯本地迎宾${updated.greeter.enabled ? '已开启' : '已关闭'}（相似度阈值 ${updated.greeter.minSimilarity}）`, {
           greeter: buildGreeterView(updated, paths, secret, nowSec, nowMs),
         });
       }
@@ -2105,7 +2184,21 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         const { bytes } = await captureJpegBytes(cam, cfg, 'main', fetchFn);
         const resized = await resizeJpegForRef(bytes, 1280);
         const savedRef = savePersonRef(paths.pluginDataDir, person.id, resized, 'cam');
-        return success('参考照录入成功', `已从当前画面为「${person.name}」保存参考照 ${savedRef.filename}`, {
+        let faceHint = '';
+        if (getLocalFaceModelInfo(paths.pluginDataDir).ready || typeof deps.extractFacesFn === 'function') {
+          try {
+            const { refIndexStats } = await loadOrBuildPersonEmbeddings(paths.pluginDataDir, cfg.greeter.people, localFaceDeps);
+            const stat = refIndexStats[`${person.id}/${savedRef.filename}`];
+            if (stat?.faceDetected) {
+              faceHint = `（本地检测到清晰人脸 ${stat.faceWidth}×${stat.faceHeight}px）`;
+            } else if (stat) {
+              faceHint = '（提示：该图未检测到清晰人脸，建议面向镜头再补录 1 张正面照）';
+            }
+          } catch {
+            /* best-effort face index check */
+          }
+        }
+        return success('参考照录入成功', `已从当前画面为「${person.name}」保存参考照 ${savedRef.filename}${faceHint}`, {
           savedRef: { personId: savedRef.personId, filename: savedRef.filename, sizeBytes: savedRef.sizeBytes },
           greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
         });
@@ -2156,65 +2249,34 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
       }
 
       if (op === 'test') {
-        const creds = resolveVisionCredentials(args, paths, deps);
-        if (!creds) return failure('视觉凭据缺失', '未找到 Gemini API 凭据，无法执行认人识别。');
-
         const peopleWithRefs = cfg.greeter.people
-          .filter(p => p.enabled)
-          .map(p => {
-            const refs = listPersonRefs(paths.pluginDataDir, p.id).map(r => ({
-              mime: r.mime,
-              bytes: readFileSync(r.fullPath),
-            }));
-            return { id: p.id, name: p.name, role: p.role, reason: 'manual_test', refs };
-          })
-          .filter(p => p.refs.length > 0);
+          .filter(p => p.enabled && listPersonRefs(paths.pluginDataDir, p.id).length > 0)
+          .map(p => ({ id: p.id, name: p.name, role: p.role, reason: 'manual_test' }));
 
         if (peopleWithRefs.length === 0) {
           return failure('尚无参考照', '请先为「老板」或「郭蛋蛋」录入至少一张参考照后再测试认人。');
         }
 
         const { bytes } = await captureJpegBytes(cam, cfg, 'main', fetchFn);
-        const currentJpeg = await resizeJpegForRef(bytes, 1280);
-        const guard = await evaluatePrivacyGuard(currentJpeg, cfg.privacyGuard, paths.pluginDataDir, {
-          ...deps,
-          nowFn: () => nowMs,
-        });
-        if (guard.blocked) {
-          const st = loadGreeterState(paths.pluginDataDir);
-          st.lastCheckAt = nowMs;
-          st.lastEvent = {
-            at: nowMs,
-            mode: 'test',
-            privacyBlocked: true,
-            reason: guard.reason,
-            blockedLabels: guard.blockedDetections.map(d => d.label),
-            matched: [],
-            greeting: '',
-          };
-          saveGreeterState(paths.pluginDataDir, st);
-          const reasonMsg = guard.reason === 'model_missing'
-            ? '本地隐私模型未下载（Fail-Closed 已阻止上传云端）'
-            : `本地隐私门禁拦截（${guard.blockedDetections.map(d => d.label).join(', ') || guard.reason}），未上传云端`;
-          return success('本地隐私门禁已拦截', reasonMsg, {
-            privacyBlocked: true,
-            reason: guard.reason,
-            latencyMs: guard.latencyMs,
-            greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
-            privacyGuard: buildPrivacyGuardView(cfg, paths),
-          });
-        }
-        const model = String(args?.model || cfg.visionModel || 'gemini-helium').trim();
-        const vision = await identifyAndComposeGreeting({
-          apiKey: creds.apiKey,
-          baseUrl: creds.baseUrl,
-          model,
-          currentJpeg,
-          peopleWithRefs,
+        const vision = await identifyPeopleLocally({
+          currentJpeg: bytes,
+          people: peopleWithRefs,
+          pluginDataDir: paths.pluginDataDir,
+          minSimilarity: cfg.greeter.minSimilarity,
           nowDate: new Date(nowMs),
-          minConfidence: cfg.greeter.minConfidence,
-          fetchFn,
+          deps: localFaceDeps,
         });
+
+        if (vision.modelsMissing) {
+          return failure(
+            '本地人脸模型未下载',
+            '纯本地迎宾需要下载 SCRFD + ArcFace 离线模型（约 15.4 MB），画面绝不上传云端；请先点击「下载本地人脸模型」。',
+            {
+              modelsMissing: true,
+              greeter: buildGreeterView(cfg, paths, secret, nowSec, nowMs),
+            },
+          );
+        }
 
         let xiaoaiResult = null;
         let cs80Result = null;
@@ -2251,13 +2313,15 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
         st.lastEvent = {
           at: nowMs,
           mode: 'test',
+          localOnly: true,
           recognitionModel: vision.recognitionModel,
           greetingModel: vision.greetingModel,
           sceneTag: vision.sceneTag,
+          faceCount: vision.faceCount,
+          latencyMs: vision.latencyMs,
           scores: vision.scores,
           matched: vision.matched,
           greeting: vision.greeting,
-          ...(vision.flashFallbackError ? { flashFallbackError: vision.flashFallbackError } : {}),
           xiaoaiResult,
           cs80Result,
         };
@@ -2273,12 +2337,12 @@ export async function runAction(action = 'dashboard', args = {}, deps = {}) {
           })
           .join('，');
         const msg = vision.matched.length > 0
-          ? `认出：${names}｜${dryRun ? '试运行未播报' : '已播报'}：「${vision.greeting}」`
-          : scoreSummary
-            ? `当前画面未匹配到已录入人员（JEV: ${scoreSummary}）`
-            : '当前画面未匹配到已录入人员（老板/郭蛋蛋）';
+          ? `纯本地认出：${names}｜${dryRun ? '试运行未播报' : '已播报'}：「${vision.greeting}」（${vision.latencyMs}ms，画面未出网）`
+          : vision.faceCount > 0
+            ? `纯本地检测到 ${vision.faceCount} 张人脸，未达阈值 ${Math.round(cfg.greeter.minSimilarity * 100)}%（${scoreSummary}）`
+            : `纯本地未在当前画面中检测到清晰人脸（${vision.latencyMs}ms，画面未出网）`;
 
-        return success('认人迎宾测试完成', msg, {
+        return success('纯本地认人迎宾测试完成', msg, {
           ...vision,
           dryRun,
           xiaoaiResult,

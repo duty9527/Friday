@@ -131,6 +131,10 @@ interface GreeterRefView {
   sizeBytes: number;
   mtimeMs: number;
   thumbUrl: string;
+  faceDetected?: boolean;
+  faceScore?: number;
+  faceWidth?: number;
+  faceHeight?: number;
 }
 
 interface GreeterPersonView {
@@ -218,6 +222,16 @@ interface PersonClassifierView {
 }
 
 interface GreeterView {
+  localOnly?: boolean;
+  faceModels?: {
+    modelId: string;
+    ready: boolean;
+    detReady: boolean;
+    recReady: boolean;
+    detSizeBytes: number;
+    recSizeBytes: number;
+    totalSizeBytes: number;
+  };
   config: {
     enabled: boolean;
     cameraId: string;
@@ -226,6 +240,7 @@ interface GreeterView {
     awayResetMinutes: number;
     verifyCooldownSec: number;
     minConfidence: number;
+    minSimilarity?: number;
     xiaoaiEnabled: boolean;
     cs80Enabled: boolean;
   };
@@ -235,14 +250,17 @@ interface GreeterView {
     at?: number;
     mode?: string;
     trigger?: string;
+    localOnly?: boolean;
     privacyBlocked?: boolean;
     reason?: string;
     blockedLabels?: string[];
     recognitionModel?: string;
     greetingModel?: string | null;
     sceneTag?: string;
+    faceCount?: number;
+    latencyMs?: number;
     scores?: Record<string, number>;
-    matched?: Array<{ id: string; confidence: number; sceneNote?: string }>;
+    matched?: Array<{ id: string; confidence: number; similarity?: number; sceneNote?: string }>;
     greeting?: string;
   } | null;
   eligibleNow: Array<{ id: string; name: string; reason: string }>;
@@ -614,6 +632,7 @@ export default function CameraSurface() {
   const [grQuietStart, setGrQuietStart] = useState('23:30');
   const [grQuietEnd, setGrQuietEnd] = useState('07:00');
   const [grAwayMin, setGrAwayMin] = useState('120');
+  const [grMinSim, setGrMinSim] = useState('0.36');
   const [grXiaoai, setGrXiaoai] = useState(true);
   const [grCs80, setGrCs80] = useState(true);
   const [newPersonId, setNewPersonId] = useState('');
@@ -704,6 +723,7 @@ export default function CameraSurface() {
           setGrQuietStart(d.greeter.config.quietStart || '23:30');
           setGrQuietEnd(d.greeter.config.quietEnd || '07:00');
           setGrAwayMin(String(d.greeter.config.awayResetMinutes ?? 120));
+          setGrMinSim(String(d.greeter.config.minSimilarity ?? 0.36));
           setGrXiaoai(Boolean(d.greeter.config.xiaoaiEnabled));
           setGrCs80(Boolean(d.greeter.config.cs80Enabled));
         }
@@ -1419,9 +1439,24 @@ export default function CameraSurface() {
         quietStart: grQuietStart.trim() || '23:30',
         quietEnd: grQuietEnd.trim() || '07:00',
         awayResetMinutes: Number(grAwayMin) || 120,
+        minSimilarity: Number(grMinSim) || 0.36,
         xiaoaiEnabled: grXiaoai,
         cs80Enabled: grCs80,
       });
+      if (!mountedRef.current) return;
+      notify(res.ok ? 'ok' : 'err', res.message);
+      applyGreeterPayload(res.data?.greeter);
+    } catch (err) {
+      if (mountedRef.current) notify('err', errorText(err));
+    } finally {
+      if (mountedRef.current) setBusyAction('');
+    }
+  };
+
+  const handleDownloadFaceModels = async () => {
+    setBusyAction('greeter:download-models');
+    try {
+      const res = await callCamera<{ greeter?: GreeterView }>('greeter', { op: 'download-models' });
       if (!mountedRef.current) return;
       notify(res.ok ? 'ok' : 'err', res.message);
       applyGreeterPayload(res.data?.greeter);
@@ -1527,6 +1562,15 @@ export default function CameraSurface() {
         return;
       }
       notify('ok', `已上传 ${targetPerson} 的参考照`);
+      try {
+        const idxRes = await callCamera<{ greeter?: GreeterView }>('greeter', { op: 'index-refs' });
+        if (mountedRef.current && idxRes.ok && idxRes.data?.greeter) {
+          applyGreeterPayload(idxRes.data.greeter);
+          return;
+        }
+      } catch {
+        /* fallback to dashboard refresh */
+      }
       void loadDashboard(false, false);
     } catch (err) {
       if (mountedRef.current) notify('err', errorText(err));
@@ -3486,6 +3530,15 @@ export default function CameraSurface() {
                             alt={`${person.name} 参考照`}
                             className="h-full w-full object-cover"
                           />
+                          {ref.faceDetected !== undefined && (
+                            <span
+                              className={`absolute bottom-0.5 left-0.5 rounded px-1 py-0.5 text-[9px] leading-none font-medium text-white ${
+                                ref.faceDetected ? 'bg-emerald-600/90' : 'bg-amber-600/90'
+                              }`}
+                            >
+                              {ref.faceDetected ? '已建特征' : '未检出脸'}
+                            </span>
+                          )}
                           <Button
                             type="button"
                             size="icon-xs"
@@ -3626,17 +3679,36 @@ export default function CameraSurface() {
           {/* Right: Greeter policy & live test */}
           <div className="flex min-h-0 flex-col gap-2.5 lg:overflow-hidden">
             <form onSubmit={e => void handleSaveGreeterConfig(e)} className="flex shrink-0 flex-col gap-2 rounded-xl border bg-card p-3 text-xs">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-medium">
                   <SmileIcon className="size-3.5 text-amber-500" />
-                  <span>迎宾策略</span>
+                  <span>纯本地迎宾策略</span>
                 </span>
                 <label className="flex items-center gap-1.5">
                   <Checkbox checked={grEnabled} onCheckedChange={v => setGrEnabled(Boolean(v))} />
                   <span>开启自动迎宾</span>
                 </label>
               </div>
-              <div className="grid grid-cols-3 gap-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-emerald-500/10 px-2 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
+                <span className="inline-flex items-center gap-1 font-medium">
+                  <ShieldCheckIcon className="size-3.5 shrink-0" />
+                  <span>纯本地离线人脸识别 · 画面绝不出网</span>
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={data?.greeter?.faceModels?.ready ? 'ghost' : 'outline'}
+                  className="h-6 px-2 text-[10px]"
+                  loading={busyAction === 'greeter:download-models'}
+                  disabled={Boolean(busyAction)}
+                  onClick={() => void handleDownloadFaceModels()}
+                >
+                  {data?.greeter?.faceModels?.ready
+                    ? `模型就绪 (${formatBytes(data.greeter.faceModels.totalSizeBytes)})`
+                    : '下载本地人脸模型 (~16MB)'}
+                </Button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
                 <div className="grid gap-1">
                   <Label htmlFor="gr-qs" className="text-[11px]">静默开始</Label>
                   <Input id="gr-qs" value={grQuietStart} onChange={e => setGrQuietStart(e.target.value)} className="h-7 text-xs" />
@@ -3648,6 +3720,16 @@ export default function CameraSurface() {
                 <div className="grid gap-1">
                   <Label htmlFor="gr-away" className="text-[11px]">离开重置(分)</Label>
                   <Input id="gr-away" value={grAwayMin} onChange={e => setGrAwayMin(e.target.value)} className="h-7 text-xs" />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="gr-sim" className="text-[11px]">人脸相似度阈值</Label>
+                  <Input
+                    id="gr-sim"
+                    value={grMinSim}
+                    onChange={e => setGrMinSim(e.target.value)}
+                    placeholder="0.36"
+                    className="h-7 text-xs"
+                  />
                 </div>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
@@ -3698,10 +3780,8 @@ export default function CameraSurface() {
                     <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                       <span>
                         {data.greeter.lastEvent.mode === 'test' ? '手动测试' : '自动触发'}
-                        {data.greeter.lastEvent.recognitionModel === 'gemini-decision-2' || data.greeter.lastEvent.recognitionModel === 'gemini-decision-1'
-                          ? data.greeter.lastEvent.greetingModel
-                            ? ' · JEV 认人 + Gemini 造句'
-                            : ' · JEV 认人'
+                        {data.greeter.lastEvent.localOnly || data.greeter.lastEvent.recognitionModel === 'local-buffalo-s'
+                          ? ` · 纯本地人脸识别${data.greeter.lastEvent.latencyMs ? ` (${data.greeter.lastEvent.latencyMs}ms)` : ''}`
                           : data.greeter.lastEvent.recognitionModel
                             ? ` · ${data.greeter.lastEvent.recognitionModel}`
                             : ''}
@@ -3715,7 +3795,11 @@ export default function CameraSurface() {
                     ) : data.greeter.lastEvent.greeting ? (
                       <p className="font-medium">“{data.greeter.lastEvent.greeting}”</p>
                     ) : (
-                      <p className="text-muted-foreground">未命中已录入人员</p>
+                      <p className="text-muted-foreground">
+                        {data.greeter.lastEvent.faceCount
+                          ? `检测到 ${data.greeter.lastEvent.faceCount} 张人脸，未命中已录入人员`
+                          : '未检测到匹配人脸'}
+                      </p>
                     )}
                     {data.greeter.lastEvent.matched && data.greeter.lastEvent.matched.length > 0 ? (
                       <p className="text-[11px] text-muted-foreground">
@@ -3725,7 +3809,7 @@ export default function CameraSurface() {
                       data.greeter.lastEvent.scores &&
                       Object.keys(data.greeter.lastEvent.scores).length > 0 && (
                         <p className="text-[11px] text-muted-foreground">
-                          JEV 置信度：
+                          本地相似度：
                           {Object.entries(data.greeter.lastEvent.scores)
                             .map(([id, score]) => {
                               const label = data.greeter?.people?.find(p => p.id === id)?.name || id;
@@ -3738,7 +3822,7 @@ export default function CameraSurface() {
                   </div>
                 ) : (
                   <p className="text-muted-foreground">
-                    录入自己与郭蛋蛋的正面/半侧面照片后，每天首次出现或离开 ≥2 小时回来时将自动通过小爱音箱与 CS80 副屏打招呼。
+                    录入自己与郭蛋蛋的正面/半侧面照片后，全程在 196 本地用 SCRFD + ArcFace 离线认人（零图片出网），每天首次出现或离开 ≥2 小时回来时自动通过小爱音箱与 CS80 副屏打招呼。
                   </p>
                 )}
               </div>
@@ -4003,7 +4087,7 @@ export default function CameraSurface() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <CardTitle className="inline-flex items-center gap-1.5 text-sm">
                     <ShieldCheckIcon className="size-4 text-emerald-600" />
-                    <span>本地离线隐私门禁（NudeNet 320n）</span>
+                    <span>本地离线隐私门禁（NudeNet 320n + YOLO 人形放大）</span>
                   </CardTitle>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge variant={data?.privacyGuard?.modelReady ? 'default' : 'destructive'} className="text-[10px]">
@@ -4022,7 +4106,7 @@ export default function CameraSurface() {
                   </div>
                 </div>
                 <CardDescription className="text-xs">
-                  纯在 196 本地 CPU 推理，绝不把敏感画面发往云端 Gemini（门禁拦截迎宾认人与 AI 看图，不动物理藏镜）；默认放行男士上身裸露。
+                  纯在 196 本地 CPU 先整帧检测、再对 YOLO 框出的每个人形裁切放大复检，专门保护按需「AI 看图分析」绝不把敏感画面发往云端（迎宾认人已改纯本地离线，永不上传任何图片）。
                 </CardDescription>
               </CardHeader>
               <CardContent>

@@ -14,6 +14,11 @@ import {
   readJsonSafe,
   writeJsonAtomic,
 } from '../_shared/config-store.mjs';
+import { decodeImageToRgb } from './local-face.mjs';
+import {
+  getPersonDetectorModelInfo,
+  runLocalPersonDetection,
+} from './person-classifier.mjs';
 
 export const NUDENET_V3_LABELS = Object.freeze([
   'FEMALE_GENITALIA_COVERED',
@@ -45,6 +50,7 @@ export const SENSITIVE_EXPOSED_LABELS = Object.freeze([
 ]);
 
 export const MALE_SHIRTLESS_LABEL = 'MALE_BREAST_EXPOSED';
+export const EXPOSED_BELLY_LABEL = 'BELLY_EXPOSED';
 
 export const PRIVACY_GUARD_MODEL_URLS = Object.freeze([
   'https://hf-mirror.com/zhangsongbo365/nudenet_onnx/resolve/main/320n.onnx',
@@ -111,7 +117,8 @@ export function normalizePrivacyGuardConfig(raw) {
 
 /**
  * Compute the set of NudeNet v3 labels considered sensitive/blocked under current policy.
- * When `allowMaleShirtless` is true (default), `MALE_BREAST_EXPOSED` is explicitly allowed.
+ * When `allowMaleShirtless` is true, `MALE_BREAST_EXPOSED` and `BELLY_EXPOSED` are allowed;
+ * when false, both exposed male chest and exposed belly are also blocked.
  * @param {Partial<PrivacyGuardConfig>} [rawCfg]
  * @returns {Set<string>}
  */
@@ -120,6 +127,7 @@ export function getBlockedPrivacyLabels(rawCfg) {
   const blocked = new Set(SENSITIVE_EXPOSED_LABELS);
   if (!cfg.allowMaleShirtless) {
     blocked.add(MALE_SHIRTLESS_LABEL);
+    blocked.add(EXPOSED_BELLY_LABEL);
   }
   return blocked;
 }
@@ -474,7 +482,103 @@ export async function ensurePrivacyGuardModel(pluginDataDir, deps = {}) {
 }
 
 /**
- * Run local CPU NudeNet v3 inference against a JPEG buffer.
+ * Map a center-padded YOLOv8 640x640 person bounding box back into full-image pixel crop bounds
+ * with safety padding around the person so distant bodies fill NudeNet's 320x320 input cleanly.
+ * @param {[number, number, number, number]} yoloBox
+ * @param {number} imgW
+ * @param {number} imgH
+ * @param {number} [yoloSize]
+ * @param {number} [padRatio]
+ * @returns {[number, number, number, number] | null}
+ */
+export function mapYoloBoxToImageCrop(yoloBox, imgW, imgH, yoloSize = 640, padRatio = 0.12) {
+  if (!(imgW > 0 && imgH > 0)) return null;
+  const scale = Math.min(yoloSize / imgW, yoloSize / imgH);
+  if (!(scale > 0)) return null;
+  const padX = (yoloSize - imgW * scale) / 2;
+  const padY = (yoloSize - imgH * scale) / 2;
+  const rawX1 = (yoloBox[0] - padX) / scale;
+  const rawY1 = (yoloBox[1] - padY) / scale;
+  const rawX2 = (yoloBox[2] - padX) / scale;
+  const rawY2 = (yoloBox[3] - padY) / scale;
+  const bw = Math.max(0, rawX2 - rawX1);
+  const bh = Math.max(0, rawY2 - rawY1);
+  if (bw < 12 || bh < 12) return null;
+  const mx = bw * padRatio;
+  const my = bh * padRatio;
+  const x1 = Math.max(0, Math.floor(rawX1 - mx));
+  const y1 = Math.max(0, Math.floor(rawY1 - my));
+  const x2 = Math.min(imgW, Math.ceil(rawX2 + mx));
+  const y2 = Math.min(imgH, Math.ceil(rawY2 + my));
+  if (x2 - x1 < 16 || y2 - y1 < 16) return null;
+  return [x1, y1, x2, y2];
+}
+
+/**
+ * Crop a sub-region `[x1, y1, x2, y2]` from an in-memory RGB24 image and letterbox-resize it
+ * into a 1x3x320x320 planar NCHW Float32Array ([0..1]) without spawning extra ffmpeg processes.
+ * @param {Buffer | Uint8Array} rgb
+ * @param {number} imgW
+ * @param {number} imgH
+ * @param {[number, number, number, number]} cropBox
+ * @returns {Float32Array}
+ */
+export function cropAndLetterboxRgb320(rgb, imgW, imgH, cropBox) {
+  const cx1 = Math.max(0, Math.min(imgW - 1, Math.floor(cropBox[0])));
+  const cy1 = Math.max(0, Math.min(imgH - 1, Math.floor(cropBox[1])));
+  const cx2 = Math.max(cx1 + 1, Math.min(imgW, Math.ceil(cropBox[2])));
+  const cy2 = Math.max(cy1 + 1, Math.min(imgH, Math.ceil(cropBox[3])));
+  const cropW = cx2 - cx1;
+  const cropH = cy2 - cy1;
+
+  const scale = Math.min(MODEL_INPUT_SIZE / cropW, MODEL_INPUT_SIZE / cropH);
+  const dstW = Math.max(1, Math.min(MODEL_INPUT_SIZE, Math.round(cropW * scale)));
+  const dstH = Math.max(1, Math.min(MODEL_INPUT_SIZE, Math.round(cropH * scale)));
+  const offX = Math.floor((MODEL_INPUT_SIZE - dstW) / 2);
+  const offY = Math.floor((MODEL_INPUT_SIZE - dstH) / 2);
+
+  const plane = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
+  const nchw = new Float32Array(3 * plane);
+
+  for (let y = 0; y < dstH; y += 1) {
+    const sy = cy1 + Math.min(cropH - 1, (y + 0.5) / scale - 0.5);
+    const y0 = Math.max(cy1, Math.floor(sy));
+    const y1 = Math.min(cy2 - 1, y0 + 1);
+    const fy = Math.max(0, sy - y0);
+    const fy0 = 1 - fy;
+    const row0 = y0 * imgW;
+    const row1 = y1 * imgW;
+    const dstRow = (offY + y) * MODEL_INPUT_SIZE + offX;
+
+    for (let x = 0; x < dstW; x += 1) {
+      const sx = cx1 + Math.min(cropW - 1, (x + 0.5) / scale - 0.5);
+      const x0 = Math.max(cx1, Math.floor(sx));
+      const x1 = Math.min(cx2 - 1, x0 + 1);
+      const fx = Math.max(0, sx - x0);
+      const fx0 = 1 - fx;
+
+      const i00 = (row0 + x0) * 3;
+      const i10 = (row0 + x1) * 3;
+      const i01 = (row1 + x0) * 3;
+      const i11 = (row1 + x1) * 3;
+      const di = dstRow + x;
+
+      const r = fx0 * fy0 * rgb[i00] + fx * fy0 * rgb[i10] + fx0 * fy * rgb[i01] + fx * fy * rgb[i11];
+      const g = fx0 * fy0 * rgb[i00 + 1] + fx * fy0 * rgb[i10 + 1] + fx0 * fy * rgb[i01 + 1] + fx * fy * rgb[i11 + 1];
+      const b = fx0 * fy0 * rgb[i00 + 2] + fx * fy0 * rgb[i10 + 2] + fx0 * fy * rgb[i01 + 2] + fx * fy * rgb[i11 + 2];
+
+      nchw[di] = r / 255;
+      nchw[plane + di] = g / 255;
+      nchw[2 * plane + di] = b / 255;
+    }
+  }
+  return nchw;
+}
+
+/**
+ * Run local CPU NudeNet v3 inference against a JPEG buffer, running both full-frame detection
+ * and per-person YOLO-cropped magnification (when local YOLOv8n is available) so distant figures
+ * in wide-angle indoor rooms are not missed due to 320px downscaling.
  * @param {Buffer} jpegBytes
  * @param {Partial<PrivacyGuardConfig>} rawCfg
  * @param {string} pluginDataDir
@@ -483,6 +587,7 @@ export async function ensurePrivacyGuardModel(pluginDataDir, deps = {}) {
  *   blocked: boolean;
  *   modelReady: boolean;
  *   latencyMs: number;
+ *   personCropsChecked: number;
  *   detections: NudeNetDetection[];
  *   blockedDetections: NudeNetDetection[];
  *   allowedMaleShirtless: boolean;
@@ -496,24 +601,93 @@ export async function runLocalNudeNetDetection(jpegBytes, rawCfg, pluginDataDir,
   }
 
   const startedAt = Date.now();
-  const nchw = await decodeJpegToNchw320(jpegBytes, deps);
   const ort = await import('onnxruntime-node');
   const session = await getOrCreateSession(info.modelPath);
   const inputName = session.inputNames?.[0] || 'images';
-  const inputTensor = new ort.Tensor('float32', nchw, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
-  const outputs = await session.run({ [inputName]: inputTensor });
-  const outputName = session.outputNames?.[0] || Object.keys(outputs)[0];
-  const outTensor = outputName ? outputs[outputName] : undefined;
-  const parsed = outTensor
-    ? parseNudeNetOutput(/** @type {Float32Array} */ (outTensor.data), outTensor.dims, cfg)
-    : { detections: [], blockedDetections: [], allowedMaleShirtless: false };
+
+  /** @param {Float32Array} nchw */
+  const inferTensor = async (nchw) => {
+    const inputTensor = new ort.Tensor('float32', nchw, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
+    const outputs = await session.run({ [inputName]: inputTensor });
+    const outputName = session.outputNames?.[0] || Object.keys(outputs)[0];
+    const outTensor = outputName ? outputs[outputName] : undefined;
+    return outTensor
+      ? parseNudeNetOutput(/** @type {Float32Array} */ (outTensor.data), outTensor.dims, cfg)
+      : { detections: [], blockedDetections: [], allowedMaleShirtless: false };
+  };
+
+  /** @type {NudeNetDetection[]} */
+  const allDetections = [];
+  /** @type {NudeNetDetection[]} */
+  const allBlocked = [];
+  let allowedMaleShirtless = false;
+  let personCropsChecked = 0;
+
+  // Decode once into full RGB (up to 1280px) so full-frame + every person crop share one decode
+  let decoded = null;
+  try {
+    decoded = await decodeImageToRgb(jpegBytes, 1280, deps);
+  } catch {
+    decoded = null;
+  }
+
+  const fullNchw = decoded
+    ? cropAndLetterboxRgb320(decoded.rgb, decoded.width, decoded.height, [0, 0, decoded.width, decoded.height])
+    : await decodeJpegToNchw320(jpegBytes, deps);
+
+  const fullParsed = await inferTensor(fullNchw);
+  allDetections.push(...fullParsed.detections);
+  allBlocked.push(...fullParsed.blockedDetections);
+  allowedMaleShirtless = allowedMaleShirtless || fullParsed.allowedMaleShirtless;
+
+  // Stage 2: magnify each detected person via local YOLOv8n so far-away figures don't shrink to a few pixels
+  if (decoded && getPersonDetectorModelInfo(pluginDataDir).modelReady) {
+    try {
+      const yolo = await runLocalPersonDetection(jpegBytes, { threshold: 0.2 }, pluginDataDir, deps);
+      const topPersons = (yolo.detections ?? []).slice(0, 4);
+      for (const person of topPersons) {
+        const cropBox = mapYoloBoxToImageCrop(person.box, decoded.width, decoded.height, 640, 0.12);
+        if (!cropBox) continue;
+        // Skip crop if the person already fills almost the entire frame (>80% width & height)
+        if ((cropBox[2] - cropBox[0]) >= decoded.width * 0.85 && (cropBox[3] - cropBox[1]) >= decoded.height * 0.85) {
+          continue;
+        }
+        const cropNchw = cropAndLetterboxRgb320(decoded.rgb, decoded.width, decoded.height, cropBox);
+        const cropParsed = await inferTensor(cropNchw);
+        personCropsChecked += 1;
+        allDetections.push(...cropParsed.detections);
+        allBlocked.push(...cropParsed.blockedDetections);
+        allowedMaleShirtless = allowedMaleShirtless || cropParsed.allowedMaleShirtless;
+      }
+    } catch {
+      /* YOLO crop stage is best-effort enhancement on top of full-frame NudeNet */
+    }
+  }
+
+  // Deduplicate merged detections by keeping the highest score per label
+  /** @param {NudeNetDetection[]} list */
+  const dedupeByLabel = (list) => {
+    /** @type {Map<string, NudeNetDetection>} */
+    const byLabel = new Map();
+    for (const d of list) {
+      const prev = byLabel.get(d.label);
+      if (!prev || d.score > prev.score) byLabel.set(d.label, d);
+    }
+    return Array.from(byLabel.values()).sort((a, b) => b.score - a.score);
+  };
+
+  const detections = dedupeByLabel(allDetections);
+  const blockedDetections = dedupeByLabel(allBlocked);
   const latencyMs = Math.max(1, Date.now() - startedAt);
 
   return {
-    blocked: parsed.blockedDetections.length > 0,
+    blocked: blockedDetections.length > 0,
     modelReady: true,
     latencyMs,
-    ...parsed,
+    personCropsChecked,
+    detections,
+    blockedDetections,
+    allowedMaleShirtless,
   };
 }
 

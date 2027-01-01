@@ -45,7 +45,7 @@ description: 操作本地监控摄像头（抓拍发图、AI看图巡检、云�
 - **保护与收藏**：`mark-raw({ relPath, marked: true })`（防止循环清理误删）或 `archive({ relPath })`（无损复制到 `saved/`）。
 - **存储健康与校时**：排查断录/磁盘占用用 `storage-alert({ op: "status"|"check" })` 与 `status`；断外网时钟偏移用 `ntp-sync`。
 
-### E. 人物分类清理与迎宾认人
+### E. 人物分类清理与纯本地迎宾认人
 - **人物片段分类（YOLOv8n）**：`person-classifier({ op: "status"|"config"|"scan-now"|"test" })`（高召回防误删优先）。
-- **多人物迎宾认人**：`greeter({ op: "status"|"config"|"upsert-person"|"enroll-current"|"rearm"|"scan-lan"|"test" })`。
+- **纯本地迎宾认人（SCRFD + ArcFace，画面永不出网）**：`greeter({ op: "status"|"config"|"download-models"|"index-refs"|"upsert-person"|"enroll-current"|"rearm"|"scan-lan"|"test" })`。
 - **语音汇报注意**：在小爱音箱回复迎宾/监控状态时，只用 1–2 句纯中文口语报结论，严禁照念 `greetedToday`、`awayResetMinutes`、`lastMotionAt` 等英文字段名。

@@ -118,7 +118,7 @@
     {
       "name": "privacy-guard",
       "label": "本地离线隐私门禁",
-      "description": "在 196 本地用 NudeNet 320n ONNX 拦截敏感裸露画面（默认允许男士上身裸露 MALE_BREAST_EXPOSED，绝不把敏感照发往云端 Gemini）：op=status|config|download|test（支持 enabled、threshold 0.25~0.95、allowMaleShirtless、failClosed）。",
+      "description": "在 196 本地用 NudeNet 320n + YOLOv8n 人形裁切放大双阶段检测拦截敏感裸露画面（专护按需 AI 看图分析，绝不把敏感照发往云端 Gemini）：op=status|config|download|test（支持 enabled、threshold 0.25~0.95、allowMaleShirtless、failClosed）。",
       "defaultArgs": {
         "op": "status"
       }
@@ -133,8 +133,8 @@
     },
     {
       "name": "greeter",
-      "label": "多人物迎宾认人",
-      "description": "管理认人迎宾配置、参考照录入与打招呼（op=status|config|upsert-person|remove-person|enroll-current|delete-ref|rearm|test|scan-lan；支持为每位成员绑定 presenceHosts 手机局域网 IP/MAC 以独立判定离家重连并自动 re-arm，联动小爱音箱与 CS80 副屏）。",
+      "label": "纯本地多人物迎宾认人",
+      "description": "纯在 196 本地使用 SCRFD-500M + ArcFace ONNX 执行离线人脸识别与本地问候，画面永不出局域网（op=status|config|download-models|index-refs|upsert-person|remove-person|enroll-current|delete-ref|rearm|test|scan-lan；支持 minSimilarity 0.20~0.80 及每位成员绑定 presenceHosts 手机局域网 IP/MAC，联动小爱音箱与 CS80 副屏）。",
       "defaultArgs": {
         "op": "status"
       }
