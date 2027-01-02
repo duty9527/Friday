@@ -7,6 +7,7 @@ import {
   computePcmRms,
   mapRemoteKeyAction,
   pcm16LeToFloat32,
+  trimRemoteUtteranceSilence,
   TvRemoteController,
   type TvServerModuleLike,
 } from '../src/tv-remote/controller.js';
@@ -301,9 +302,67 @@ test('TvRemoteController routes ATVV voice utterances through ASR into XiaoAI an
   }
 });
 
-test('TvRemoteController falls back to local SenseVoice ASR when cloud Gemini ASR fails', async () => {
+test('trimRemoteUtteranceSilence strips leading/trailing silence while keeping speech padding', () => {
+  const sr = 16_000;
+  // 0.6s silence + 0.5s speech + 0.7s silence = 1.8s total
+  const samples = new Float32Array(Math.round(1.8 * sr));
+  const speechStart = Math.round(0.6 * sr);
+  const speechEnd = Math.round(1.1 * sr);
+  for (let i = speechStart; i < speechEnd; i++) {
+    samples[i] = Math.sin((2 * Math.PI * 440 * i) / sr) * 0.12;
+  }
+  const trimmed = trimRemoteUtteranceSilence(samples, sr);
+  const trimmedMs = Math.round((trimmed.length * 1000) / sr);
+  assert.ok(trimmedMs >= 750 && trimmedMs <= 900, `expected ~800ms padded speech, got ${trimmedMs}ms`);
+});
+
+test('TvRemoteController defaults to zero-cost local SenseVoice ASR without calling cloud Gemini', async () => {
   const home = createTempHome();
   try {
+    const utterances: string[] = [];
+    let cloudCalled = 0;
+
+    const ctrl = new TvRemoteController({
+      homeDir: home,
+      resolveGoogleCredentials: async () => ({ apiKey: 'test-key' }),
+      transcribeAudio: async () => {
+        cloudCalled += 1;
+        return { text: 'should not be called', latencyMs: 100 };
+      },
+      transcribeLocalFallback: async ({ sampleRate }) => {
+        assert.equal(sampleRate, 16_000);
+        return '把电视声音调大一点';
+      },
+      onVoicePhase: () => {},
+      onVoiceUtterance: async (input) => {
+        utterances.push(input.text);
+        return { ok: true, action: 'routed_to_chat' };
+      },
+    });
+
+    ctrl.handleBridgeEvent({
+      type: 'voice_end',
+      mode: 'ptt',
+      sampleRate: 16_000,
+      durationMs: 900,
+      frames: 30,
+      pcmBase64: makeSinePcm16Base64(900, 16_000, 0.08),
+    });
+
+    await ctrl.close();
+
+    assert.equal(cloudCalled, 0);
+    assert.deepEqual(utterances, ['把电视声音调大一点']);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('TvRemoteController in cloud mode falls back to local SenseVoice ASR when Gemini fails', async () => {
+  const home = createTempHome();
+  try {
+    mkdirSync(join(home, 'plugins', 'tv-remote'), { recursive: true });
+    writeFileSync(join(home, 'plugins', 'tv-remote', 'config.json'), JSON.stringify({ asrProvider: 'cloud' }));
     const utterances: string[] = [];
     const notices: string[] = [];
 

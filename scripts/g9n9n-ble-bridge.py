@@ -847,9 +847,9 @@ class G9N9NBridge:
         # avoiding redundant mid-keypress LL_CONNECTION_UPDATE_IND that can drop HID release.
         if not self.lecup_voice_applied:
             lecup_ok = self._set_ble_conn_profile("voice")
-            open_delay_ms = 380 if lecup_ok else 120
+            open_delay_ms = 380 if lecup_ok else 100
         else:
-            open_delay_ms = 120
+            open_delay_ms = 100
         self.voice_open_timer_id = GLib.timeout_add(open_delay_ms, self._send_mic_open_cb)
 
     def _send_mic_open_cb(self) -> bool:
@@ -896,10 +896,10 @@ class G9N9NBridge:
             return
 
         if self.voice_state == "ptt_holding":
-            # Long press released: push-to-talk stop with 120ms BLE tail drain
+            # Long press released: push-to-talk stop with 70ms BLE tail drain (7.5ms interval)
             self._cancel_voice_timers()
             self.voice_state = "finishing"
-            self.voice_finish_timer_id = GLib.timeout_add(120, self._finish_voice_cb, False)
+            self.voice_finish_timer_id = GLib.timeout_add(70, self._finish_voice_cb, False)
             return
 
         if self.voice_state == "stopping_wait_release":

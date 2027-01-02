@@ -10,6 +10,7 @@ import {
   encodeFloat32ToWavBuffer,
   transcribeWithGemini,
 } from '../xiaoai/asr-engine.js';
+import { normalizeUtteranceSamples } from '../xiaoai/audio-frontend.js';
 import { cleanXiaoaiAsrUtterance } from '../xiaoai/utterance-utils.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -71,6 +72,7 @@ export interface TvRemoteConfig {
   targetId?: string;
   youtubeApp?: string;
   netflixApp?: string;
+  asrProvider?: 'local' | 'cloud';
   holdThresholdMs?: number;
   maxHandsfreeMs?: number;
 }
@@ -175,6 +177,46 @@ export function computePcmRms(samples: Float32Array): number {
     sum += v * v;
   }
   return Math.sqrt(sum / samples.length);
+}
+
+/**
+ * Trim dead leading/trailing thumb-press silence before offline SenseVoice ASR
+ * (keeping 140ms lead + 160ms trail padding) to cut CPU latency without clipping speech.
+ */
+export function trimRemoteUtteranceSilence(samples: Float32Array, sampleRate = 16_000): Float32Array {
+  const frameSize = Math.max(1, Math.round(sampleRate * 0.02));
+  if (samples.length <= frameSize * 20) return samples;
+  const frameCount = Math.floor(samples.length / frameSize);
+  const frameRms = new Float32Array(frameCount);
+  let peakRms = 0;
+  for (let f = 0; f < frameCount; f++) {
+    let sum = 0;
+    const base = f * frameSize;
+    for (let i = 0; i < frameSize; i++) {
+      const v = samples[base + i]!;
+      sum += v * v;
+    }
+    const r = Math.sqrt(sum / frameSize);
+    frameRms[f] = r;
+    if (r > peakRms) peakRms = r;
+  }
+  if (peakRms < 0.002) return samples;
+  const threshold = Math.max(0.0025, peakRms * 0.08);
+  let first = -1;
+  let last = -1;
+  for (let f = 0; f < frameCount; f++) {
+    if (frameRms[f]! >= threshold) {
+      if (first === -1) first = f;
+      last = f;
+    }
+  }
+  if (first === -1 || last === -1) return samples;
+  const leadPad = Math.round(sampleRate * 0.14);
+  const trailPad = Math.round(sampleRate * 0.16);
+  const startIdx = Math.max(0, first * frameSize - leadPad);
+  const endIdx = Math.min(samples.length, (last + 1) * frameSize + trailPad);
+  if (endIdx - startIdx >= samples.length * 0.92) return samples;
+  return samples.subarray(startIdx, endIdx);
 }
 
 /** Map a G9N9N remote key event to its configured TV action. */
@@ -289,11 +331,18 @@ export class TvRemoteController {
     const envMac = resolveEnv('FRIDAY_TV_REMOTE_MAC')?.trim();
     const envChannel = resolveEnv('FRIDAY_TV_REMOTE_CHANNEL_ID')?.trim();
     const envTarget = resolveEnv('FRIDAY_TV_REMOTE_TARGET_ID')?.trim();
+    const envAsr = resolveEnv('FRIDAY_TV_REMOTE_ASR')?.trim().toLowerCase();
+    const asrProvider: 'local' | 'cloud' | undefined = envAsr === 'cloud'
+      ? 'cloud'
+      : envAsr === 'local'
+        ? 'local'
+        : disk.asrProvider;
     return {
       ...disk,
       ...(envMac ? { mac: envMac } : {}),
       ...(envChannel ? { channelId: envChannel } : {}),
       ...(envTarget ? { targetId: envTarget } : {}),
+      ...(asrProvider ? { asrProvider } : {}),
     };
   }
 
@@ -809,64 +858,96 @@ export class TvRemoteController {
 
     let rawText = '';
     const hotwords = collectVoiceHotwords(this.homeDir);
-    try {
-      const creds = await this.options.resolveGoogleCredentials();
-      if (!creds?.apiKey) {
-        throw new Error('Google Gemini API credentials are not configured');
-      }
-      const transcribeFn = this.options.transcribeAudio
-        ?? ((p: { samples: Float32Array; sampleRate: number; apiKey: string; baseUrl?: string; hotwords: readonly string[] }) =>
-          transcribeWithGemini({
-            samples: p.samples,
-            sampleRate: p.sampleRate,
-            apiKey: p.apiKey,
-            baseUrl: p.baseUrl,
-            hotwords: p.hotwords,
-          }));
-      const asr = await transcribeFn({
-        samples,
-        sampleRate,
-        apiKey: creds.apiKey,
-        baseUrl: creds.baseUrl,
-        hotwords,
-      });
-      rawText = asr.text.trim();
-      console.log(
-        `[tv-remote] ASR mode=${event.mode ?? 'ptt'} dur=${durationMs}ms rms=${rms.toFixed(4)} `
-        + `frames=${event.frames ?? 0} sync=${event.syncCount ?? 0} `
-        + `(exact=${event.syncExact ?? 0} resync=${event.syncResyncs ?? 0}) `
-        + `asrMs=${asr.latencyMs} text=${JSON.stringify(rawText)}`,
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      let fallbackText = '';
-      if (this.options.transcribeLocalFallback) {
-        try {
-          const t0 = Date.now();
-          const local = await this.options.transcribeLocalFallback({ samples, sampleRate, hotwords });
-          fallbackText = (local ?? '').trim();
-          if (fallbackText) {
-            console.log(
-              `[tv-remote] ASR cloud failed (${msg}); local SenseVoice fallback succeeded `
-              + `dur=${durationMs}ms rms=${rms.toFixed(4)} asrMs=${Date.now() - t0} text=${JSON.stringify(fallbackText)}`,
-            );
-          }
-        } catch (localErr) {
-          console.warn(
-            `[tv-remote] local ASR fallback also failed: ${localErr instanceof Error ? localErr.message : String(localErr)}`,
+    const trimmedSamples = trimRemoteUtteranceSilence(samples, sampleRate);
+    const trimmedDurationMs = Math.round((trimmedSamples.length * 1000) / sampleRate);
+    const asrSamples = normalizeUtteranceSamples(trimmedSamples);
+    const preferLocal = cfg.asrProvider !== 'cloud' && Boolean(this.options.transcribeLocalFallback);
+
+    let handledByLocal = false;
+    if (preferLocal && this.options.transcribeLocalFallback) {
+      try {
+        const t0 = Date.now();
+        const local = await this.options.transcribeLocalFallback({
+          samples: asrSamples,
+          sampleRate,
+          hotwords,
+        });
+        if (typeof local === 'string') {
+          handledByLocal = true;
+          rawText = local.trim();
+          console.log(
+            `[tv-remote] ASR engine=local-sensevoice mode=${event.mode ?? 'ptt'} `
+            + `dur=${durationMs}ms trimmed=${trimmedDurationMs}ms rms=${rms.toFixed(4)} `
+            + `frames=${event.frames ?? 0} asrMs=${Date.now() - t0} text=${JSON.stringify(rawText)}`,
           );
         }
+      } catch (localErr) {
+        console.warn(
+          `[tv-remote] local SenseVoice ASR error: ${localErr instanceof Error ? localErr.message : String(localErr)}`,
+        );
       }
-      if (!fallbackText) {
-        this.snapshot.lastError = msg;
-        this.snapshot.voiceState = 'idle';
-        this.writeControllerState();
-        console.warn(`[tv-remote] ASR failed: ${msg}`);
-        await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
-        this.options.onVoiceNotice?.('刚刚没听清，语音识别开小差了，再试一次吧。', targetOpts);
-        return;
+    }
+
+    if (!handledByLocal) {
+      try {
+        const creds = await this.options.resolveGoogleCredentials();
+        if (!creds?.apiKey) {
+          throw new Error('Google Gemini API credentials are not configured');
+        }
+        const transcribeFn = this.options.transcribeAudio
+          ?? ((p: { samples: Float32Array; sampleRate: number; apiKey: string; baseUrl?: string; hotwords: readonly string[] }) =>
+            transcribeWithGemini({
+              samples: p.samples,
+              sampleRate: p.sampleRate,
+              apiKey: p.apiKey,
+              baseUrl: p.baseUrl,
+              hotwords: p.hotwords,
+            }));
+        const asr = await transcribeFn({
+          samples: asrSamples,
+          sampleRate,
+          apiKey: creds.apiKey,
+          baseUrl: creds.baseUrl,
+          hotwords,
+        });
+        rawText = asr.text.trim();
+        console.log(
+          `[tv-remote] ASR engine=gemini mode=${event.mode ?? 'ptt'} dur=${durationMs}ms trimmed=${trimmedDurationMs}ms rms=${rms.toFixed(4)} `
+          + `frames=${event.frames ?? 0} sync=${event.syncCount ?? 0} `
+          + `(exact=${event.syncExact ?? 0} resync=${event.syncResyncs ?? 0}) `
+          + `asrMs=${asr.latencyMs} text=${JSON.stringify(rawText)}`,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        let fallbackText = '';
+        if (!preferLocal && this.options.transcribeLocalFallback) {
+          try {
+            const t0 = Date.now();
+            const local = await this.options.transcribeLocalFallback({ samples: asrSamples, sampleRate, hotwords });
+            fallbackText = (local ?? '').trim();
+            if (fallbackText) {
+              console.log(
+                `[tv-remote] ASR cloud failed (${msg}); local SenseVoice fallback succeeded `
+                + `dur=${durationMs}ms trimmed=${trimmedDurationMs}ms rms=${rms.toFixed(4)} asrMs=${Date.now() - t0} text=${JSON.stringify(fallbackText)}`,
+              );
+            }
+          } catch (localErr) {
+            console.warn(
+              `[tv-remote] local ASR fallback also failed: ${localErr instanceof Error ? localErr.message : String(localErr)}`,
+            );
+          }
+        }
+        if (!fallbackText) {
+          this.snapshot.lastError = msg;
+          this.snapshot.voiceState = 'idle';
+          this.writeControllerState();
+          console.warn(`[tv-remote] ASR failed: ${msg}`);
+          await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
+          this.options.onVoiceNotice?.('刚刚没听清，语音识别开小差了，再试一次吧。', targetOpts);
+          return;
+        }
+        rawText = fallbackText;
       }
-      rawText = fallbackText;
     }
 
     const cleaned = cleanXiaoaiAsrUtterance(rawText).trim() || rawText;
