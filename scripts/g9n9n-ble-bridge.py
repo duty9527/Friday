@@ -203,7 +203,7 @@ class G9N9NBridge:
 
         self.rx_fd: int | None = None
         self.ctl_fd: int | None = None
-        self.hid_notifying = False
+        self.hid_fd: int | None = None
         self.io_watches: list[int] = []
         self.receivers: list[Any] = []
         self.attach_retry_timer_id: int | None = None
@@ -212,6 +212,7 @@ class G9N9NBridge:
         self.last_zombie_disconnect_mono = 0.0
         self.consecutive_zombie_flushes = 0
         self.last_adapter_reset_mono = 0.0
+        self.last_voice_lecup_mono = 0.0
         self.adapter_power_timer_id: int | None = None
         self.adapter_power_restore_path: str | None = None
 
@@ -228,6 +229,7 @@ class G9N9NBridge:
         self.voice_handsfree_at_mono = 0.0
         self.voice_auto_reopens = 0
         self.voice_mic_opened = False
+        self.voice_stream_id = 0
         self.voice_mode_label = "ptt"
         self.voice_decoder = ImaAdpcmDecoder()
         self.voice_samples = array.array("h")
@@ -246,7 +248,6 @@ class G9N9NBridge:
         self.voice_extend_timer_id: int | None = None
         self.voice_max_timer_id: int | None = None
         self.voice_finish_timer_id: int | None = None
-        self.voice_idle_profile_timer_id: int | None = None
 
         self.last_key_at: int | None = None
         self.last_voice_at: int | None = None
@@ -278,7 +279,6 @@ class G9N9NBridge:
             "voice_extend_timer_id",
             "voice_max_timer_id",
             "voice_finish_timer_id",
-            "voice_idle_profile_timer_id",
         ):
             self._cancel_timer(attr)
 
@@ -303,6 +303,8 @@ class G9N9NBridge:
                 timeout=0.35,
             )
             if proc.returncode == 0:
+                if mode == "voice":
+                    self.last_voice_lecup_mono = time.monotonic()
                 log_err(f"BLE LE connection profile -> {mode} ({self.device_mac})")
                 return True
             detail = (proc.stderr or proc.stdout or "").strip()
@@ -311,17 +313,6 @@ class G9N9NBridge:
         except Exception as exc:
             log_err(f"BLE LE connection profile {mode} error: {exc}")
             return False
-
-    def _schedule_idle_conn_profile(self, delay_ms: int = 3000) -> None:
-        self._cancel_timer("voice_idle_profile_timer_id")
-        if self.lecup_bin and os.access(self.lecup_bin, os.X_OK):
-            self.voice_idle_profile_timer_id = GLib.timeout_add(delay_ms, self._on_idle_conn_profile_cb)
-
-    def _on_idle_conn_profile_cb(self) -> bool:
-        self.voice_idle_profile_timer_id = None
-        if self.voice_state == "idle" and self.connected and not self.stopping:
-            self._set_ble_conn_profile("idle")
-        return False
 
     def _flush_state(self) -> None:
         if not self.state_file:
@@ -415,16 +406,16 @@ class G9N9NBridge:
 
     def _detach_gatt(self, reason: str = "") -> None:
         self._cancel_timer("attach_retry_timer_id")
-        self._cancel_timer("voice_idle_profile_timer_id")
         self._cancel_all_repeat_timers()
         self.pressed_codes.clear()
+        self.last_voice_lecup_mono = 0.0
         for wid in self.io_watches:
             try:
                 GLib.source_remove(wid)
             except Exception:
                 pass
         self.io_watches.clear()
-        for attr in ("rx_fd", "ctl_fd"):
+        for attr in ("rx_fd", "ctl_fd", "hid_fd"):
             fd = getattr(self, attr, None)
             if fd is not None:
                 try:
@@ -432,13 +423,6 @@ class G9N9NBridge:
                 except OSError:
                     pass
                 setattr(self, attr, None)
-        if self.hid_notifying and self.hid_path:
-            try:
-                hchar = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.hid_path), GATT_CHAR_IFACE)
-                hchar.StopNotify(timeout=2)
-            except Exception:
-                pass
-        self.hid_notifying = False
         self.tx_path = None
         self.rx_path = None
         self.ctl_path = None
@@ -581,27 +565,28 @@ class G9N9NBridge:
             ctl_char = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.ctl_path), GATT_CHAR_IFACE)
             rx_char = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.rx_path), GATT_CHAR_IFACE)
 
-            # Use StartNotify for HID 0x2a4d (low-rate 1B key reports) so BlueZ HoGP
-            # never wedges NotifyAcquired=1 across bridge restarts; use AcquireNotify
-            # exclusively for high-rate ATVV CTL/RX streams.
-            hid_char.StartNotify(timeout=5)
-            self.hid_notifying = True
+            # BlueZ HoGP intercepts StartNotify PropertiesChanged for HID 0x2a4d, so
+            # AcquireNotify is required for 0x2a4d as well as high-rate ATVV CTL/RX.
+            self.hid_fd = hid_char.AcquireNotify(dbus.Dictionary({}, signature="sv"), timeout=5)[0].take()
             self.ctl_fd = ctl_char.AcquireNotify(dbus.Dictionary({}, signature="sv"), timeout=5)[0].take()
             self.rx_fd = rx_char.AcquireNotify(dbus.Dictionary({}, signature="sv"), timeout=5)[0].take()
         except Exception as exc:
             self._schedule_attach_retry(str(exc))
             return
 
+        self.io_watches.append(GLib.io_add_watch(self.hid_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_hid_io))
         self.io_watches.append(GLib.io_add_watch(self.ctl_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_ctl_io))
         self.io_watches.append(GLib.io_add_watch(self.rx_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_rx_io))
         self.attached = True
         self.attach_retry_count = 0
         self.consecutive_zombie_flushes = 0
 
-        # Query ATVV capabilities (v1.0, 8k+16k ADPCM, On-request+PTT+HTT interaction models)
-        self._write_tx([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03])
-        if self._set_ble_conn_profile("voice"):
-            self._schedule_idle_conn_profile(10_000)
+        # Query ATVV capabilities (v1.0, 8k+16k ADPCM, On-request model=0x00 so the remote
+        # sends START_SEARCH and waits for MIC_OPEN after laifen yields & 7.5ms settles).
+        self._write_tx([0x0A, 0x01, 0x00, 0x00, 0x03, 0x00])
+        # Keep the active awake session on G9N9N's native 7.5ms/latency=0 PPCP; the remote
+        # saves battery by disconnecting on its own after ~30-60s of inactivity.
+        self._set_ble_conn_profile("voice")
         self._flush_state()
         emit(
             {
@@ -645,16 +630,9 @@ class G9N9NBridge:
         _invalidated: Any,
         path: str | None = None,
     ) -> None:
-        if self.stopping or not path:
+        if self.stopping or interface != DEVICE_IFACE or not path:
             return
         spath = str(path)
-        if interface == GATT_CHAR_IFACE:
-            if self.hid_path and spath == self.hid_path and "Value" in changed:
-                raw = bytes(int(b) & 0xFF for b in changed["Value"])
-                self._process_hid_report(raw)
-            return
-        if interface != DEVICE_IFACE:
-            return
         if not self.device_path:
             try:
                 piface = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, spath), PROPERTIES_IFACE)
@@ -701,7 +679,20 @@ class G9N9NBridge:
             if self.connected and bool(props.get("ServicesResolved", False)):
                 self._attach_gatt()
 
-    # ── HID Input Report (00002a4d via StartNotify) ─────────────────────────
+    # ── HID Input Report IO (00002a4d via AcquireNotify) ────────────────────
+
+    def _on_hid_io(self, fd: int, condition: int) -> bool:
+        if condition & (GLib.IO_HUP | GLib.IO_ERR):
+            log_err("HID notify FD closed/errored")
+            if self.connected and not self.stopping:
+                self._schedule_attach_retry("hid_fd_hup")
+            return False
+        try:
+            data = os.read(fd, 64)
+        except OSError:
+            return True
+        self._process_hid_report(data)
+        return True
 
     def _process_hid_report(self, data: bytes) -> None:
         if not data:
@@ -807,6 +798,7 @@ class G9N9NBridge:
         self.voice_v04_mode = False
         self.voice_auto_reopens = 0
         self.voice_mic_opened = False
+        self.voice_stream_id = 0
         self.voice_last_rx_mono = 0.0
 
     def _start_voice_session(self, trigger: str, enter_handsfree_immediately: bool = False) -> None:
@@ -827,10 +819,15 @@ class G9N9NBridge:
 
         emit({"type": "voice_start", "mode": "hands_free" if enter_handsfree_immediately else "pending", "trigger": trigger})
         self._flush_state()
-        # Switch BLE link to 7.5ms/lat=0 (prevents Intel 3165 7-packet buffer 0x3d MIC Failure)
-        # while giving laifen watcher ~120-180ms after SIGUSR1 to stop discovery cleanly.
-        lecup_ok = self._set_ble_conn_profile("voice")
-        open_delay_ms = 180 if lecup_ok else 120
+        # Ensure BLE link is at 7.5ms/lat=0 before MIC_OPEN; if already switched recently
+        # (e.g. on attach), 120ms suffices for laifen yield, otherwise wait 380ms so an
+        # idle 20ms/latency=10 link completes LL_CONNECTION_UPDATE_IND cleanly first.
+        now_mono = time.monotonic()
+        if (now_mono - self.last_voice_lecup_mono) > 8.0:
+            lecup_ok = self._set_ble_conn_profile("voice")
+            open_delay_ms = 380 if lecup_ok else 120
+        else:
+            open_delay_ms = 120
         self.voice_open_timer_id = GLib.timeout_add(open_delay_ms, self._send_mic_open_cb)
 
     def _send_mic_open_cb(self) -> bool:
@@ -923,7 +920,7 @@ class G9N9NBridge:
             self.voice_extend_timer_id = None
             return False
         self._acquire_voice_ble_lock()  # refresh mtime
-        self._write_tx([0x0E, 0x00])
+        self._write_tx([0x0E, self.voice_stream_id & 0xFF])
         return True
 
     def _on_voice_max_timeout(self) -> bool:
@@ -936,7 +933,7 @@ class G9N9NBridge:
     def _finish_voice_cb(self, wait_release: bool) -> bool:
         self.voice_finish_timer_id = None
         self._cancel_voice_timers()
-        self._write_tx([0x0D, 0x00])
+        self._write_tx([0x0D, self.voice_stream_id & 0xFF])
         self._release_voice_ble_lock()
 
         sample_count = len(self.voice_samples)
@@ -978,17 +975,15 @@ class G9N9NBridge:
             self.voice_state = "stopping_wait_release"
         else:
             self.voice_state = "idle"
-        self._schedule_idle_conn_profile(3000)
         self._flush_state()
         return False
 
     def _cancel_voice(self, reason: str) -> None:
         self._cancel_voice_timers()
-        self._write_tx([0x0D, 0x00])
+        self._write_tx([0x0D, self.voice_stream_id & 0xFF])
         self._release_voice_ble_lock()
         self._reset_voice_buffers()
         self.voice_state = "idle"
-        self._schedule_idle_conn_profile(3000)
         emit({"type": "voice_cancel", "reason": reason})
         self._flush_state()
         log_err(f"Voice cancelled: {reason}")
@@ -1075,7 +1070,27 @@ class G9N9NBridge:
                     self.sample_rate = 8000
                 elif codec in (0x02, 0x03):
                     self.sample_rate = 16000
-            log_err(f"ATVV AUDIO_START raw={data.hex()} rate={self.sample_rate}")
+            stream_id = int(data[3]) if len(data) >= 4 else 0
+            self.voice_stream_id = stream_id
+            # Safety net: if remote initiates an autonomous HTT stream (reason=0x03) while
+            # bridge is still idle, start capturing immediately instead of dropping frames.
+            if self.voice_state == "idle":
+                self._cancel_voice_timers()
+                self._reset_voice_buffers()
+                self.voice_stream_id = stream_id
+                self.voice_mic_opened = True
+                self.voice_down_mono = time.monotonic()
+                self.last_voice_at = now_ms()
+                self.voice_state = "ptt_holding"
+                self.voice_mode_label = "ptt"
+                self._acquire_voice_ble_lock()
+                if (time.monotonic() - self.last_voice_lecup_mono) > 8.0:
+                    self._set_ble_conn_profile("voice")
+                self.voice_extend_timer_id = GLib.timeout_add(8000, self._on_mic_extend_tick)
+                self.voice_max_timer_id = GLib.timeout_add(self.max_handsfree_ms, self._on_voice_max_timeout)
+                emit({"type": "voice_start", "mode": "ptt", "trigger": "audio_start"})
+                self._flush_state()
+            log_err(f"ATVV AUDIO_START raw={data.hex()} rate={self.sample_rate} sid={stream_id} state={self.voice_state}")
             return True
 
         if op == 0x0A and len(data) >= 7:
@@ -1188,7 +1203,7 @@ class G9N9NBridge:
             self._power_on_adapter_cb(restore_path)
         self._cancel_voice_timers()
         if self.voice_state != "idle":
-            self._write_tx([0x0D, 0x00])
+            self._write_tx([0x0D, self.voice_stream_id & 0xFF])
         self._release_voice_ble_lock()
         self._detach_gatt("shutdown")
         for rec in self.receivers:
