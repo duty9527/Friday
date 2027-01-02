@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -67,6 +67,7 @@ export interface TvRemoteBridgeEvent {
 
 export interface TvRemoteConfig {
   enabled?: boolean;
+  mode?: 'embedded' | 'external';
   mac?: string;
   channelId?: string;
   targetId?: string;
@@ -75,6 +76,19 @@ export interface TvRemoteConfig {
   asrProvider?: 'local' | 'cloud';
   holdThresholdMs?: number;
   maxHandsfreeMs?: number;
+}
+
+export interface ExternalTvRemoteVoiceUtterance {
+  pcmPath: string;
+  sampleRate?: number;
+  durationMs?: number;
+  mode?: 'hands_free' | 'ptt';
+  frames?: number;
+  syncCount?: number;
+  syncExact?: number;
+  syncResyncs?: number;
+  channelId?: string;
+  targetId?: string;
 }
 
 export type MappedRemoteAction =
@@ -326,9 +340,15 @@ export class TvRemoteController {
       }
     }
     const envMac = resolveEnv('FRIDAY_TV_REMOTE_MAC')?.trim();
+    const envMode = resolveEnv('FRIDAY_TV_REMOTE_MODE')?.trim().toLowerCase();
     const envChannel = resolveEnv('FRIDAY_TV_REMOTE_CHANNEL_ID')?.trim();
     const envTarget = resolveEnv('FRIDAY_TV_REMOTE_TARGET_ID')?.trim();
     const envAsr = resolveEnv('FRIDAY_TV_REMOTE_ASR')?.trim().toLowerCase();
+    const mode: 'embedded' | 'external' | undefined = envMode === 'external'
+      ? 'external'
+      : envMode === 'embedded'
+        ? 'embedded'
+        : disk.mode;
     const asrProvider: 'local' | 'cloud' | undefined = envAsr === 'cloud'
       ? 'cloud'
       : envAsr === 'local'
@@ -336,11 +356,37 @@ export class TvRemoteController {
         : disk.asrProvider;
     return {
       ...disk,
+      ...(mode ? { mode } : {}),
       ...(envMac ? { mac: envMac } : {}),
       ...(envChannel ? { channelId: envChannel } : {}),
       ...(envTarget ? { targetId: envTarget } : {}),
       ...(asrProvider ? { asrProvider } : {}),
     };
+  }
+
+  /** Detect whether the standalone `friday-tv-remote.service` daemon owns the BLE remote. */
+  isStandaloneDaemonActive(): { active: boolean; pid?: number; reason?: string } {
+    const cfg = this.loadConfig();
+    if (cfg.mode === 'external') {
+      return { active: true, reason: 'config' };
+    }
+    if (cfg.mode === 'embedded') {
+      return { active: false };
+    }
+    const lockPath = join(this.dataDir(), 'daemon.lock');
+    if (existsSync(lockPath)) {
+      try {
+        const raw = readFileSync(lockPath, 'utf8').trim();
+        const pid = Number.parseInt(raw, 10);
+        if (Number.isInteger(pid) && pid > 1) {
+          process.kill(pid, 0);
+          return { active: true, pid, reason: 'daemon.lock' };
+        }
+      } catch {
+        // Stale lock file (process exited) -> fall back cleanly
+      }
+    }
+    return { active: false };
   }
 
   shouldEnable(): boolean {
@@ -369,8 +415,72 @@ export class TvRemoteController {
     }
     this.started = true;
     this.snapshot.enabled = true;
+    const standalone = this.isStandaloneDaemonActive();
+    if (standalone.active) {
+      console.log(
+        `[tv-remote] standalone daemon active (${standalone.reason}${standalone.pid ? ` pid=${standalone.pid}` : ''}); `
+        + 'skipping embedded bridge and serving voice IPC only',
+      );
+      return true;
+    }
     this.spawnBridgeProcess();
     return true;
+  }
+
+  /** Handle voice phase notifications pushed by the standalone `friday-tv-remote` daemon. */
+  async handleExternalVoicePhase(
+    phase: 'listening' | 'idle',
+    opts?: { channelId?: string; targetId?: string },
+  ): Promise<{ ok: true; phase: 'listening' | 'idle' }> {
+    const cfg = this.loadConfig();
+    this.snapshot.voiceState = phase;
+    this.writeControllerState();
+    await Promise.resolve(
+      this.options.onVoicePhase(phase, {
+        channelId: opts?.channelId?.trim() || cfg.channelId,
+        targetId: opts?.targetId?.trim() || cfg.targetId,
+      }),
+    ).catch((err) => {
+      console.warn(`[tv-remote] external voice phase (${phase}) hook failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    return { ok: true, phase };
+  }
+
+  /** Handle PCM utterance files pushed by the standalone `friday-tv-remote` daemon over service.sock. */
+  handleExternalVoiceUtterance(input: ExternalTvRemoteVoiceUtterance): { ok: true; queued: true } {
+    const dir = resolve(this.dataDir());
+    const resolvedPath = resolve(String(input.pcmPath ?? ''));
+    const rel = relative(dir, resolvedPath);
+    const fname = basename(resolvedPath);
+    if (!rel || rel.startsWith('..') || rel.includes('/') || rel.includes('\\') || !/^voice-[A-Za-z0-9._-]+\.pcm$/.test(fname)) {
+      throw new Error('Invalid tv-remote voice pcmPath');
+    }
+    const maxPcmBytes = 4 * 1024 * 1024;
+    let pcmBuf: Buffer;
+    try {
+      const st = statSync(resolvedPath);
+      if (!st.isFile() || st.size <= 0 || st.size > maxPcmBytes) {
+        throw new Error(`Invalid tv-remote PCM file size: ${st.size}`);
+      }
+      pcmBuf = readFileSync(resolvedPath);
+    } finally {
+      try {
+        unlinkSync(resolvedPath);
+      } catch {
+        // Ignore cleanup failure if file was missing
+      }
+    }
+    this.enqueueVoicePcm(pcmBuf, {
+      mode: input.mode ?? 'ptt',
+      sampleRate: input.sampleRate,
+      frames: input.frames,
+      syncCount: input.syncCount,
+      syncExact: input.syncExact,
+      syncResyncs: input.syncResyncs,
+      channelId: input.channelId,
+      targetId: input.targetId,
+    });
+    return { ok: true, queued: true };
   }
 
   async close(): Promise<void> {
@@ -783,27 +893,65 @@ export class TvRemoteController {
   }
 
   private enqueueVoiceUtterance(event: TvRemoteBridgeEvent): void {
+    const rawB64 = event.pcmBase64 ?? '';
+    const pcmBuf = rawB64 ? Buffer.from(rawB64, 'base64') : Buffer.alloc(0);
+    this.enqueueVoicePcm(pcmBuf, {
+      mode: event.mode,
+      sampleRate: event.sampleRate,
+      frames: event.frames,
+      syncCount: event.syncCount,
+      syncExact: event.syncExact,
+      syncResyncs: event.syncResyncs,
+    });
+  }
+
+  private enqueueVoicePcm(
+    pcmBuf: Buffer,
+    meta: {
+      mode?: 'pending' | 'hands_free' | 'ptt';
+      sampleRate?: number;
+      frames?: number;
+      syncCount?: number;
+      syncExact?: number;
+      syncResyncs?: number;
+      channelId?: string;
+      targetId?: string;
+    },
+  ): void {
     this.voiceChain = this.voiceChain
-      .then(() => this.processVoiceUtterance(event))
+      .then(() => this.processVoicePcm(pcmBuf, meta))
       .catch((err) => {
         console.warn(`[tv-remote] voice pipeline error: ${err instanceof Error ? err.message : String(err)}`);
       });
     void this.track(this.voiceChain);
   }
 
-  private async processVoiceUtterance(event: TvRemoteBridgeEvent): Promise<void> {
+  private async processVoicePcm(
+    pcmBuf: Buffer,
+    event: {
+      mode?: 'pending' | 'hands_free' | 'ptt';
+      sampleRate?: number;
+      frames?: number;
+      syncCount?: number;
+      syncExact?: number;
+      syncResyncs?: number;
+      channelId?: string;
+      targetId?: string;
+    },
+  ): Promise<void> {
     const cfg = this.loadConfig();
-    const targetOpts = { channelId: cfg.channelId, targetId: cfg.targetId };
+    const targetOpts = {
+      channelId: event.channelId?.trim() || cfg.channelId,
+      targetId: event.targetId?.trim() || cfg.targetId,
+    };
     const sampleRate = typeof event.sampleRate === 'number' && event.sampleRate >= 8_000 ? event.sampleRate : 16_000;
-    const rawB64 = event.pcmBase64 ?? '';
-    if (!rawB64) {
+    if (pcmBuf.length === 0) {
       this.snapshot.voiceState = 'idle';
       this.writeControllerState();
       await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
       return;
     }
 
-    const pcmBuf = Buffer.from(rawB64, 'base64');
     const samples = pcm16LeToFloat32(pcmBuf);
     const durationMs = Math.round((samples.length * 1000) / sampleRate);
     const rms = computePcmRms(samples);
@@ -947,8 +1095,8 @@ export class TvRemoteController {
       text: cleaned,
       samples,
       sampleRate,
-      channelId: cfg.channelId,
-      targetId: cfg.targetId,
+      channelId: targetOpts.channelId,
+      targetId: targetOpts.targetId,
     });
     if (!res.ok) {
       console.warn(`[tv-remote] utterance ingest rejected: action=${res.action} reason=${res.reason ?? 'unknown'}`);

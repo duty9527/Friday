@@ -67,11 +67,11 @@ int main(int argc, char **argv) {
     uint16_t timeout = 0;
 
     if (strcmp(argv[1], "voice") == 0) {
-        /* 7.5ms (6 * 1.25ms), latency=0, supervision timeout=4000ms */
+        /* 7.5ms (6 * 1.25ms), latency=0, supervision timeout=8000ms (resilient to 2.4GHz bursts) */
         min_interval = 6;
         max_interval = 6;
         latency = 0;
-        timeout = 400;
+        timeout = 800;
     } else if (strcmp(argv[1], "idle") == 0) {
         /* 20.0ms (16 * 1.25ms), latency=10, supervision timeout=10000ms */
         min_interval = 16;

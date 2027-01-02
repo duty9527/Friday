@@ -34,7 +34,7 @@ import { TelegramChannelAdapter } from './channels/telegram.js';
 import { WechatIlinkAdapter } from './channels/wechat-ilink.js';
 import { WechatWebhookAdapter } from './channels/wechat-webhook.js';
 import { XiaoaiChannelAdapter } from './channels/xiaoai.js';
-import { TvRemoteController } from '../tv-remote/controller.js';
+import { TvRemoteController, type ExternalTvRemoteVoiceUtterance } from '../tv-remote/controller.js';
 import {
   isInstantImCommand,
   parseImSlashCommand,
@@ -193,6 +193,21 @@ export class ImGateway {
 
   get xiaoaiDeps(): XiaoaiDeps | undefined {
     return this.xiaoaiAdapter.deps;
+  }
+
+  handleTvRemoteVoicePhase(
+    phase: 'listening' | 'idle',
+    opts?: { channelId?: string; targetId?: string },
+  ): Promise<{ ok: true; phase: 'listening' | 'idle' }> {
+    return this.tvRemoteController.handleExternalVoicePhase(phase, opts);
+  }
+
+  handleTvRemoteVoiceUtterance(input: ExternalTvRemoteVoiceUtterance): { ok: true; queued: true } {
+    return this.tvRemoteController.handleExternalVoiceUtterance(input);
+  }
+
+  getTvRemoteStatus() {
+    return this.tvRemoteController.getStatus();
   }
 
   emitXiaoaiActionAck(origin: MessageOrigin | undefined, ackText: string): boolean {

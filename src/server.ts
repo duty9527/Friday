@@ -648,6 +648,29 @@ export async function serve(options: ServiceOptions): Promise<{ home: string; cl
           }
           case 'voice-remove': return coordinator.im.removeVoiceprint(text(command.target, 'target', 120));
           case 'voice-clear': return coordinator.im.clearVoiceprints();
+          case 'tv-remote-voice-phase': {
+            const phase = command.phase === 'listening' || command.phase === 'idle' ? command.phase : undefined;
+            if (!phase) throw new Error('tv-remote-voice-phase requires phase: "listening" | "idle"');
+            return await coordinator.im.handleTvRemoteVoicePhase(phase, {
+              channelId: typeof command.channelId === 'string' && command.channelId.trim() ? text(command.channelId, 'channelId', 128).trim() : undefined,
+              targetId: typeof command.targetId === 'string' && command.targetId.trim() ? text(command.targetId, 'targetId', 128).trim() : undefined,
+            });
+          }
+          case 'tv-remote-voice-utterance': {
+            const mode = command.mode === 'hands_free' || command.mode === 'ptt' ? command.mode : 'ptt';
+            return coordinator.im.handleTvRemoteVoiceUtterance({
+              pcmPath: text(command.pcmPath, 'pcmPath', 512),
+              sampleRate: integer(command.sampleRate, 16_000, 8_000, 48_000),
+              durationMs: integer(command.durationMs, 0, 0, 120_000),
+              mode,
+              frames: integer(command.frames, 0, 0, 20_000),
+              syncCount: integer(command.syncCount, 0, 0, 20_000),
+              syncExact: integer(command.syncExact, 0, 0, 20_000),
+              syncResyncs: integer(command.syncResyncs, 0, 0, 20_000),
+              channelId: typeof command.channelId === 'string' && command.channelId.trim() ? text(command.channelId, 'channelId', 128).trim() : undefined,
+              targetId: typeof command.targetId === 'string' && command.targetId.trim() ? text(command.targetId, 'targetId', 128).trim() : undefined,
+            });
+          }
           case 'voice-enroll-start': return await coordinator.im.startVoiceprintEnrollment({
             name: command.name === undefined ? undefined : text(command.name, 'name', 40),
             role: command.role === 'owner' || command.role === 'member' ? command.role : undefined,

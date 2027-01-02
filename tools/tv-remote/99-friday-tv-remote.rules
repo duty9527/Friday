@@ -1,0 +1,6 @@
+# Least-privilege udev rule granting the local `duty` user direct evdev read/grab access
+# ONLY to the Google Chromecast Voice Remote (G9N9N, Bluetooth HID 18d1:9450).
+# Install on 196:
+#   sudo install -o root -g root -m 0644 /home/duty/project/Friday/tools/tv-remote/99-friday-tv-remote.rules /etc/udev/rules.d/99-friday-tv-remote.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=input
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/bustype}=="0005", ATTRS{id/vendor}=="18d1", ATTRS{id/product}=="9450", GROUP="duty", MODE="0660", SYMLINK+="input/friday-tv-remote"

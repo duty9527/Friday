@@ -1,0 +1,18 @@
+[Unit]
+Description=F.R.I.D.A.Y. Standalone TV Remote Daemon (Google G9N9N -> Xiaomi TV + Friday Voice IPC)
+After=network-online.target bluetooth.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/duty/project/Friday
+Environment=HOME=/home/duty
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/home/duty/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/bin
+ExecStart=/usr/bin/python3 -u /home/duty/project/Friday/tools/tv-remote/daemon.py
+Restart=always
+RestartSec=2
+TimeoutStopSec=8
+
+[Install]
+WantedBy=default.target

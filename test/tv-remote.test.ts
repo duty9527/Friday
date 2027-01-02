@@ -404,3 +404,71 @@ test('TvRemoteController in cloud mode falls back to local SenseVoice ASR when G
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('TvRemoteController skips embedded bridge when standalone daemon.lock is active and serves external voice IPC safely', async () => {
+  const home = createTempHome();
+  try {
+    const pluginDir = join(home, 'plugins', 'tv-remote');
+    mkdirSync(join(home, 'mcp', 'tv'), { recursive: true });
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(home, 'mcp', 'tv', 'config.json'), JSON.stringify({ tvHost: '192.168.31.182' }));
+    const fakeScript = join(home, 'bridge.py');
+    writeFileSync(fakeScript, '#!/usr/bin/env python3\n');
+    // Simulate a live standalone daemon lock holding current process PID
+    writeFileSync(join(pluginDir, 'daemon.lock'), `${process.pid}\n`);
+
+    let spawnCount = 0;
+    const phases: string[] = [];
+    const utterances: Array<{ text: string; channelId?: string; targetId?: string }> = [];
+
+    const ctrl = new TvRemoteController({
+      homeDir: home,
+      bridgeScriptPath: fakeScript,
+      platform: 'linux',
+      spawnBridge: () => {
+        spawnCount += 1;
+        throw new Error('should not spawn embedded bridge when standalone daemon is active');
+      },
+      resolveGoogleCredentials: async () => undefined,
+      transcribeLocalFallback: async () => '打开哔哩哔哩',
+      onVoicePhase: (phase) => {
+        phases.push(phase);
+      },
+      onVoiceUtterance: async (input) => {
+        utterances.push({ text: input.text, channelId: input.channelId, targetId: input.targetId });
+        return { ok: true, action: 'routed_to_chat' };
+      },
+    });
+
+    assert.equal(ctrl.start(), true);
+    assert.equal(spawnCount, 0);
+
+    await ctrl.handleExternalVoicePhase('listening', { channelId: 'xiaoai-lx06', targetId: 'lx06' });
+
+    // Path traversal outside plugins/tv-remote must be rejected
+    assert.throws(
+      () => ctrl.handleExternalVoiceUtterance({ pcmPath: join(home, 'outside.pcm') }),
+      /Invalid tv-remote voice pcmPath/,
+    );
+
+    const pcmPath = join(pluginDir, 'voice-12345-abcd.pcm');
+    writeFileSync(pcmPath, Buffer.from(makeSinePcm16Base64(800, 16_000, 0.08), 'base64'));
+    const res = ctrl.handleExternalVoiceUtterance({
+      pcmPath,
+      sampleRate: 16_000,
+      durationMs: 800,
+      mode: 'ptt',
+      frames: 27,
+      channelId: 'xiaoai-lx06',
+      targetId: 'lx06',
+    });
+    assert.deepEqual(res, { ok: true, queued: true });
+    await ctrl.close();
+
+    assert.deepEqual(utterances, [{ text: '打开哔哩哔哩', channelId: 'xiaoai-lx06', targetId: 'lx06' }]);
+    assert.ok(phases.includes('listening'));
+    assert.ok(phases.includes('transcribing'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

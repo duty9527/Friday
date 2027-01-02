@@ -89,7 +89,9 @@ public final class TvAgentHelperClient {
             body.put("key", key);
             if (longPress) {
                 body.put("longPress", true);
-                if (durationMs > 0) body.put("durationMs", durationMs);
+            }
+            if (durationMs > 0) {
+                body.put("durationMs", durationMs);
             }
             JSONObject resp = requestJson(ctx, "POST", "/key", body, 3500);
             if (resp != null && resp.optBoolean("ok", false)) {

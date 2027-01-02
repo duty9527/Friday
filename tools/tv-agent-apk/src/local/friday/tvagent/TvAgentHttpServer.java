@@ -41,12 +41,15 @@ import org.json.JSONException;
 
 public final class TvAgentHttpServer {
     public static final int PORT = 8989;
-    public static final String VERSION = "3.1.0";
+    public static final String VERSION = "3.2.0";
     private static final int MAX_HEADER_LINE_BYTES = 8192;
     private static final int MAX_HEADER_COUNT = 64;
     private static final int MAX_BODY_BYTES = 262_144;
     private static final int MAX_KEY_COUNT = 20;
     private static final int MAX_SEQUENCE_PRESSES = 20;
+    private static final int MAX_KEEPALIVE_REQUESTS = 500;
+    private static final int KEEPALIVE_IDLE_TIMEOUT_MS = 15_000;
+    private static final int ACTIVE_READ_TIMEOUT_MS = 8_000;
     private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     private static final Object LOCK = new Object();
@@ -54,11 +57,11 @@ public final class TvAgentHttpServer {
     private static volatile ServerSocket serverSocket;
     private static volatile Context appContext;
     private static final ExecutorService WORKER_POOL = new ThreadPoolExecutor(
-            2,
-            16,
+            4,
+            24,
             60L,
             TimeUnit.SECONDS,
-            new ArrayBlockingQueue<Runnable>(32),
+            new ArrayBlockingQueue<Runnable>(48),
             new ThreadPoolExecutor.AbortPolicy()
     );
 
@@ -134,134 +137,146 @@ public final class TvAgentHttpServer {
 
     private static void handleClient(Socket client) {
         try {
-            client.setSoTimeout(8000);
+            client.setTcpNoDelay(true);
+            client.setSoTimeout(ACTIVE_READ_TIMEOUT_MS);
             InetAddress remoteAddr = client.getInetAddress();
             if (!isAllowedClientAddress(remoteAddr)) {
                 sendJson(client, 403, new JSONObject()
                         .put("ok", false)
-                        .put("error", "Forbidden client address"));
+                        .put("error", "Forbidden client address"), false);
                 return;
             }
 
             BufferedInputStream in = new BufferedInputStream(client.getInputStream());
-            String requestLine = readLine(in, MAX_HEADER_LINE_BYTES);
-            if (requestLine == null || requestLine.isEmpty()) {
-                return;
-            }
-            String[] parts = requestLine.split(" ");
-            if (parts.length < 2) {
-                sendJson(client, 400, new JSONObject().put("ok", false).put("error", "Bad request line"));
-                return;
-            }
-            String method = parts[0].toUpperCase(Locale.ROOT);
-            String rawTarget = parts[1];
-
-            Map<String, String> headers = new HashMap<>();
-            int headerCount = 0;
-            int contentLength = 0;
-            boolean hasContentLength = false;
-            while (true) {
-                String line = readLine(in, MAX_HEADER_LINE_BYTES);
-                if (line == null || line.isEmpty()) break;
-                headerCount++;
-                if (headerCount > MAX_HEADER_COUNT) {
-                    sendJson(client, 431, new JSONObject().put("ok", false).put("error", "Too many headers"));
+            for (int reqIdx = 0; reqIdx < MAX_KEEPALIVE_REQUESTS; reqIdx++) {
+                client.setSoTimeout(reqIdx == 0 ? ACTIVE_READ_TIMEOUT_MS : KEEPALIVE_IDLE_TIMEOUT_MS);
+                String requestLine;
+                try {
+                    requestLine = readLine(in, MAX_HEADER_LINE_BYTES);
+                } catch (java.net.SocketTimeoutException ste) {
+                    if (reqIdx > 0) return;
+                    throw ste;
+                }
+                if (requestLine == null || requestLine.isEmpty()) {
                     return;
                 }
-                int colon = line.indexOf(':');
-                if (colon > 0) {
-                    String k = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
-                    String v = line.substring(colon + 1).trim();
-                    headers.put(k, v);
-                    if ("content-length".equals(k)) {
-                        hasContentLength = true;
-                        try {
-                            contentLength = Integer.parseInt(v);
-                        } catch (NumberFormatException nfe) {
-                            sendJson(client, 400, new JSONObject().put("ok", false).put("error", "Invalid Content-Length"));
-                            return;
-                        }
-                        if (contentLength < 0) {
-                            sendJson(client, 400, new JSONObject().put("ok", false).put("error", "Negative Content-Length"));
-                            return;
+                client.setSoTimeout(ACTIVE_READ_TIMEOUT_MS);
+                String[] parts = requestLine.split(" ");
+                if (parts.length < 2) {
+                    sendJson(client, 400, new JSONObject().put("ok", false).put("error", "Bad request line"), false);
+                    return;
+                }
+                String method = parts[0].toUpperCase(Locale.ROOT);
+                String rawTarget = parts[1];
+                String httpVersion = parts.length >= 3 ? parts[2].toUpperCase(Locale.ROOT) : "HTTP/1.0";
+
+                Map<String, String> headers = new HashMap<>();
+                int headerCount = 0;
+                int contentLength = 0;
+                boolean hasContentLength = false;
+                while (true) {
+                    String line = readLine(in, MAX_HEADER_LINE_BYTES);
+                    if (line == null || line.isEmpty()) break;
+                    headerCount++;
+                    if (headerCount > MAX_HEADER_COUNT) {
+                        sendJson(client, 431, new JSONObject().put("ok", false).put("error", "Too many headers"), false);
+                        return;
+                    }
+                    int colon = line.indexOf(':');
+                    if (colon > 0) {
+                        String k = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                        String v = line.substring(colon + 1).trim();
+                        headers.put(k, v);
+                        if ("content-length".equals(k)) {
+                            hasContentLength = true;
+                            try {
+                                contentLength = Integer.parseInt(v);
+                            } catch (NumberFormatException nfe) {
+                                sendJson(client, 400, new JSONObject().put("ok", false).put("error", "Invalid Content-Length"), false);
+                                return;
+                            }
+                            if (contentLength < 0) {
+                                sendJson(client, 400, new JSONObject().put("ok", false).put("error", "Negative Content-Length"), false);
+                                return;
+                            }
                         }
                     }
                 }
-            }
 
-            // Anti-DNS-Rebinding & anti-CSRF checks: block browser Origin and non-IP/localhost Host.
-            if (headers.containsKey("origin")) {
-                sendJson(client, 403, new JSONObject().put("ok", false).put("error", "Browser Origin not permitted"));
-                return;
-            }
-            if (!isValidHostHeader(headers.get("host"))) {
-                sendJson(client, 403, new JSONObject().put("ok", false).put("error", "Invalid Host header"));
-                return;
-            }
+                // Anti-DNS-Rebinding & anti-CSRF checks: block browser Origin and non-IP/localhost Host.
+                if (headers.containsKey("origin")) {
+                    sendJson(client, 403, new JSONObject().put("ok", false).put("error", "Browser Origin not permitted"), false);
+                    return;
+                }
+                if (!isValidHostHeader(headers.get("host"))) {
+                    sendJson(client, 403, new JSONObject().put("ok", false).put("error", "Invalid Host header"), false);
+                    return;
+                }
 
-            if ("OPTIONS".equals(method)) {
-                sendOptions204(client);
-                return;
-            }
+                if ("OPTIONS".equals(method)) {
+                    sendOptions204(client);
+                    return;
+                }
 
-            String configuredToken = ensureTokenInitialized(appContext);
-            String reqToken = headers.get("x-tv-token");
-            if (configuredToken == null || configuredToken.isEmpty() || reqToken == null
-                    || !MessageDigest.isEqual(
-                            configuredToken.getBytes(StandardCharsets.UTF_8),
-                            reqToken.getBytes(StandardCharsets.UTF_8))) {
-                sendJson(client, 401, new JSONObject().put("ok", false).put("error", "Unauthorized X-TV-Token"));
-                return;
-            }
+                String configuredToken = ensureTokenInitialized(appContext);
+                String reqToken = headers.get("x-tv-token");
+                if (configuredToken == null || configuredToken.isEmpty() || reqToken == null
+                        || !MessageDigest.isEqual(
+                                configuredToken.getBytes(StandardCharsets.UTF_8),
+                                reqToken.getBytes(StandardCharsets.UTF_8))) {
+                    sendJson(client, 401, new JSONObject().put("ok", false).put("error", "Unauthorized X-TV-Token"), false);
+                    return;
+                }
 
-            if (hasContentLength && contentLength > MAX_BODY_BYTES) {
-                sendJson(client, 413, new JSONObject().put("ok", false).put("error", "Payload too large"));
-                return;
-            }
+                if (hasContentLength && contentLength > MAX_BODY_BYTES) {
+                    sendJson(client, 413, new JSONObject().put("ok", false).put("error", "Payload too large"), false);
+                    return;
+                }
 
-            String bodyStr = "";
-            if (contentLength > 0) {
-                byte[] bodyBytes = readExact(in, contentLength);
-                bodyStr = new String(bodyBytes, StandardCharsets.UTF_8);
-            }
+                String bodyStr = "";
+                if (contentLength > 0) {
+                    byte[] bodyBytes = readExact(in, contentLength);
+                    bodyStr = new String(bodyBytes, StandardCharsets.UTF_8);
+                }
 
-            Uri parsedUri = Uri.parse("http://localhost" + (rawTarget.startsWith("/") ? rawTarget : "/" + rawTarget));
-            String path = parsedUri.getPath() != null ? parsedUri.getPath() : "/";
+                String connHdr = headers.get("connection");
+                boolean wantKeepAlive = reqIdx + 1 < MAX_KEEPALIVE_REQUESTS
+                        && ("HTTP/1.1".equals(httpVersion)
+                                ? (connHdr == null || !connHdr.toLowerCase(Locale.ROOT).contains("close"))
+                                : (connHdr != null && connHdr.toLowerCase(Locale.ROOT).contains("keep-alive")));
 
-            if ("GET".equals(method) && "/status".equals(path)) {
-                sendJson(client, 200, handleStatus());
-                return;
-            }
-            if ("GET".equals(method) && "/media".equals(path)) {
-                sendJson(client, 200, handleMedia());
-                return;
-            }
-            if ("GET".equals(method) && "/display".equals(path)) {
-                sendJson(client, 200, handleDisplay());
-                return;
-            }
-            if ("GET".equals(method) && "/tree".equals(path)) {
-                int maxNodes = parseIntParam(parsedUri, "maxNodes", 80);
-                sendJson(client, 200, handleTree(maxNodes));
-                return;
-            }
-            if ("GET".equals(method) && "/screenshot".equals(path)) {
-                int maxWidth = parseIntParam(parsedUri, "maxWidth", 960);
-                int quality = parseIntParam(parsedUri, "quality", 70);
-                String savePath = parsedUri.getQueryParameter("savePath");
-                String sourcePref = parsedUri.getQueryParameter("source");
-                sendJson(client, 200, handleScreenshot(maxWidth, quality, savePath, sourcePref));
-                return;
-            }
-            if ("POST".equals(method) && "/act".equals(path)) {
-                JSONObject reqJson = bodyStr.trim().isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
-                sendJson(client, 200, handleAct(reqJson));
-                return;
-            }
+                Uri parsedUri = Uri.parse("http://localhost" + (rawTarget.startsWith("/") ? rawTarget : "/" + rawTarget));
+                String path = parsedUri.getPath() != null ? parsedUri.getPath() : "/";
 
-            sendJson(client, 404, new JSONObject()
-                    .put("ok", false)
-                    .put("error", "Not found: " + method + " " + path));
+                if ("GET".equals(method) && "/status".equals(path)) {
+                    sendJson(client, 200, handleStatus(), wantKeepAlive);
+                } else if ("GET".equals(method) && "/media".equals(path)) {
+                    sendJson(client, 200, handleMedia(), wantKeepAlive);
+                } else if ("GET".equals(method) && "/display".equals(path)) {
+                    sendJson(client, 200, handleDisplay(), wantKeepAlive);
+                } else if ("GET".equals(method) && "/tree".equals(path)) {
+                    int maxNodes = parseIntParam(parsedUri, "maxNodes", 80);
+                    sendJson(client, 200, handleTree(maxNodes), wantKeepAlive);
+                } else if ("GET".equals(method) && "/screenshot".equals(path)) {
+                    int maxWidth = parseIntParam(parsedUri, "maxWidth", 960);
+                    int quality = parseIntParam(parsedUri, "quality", 70);
+                    String savePath = parsedUri.getQueryParameter("savePath");
+                    String sourcePref = parsedUri.getQueryParameter("source");
+                    sendJson(client, 200, handleScreenshot(maxWidth, quality, savePath, sourcePref), wantKeepAlive);
+                } else if ("POST".equals(method) && "/act".equals(path)) {
+                    JSONObject reqJson = bodyStr.trim().isEmpty() ? new JSONObject() : new JSONObject(bodyStr);
+                    sendJson(client, 200, handleAct(reqJson), wantKeepAlive);
+                } else {
+                    sendJson(client, 404, new JSONObject()
+                            .put("ok", false)
+                            .put("error", "Not found: " + method + " " + path), false);
+                    return;
+                }
+
+                if (!wantKeepAlive) {
+                    return;
+                }
+            }
         } catch (HeaderTooLargeException htle) {
             try {
                 sendJson(client, 431, new JSONObject()
@@ -561,8 +576,11 @@ public final class TvAgentHttpServer {
 
     private static JSONObject handleAct(JSONObject body) throws Exception {
         Context ctx = appContext;
-        TvAgentSelfHealer.ensureAccessibilityEnabled(ctx);
         String action = body.optString("action", "").trim().toLowerCase(Locale.ROOT);
+        boolean fast = body.optBoolean("fast", false);
+        if (!fast) {
+            TvAgentSelfHealer.ensureAccessibilityEnabled(ctx);
+        }
         JSONObject res = new JSONObject();
         res.put("action", action);
 
@@ -664,6 +682,10 @@ public final class TvAgentHttpServer {
             res.put("ok", ok);
             res.put("detail", (ok ? "opened:" : "open_uri_failed:") + uri);
             return res;
+        }
+
+        if ("key".equals(action) && fast && body.optLong("waitChangeMs", 0L) == 0L) {
+            return handleKeyAct(ctx, TvAgentAccessibilityService.getInstance(), body);
         }
 
         TvAgentAccessibilityService svc = waitForServiceIfHealing(ctx, 800L);
@@ -829,8 +851,9 @@ public final class TvAgentHttpServer {
             res.put("detail", "key action requires key");
             return res;
         }
+        boolean fast = body.optBoolean("fast", false);
         int count = (int) clampLong(body.optLong("count", 1L), 1L, MAX_KEY_COUNT);
-        long intervalMs = clampLong(body.optLong("intervalMs", 110L), 0L, 2000L);
+        long intervalMs = clampLong(body.optLong("intervalMs", fast ? 35L : 110L), 0L, 2000L);
         long waitChangeMs = clampLong(body.optLong("waitChangeMs", 0L), 0L, 5000L);
         long settleMs = clampLong(body.optLong("settleMs", 200L), 0L, 2000L);
         boolean longPress = body.optBoolean("longPress", false);
@@ -840,12 +863,21 @@ public final class TvAgentHttpServer {
         res.put("count", count);
         if (longPress) res.put("longPress", true);
 
-        long beforeVer = TvAgentAccessibilityService.getUiVersion();
-        long beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
-        String[] beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
-        String beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
-        boolean navOnly = isNavigationKey(rawKey) && !longPress;
-        boolean requirePkgChange = "home".equals(rawKey) && !longPress && beforePc[0] != null && !beforePc[0].isEmpty();
+        boolean skipPostState = fast && waitChangeMs == 0L;
+        long beforeVer = 0L;
+        long beforeNavVer = 0L;
+        String[] beforePc = new String[]{"", ""};
+        String beforeFocused = "";
+        boolean navOnly = false;
+        boolean requirePkgChange = false;
+        if (!skipPostState) {
+            beforeVer = TvAgentAccessibilityService.getUiVersion();
+            beforeNavVer = TvAgentAccessibilityService.getNavEventVersion();
+            beforePc = svc != null ? svc.getCurrentPackageAndClass() : new String[]{"", ""};
+            beforeFocused = TvAgentAccessibilityService.getLastFocusedText();
+            navOnly = isNavigationKey(rawKey) && !longPress;
+            requirePkgChange = "home".equals(rawKey) && !longPress && beforePc[0] != null && !beforePc[0].isEmpty();
+        }
 
         boolean allOk = true;
         String lastDetail = "";
@@ -881,7 +913,9 @@ public final class TvAgentHttpServer {
         res.put("ok", allOk);
         res.put("via", lastVia);
         res.put("detail", allOk ? ("key_ok:" + rawKey + "x" + count + "(" + lastDetail + ")") : ("key_failed:" + rawKey + ":" + lastDetail));
-        attachPostState(ctx, svc, wr, res);
+        if (!skipPostState) {
+            attachPostState(ctx, svc, wr, res);
+        }
         return res;
     }
 
@@ -1367,6 +1401,10 @@ public final class TvAgentHttpServer {
     }
 
     private static void sendJson(Socket client, int statusCode, JSONObject json) throws IOException {
+        sendJson(client, statusCode, json, false);
+    }
+
+    private static void sendJson(Socket client, int statusCode, JSONObject json, boolean keepAlive) throws IOException {
         byte[] body = json.toString().getBytes(StandardCharsets.UTF_8);
         String statusText = statusCode == 200 ? "OK"
                 : statusCode == 400 ? "Bad Request"
@@ -1377,10 +1415,14 @@ public final class TvAgentHttpServer {
                 : statusCode == 431 ? "Request Header Fields Too Large"
                 : statusCode == 503 ? "Service Unavailable"
                 : "Internal Server Error";
+        String connHeader = keepAlive
+                ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=" + MAX_KEEPALIVE_REQUESTS + "\r\n"
+                : "Connection: close\r\n";
         String headers = "HTTP/1.1 " + statusCode + " " + statusText + "\r\n"
                 + "Content-Type: application/json; charset=utf-8\r\n"
                 + "Content-Length: " + body.length + "\r\n"
-                + "Connection: close\r\n\r\n";
+                + connHeader
+                + "\r\n";
         OutputStream out = client.getOutputStream();
         out.write(headers.getBytes(StandardCharsets.UTF_8));
         out.write(body);
