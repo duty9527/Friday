@@ -588,9 +588,24 @@ export async function tvHttpRequest(cfg, path, { method = 'GET', body, timeoutMs
   }
 }
 
+function resolveAdbBin() {
+  const candidates = [
+    process.env.FRIDAY_ADB_BIN?.trim(),
+    join(homedir(), '.local', 'bin', 'adb'),
+    join(homedir(), '.local', 'opt', 'platform-tools', 'adb'),
+    '/usr/bin/adb',
+    '/usr/local/bin/adb',
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    if (existsSync(bin)) return bin;
+  }
+  return 'adb';
+}
+
 async function defaultAdbBootstrap(adbTarget) {
   const target = String(adbTarget ?? '').trim();
   if (!target || !/^[A-Za-z0-9._:-]+$/.test(target)) return false;
+  const adbBin = resolveAdbBin();
   const shellCmd = [
     'if [ ! -w /dev/uinput ] && [ -x /data/local/tmp/rootnow ]; then /data/local/tmp/rootnow chgrp shell /dev/uinput >/dev/null 2>&1 || true; fi',
     'if [ -x /data/local/tmp/friday-tv-helper ]; then',
@@ -605,8 +620,8 @@ async function defaultAdbBootstrap(adbTarget) {
     'fi',
   ].join('\n');
   try {
-    await execFileAsync('adb', ['connect', target], { timeout: 5_000, maxBuffer: 64 * 1024 });
-    await execFileAsync('adb', ['-s', target, 'shell', shellCmd], { timeout: 10_000, maxBuffer: 128 * 1024 });
+    await execFileAsync(adbBin, ['connect', target], { timeout: 5_000, maxBuffer: 64 * 1024 });
+    await execFileAsync(adbBin, ['-s', target, 'shell', shellCmd], { timeout: 10_000, maxBuffer: 128 * 1024 });
     return true;
   } catch {
     return false;

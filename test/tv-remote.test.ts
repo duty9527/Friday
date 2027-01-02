@@ -51,7 +51,7 @@ test('mapRemoteKeyAction matches user button assignments', () => {
   assert.deepEqual(mapRemoteKeyAction('up', 'repeat'), { kind: 'nav_key', key: 'up', longPress: false });
   assert.deepEqual(mapRemoteKeyAction('vol_up', 'press'), { kind: 'volume_step', delta: 1 });
   assert.deepEqual(mapRemoteKeyAction('vol_down', 'repeat'), { kind: 'volume_step', delta: -1 });
-  assert.deepEqual(mapRemoteKeyAction('mute', 'press'), { kind: 'nav_key', key: 'mute', longPress: false });
+  assert.deepEqual(mapRemoteKeyAction('mute', 'press'), { kind: 'toggle_mute' });
   assert.deepEqual(mapRemoteKeyAction('unknown', 'press'), { kind: 'ignore' });
 });
 
@@ -92,6 +92,7 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
   try {
     let clock = 10_000;
     let screenOffState = false;
+    let mutedState = false;
     const httpCalls: Array<{ path: string; method?: string; body?: unknown }> = [];
     const toolCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];
 
@@ -112,7 +113,14 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
         if (path === '/display' && opts?.method === 'GET') {
           return { ok: true, screenOff: screenOffState };
         }
+        if (path === '/media' && opts?.method === 'GET') {
+          return { ok: true, muted: mutedState };
+        }
         const b = opts?.body as Record<string, unknown> | undefined;
+        if (b?.action === 'set_volume' && typeof b?.mute === 'boolean') {
+          mutedState = b.mute;
+          return { ok: true, muted: mutedState };
+        }
         if (b?.action === 'set_volume' && !releaseFirstVol) {
           await new Promise<void>(resolve => {
             releaseFirstVol = resolve;
@@ -167,6 +175,12 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
     ctrl.handleBridgeEvent({ type: 'key', key: 'power', action: 'press' });
     ctrl.handleBridgeEvent({ type: 'key', key: 'power', action: 'press' }); // debounced
 
+    // 6. Mute -> true toggle (false -> true -> false)
+    ctrl.handleBridgeEvent({ type: 'key', key: 'mute', action: 'press' });
+    await new Promise(r => setTimeout(r, 20));
+    clock += 500;
+    ctrl.handleBridgeEvent({ type: 'key', key: 'mute', action: 'press' });
+
     await ctrl.close();
 
     const navBodies = httpCalls
@@ -178,9 +192,14 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
     ]);
 
     const volDeltas = httpCalls
-      .filter(c => c.path === '/act' && (c.body as Record<string, unknown>)?.action === 'set_volume')
+      .filter(c => c.path === '/act' && (c.body as Record<string, unknown>)?.action === 'set_volume' && (c.body as Record<string, unknown>)?.delta !== undefined)
       .map(c => (c.body as Record<string, unknown>).delta);
     assert.deepEqual(volDeltas, [1, 3]);
+
+    const muteCalls = httpCalls
+      .filter(c => c.path === '/act' && (c.body as Record<string, unknown>)?.action === 'set_volume' && typeof (c.body as Record<string, unknown>)?.mute === 'boolean')
+      .map(c => (c.body as Record<string, unknown>).mute);
+    assert.deepEqual(muteCalls, [true, false]);
 
     assert.deepEqual(
       toolCalls.map(t => [t.name, t.args]),
@@ -227,7 +246,7 @@ test('TvRemoteController routes ATVV voice utterances through ASR into XiaoAI an
       },
     });
 
-    // 1. Normal hands-free voice utterance
+    // 1. Normal hands-free voice utterance (even at quiet G9N9N mic gain ~0.0015 RMS)
     ctrl.handleBridgeEvent({ type: 'voice_start', mode: 'pending', trigger: 'hid' });
     ctrl.handleBridgeEvent({ type: 'voice_mode', mode: 'hands_free', heldMs: 160 });
     ctrl.handleBridgeEvent({
@@ -239,16 +258,16 @@ test('TvRemoteController routes ATVV voice utterances through ASR into XiaoAI an
       syncCount: 2,
       syncExact: 2,
       syncResyncs: 0,
-      pcmBase64: makeSinePcm16Base64(600),
+      pcmBase64: makeSinePcm16Base64(600, 16_000, 0.0022),
     });
 
-    // 2. Silent/too-short audio should be dropped cleanly without hitting ASR
+    // 2. Truly silent/too-short audio should be dropped cleanly without hitting ASR
     ctrl.handleBridgeEvent({
       type: 'voice_end',
       mode: 'ptt',
       sampleRate: 16_000,
       durationMs: 100,
-      pcmBase64: makeSinePcm16Base64(100, 16_000, 0.0001),
+      pcmBase64: makeSinePcm16Base64(100, 16_000, 0.00005),
     });
 
     // 3. Back-key cancel resets phase to idle

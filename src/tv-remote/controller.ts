@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveEnv, resolvePluginDataDir } from '../paths.js';
 import {
   collectVoiceHotwords,
+  encodeFloat32ToWavBuffer,
   transcribeWithGemini,
 } from '../xiaoai/asr-engine.js';
 import { cleanXiaoaiAsrUtterance } from '../xiaoai/utterance-utils.js';
@@ -24,7 +25,6 @@ const NAV_AND_MEDIA_KEYS = new Set([
   'back',
   'home',
   'play_pause',
-  'mute',
 ]);
 
 const VOLUME_KEYS = new Set(['vol_up', 'vol_down']);
@@ -32,9 +32,10 @@ const VOLUME_KEYS = new Set(['vol_up', 'vol_down']);
 const DEFAULT_MAX_NAV_QUEUE = 2;
 const DEFAULT_POWER_DEBOUNCE_MS = 1_500;
 const DEFAULT_SCREEN_OFF_DEBOUNCE_MS = 600;
+const DEFAULT_MUTE_DEBOUNCE_MS = 350;
 const DEFAULT_APP_LAUNCH_DEBOUNCE_MS = 500;
 const DEFAULT_MIN_VOICE_DURATION_MS = 200;
-const DEFAULT_MIN_VOICE_RMS = 0.0025;
+const DEFAULT_MIN_VOICE_RMS = 0.0002;
 const DEFAULT_RESTART_BACKOFF_MS = [1_500, 3_000, 6_000, 12_000, 25_000];
 
 export interface TvRemoteBridgeEvent {
@@ -77,6 +78,7 @@ export interface TvRemoteConfig {
 export type MappedRemoteAction =
   | { kind: 'nav_key'; key: string; longPress: boolean }
   | { kind: 'volume_step'; delta: number }
+  | { kind: 'toggle_mute' }
   | { kind: 'launch_app'; app: string; sourceKey: string }
   | { kind: 'toggle_screen_off' }
   | { kind: 'toggle_power' }
@@ -184,6 +186,9 @@ export function mapRemoteKeyAction(
   if (VOLUME_KEYS.has(k)) {
     return { kind: 'volume_step', delta: k === 'vol_up' ? 1 : -1 };
   }
+  if (k === 'mute') {
+    return { kind: 'toggle_mute' };
+  }
   if (k === 'youtube') {
     return { kind: 'launch_app', app: config.youtubeApp?.trim() || 'bilibili', sourceKey: 'youtube' };
   }
@@ -230,6 +235,8 @@ export class TvRemoteController {
   private lastPowerAt = 0;
   private screenOffInFlight = false;
   private lastScreenOffAt = 0;
+  private muteInFlight = false;
+  private lastMuteAt = 0;
   private lastAppLaunchAt = 0;
 
   // Serialized voice processing chain
@@ -483,6 +490,8 @@ export class TvRemoteController {
         if (!event.key) return;
         const action = event.action ?? 'press';
         this.snapshot.lastKey = { key: event.key, action, at: this.now() };
+        const codeHex = typeof event.code === 'number' ? ` code=0x${event.code.toString(16).padStart(2, '0')}` : '';
+        console.log(`[tv-remote] key=${event.key} action=${action}${codeHex}`);
         this.dispatchKey(event.key, action);
         return;
       }
@@ -545,6 +554,13 @@ export class TvRemoteController {
         this.enqueueVolumeDelta(mapped.delta);
         return;
       }
+      case 'toggle_mute': {
+        const now = this.now();
+        if (this.muteInFlight || now - this.lastMuteAt < DEFAULT_MUTE_DEBOUNCE_MS) return;
+        this.lastMuteAt = now;
+        void this.track(this.runToggleMute());
+        return;
+      }
       case 'launch_app': {
         const now = this.now();
         if (now - this.lastAppLaunchAt < DEFAULT_APP_LAUNCH_DEBOUNCE_MS) return;
@@ -590,7 +606,7 @@ export class TvRemoteController {
         try {
           const tvMod = await this.loadTvModule();
           const tvCfg = tvMod.loadTvMcpConfig(this.homeDir);
-          await tvMod.tvHttpRequest(tvCfg, '/act', {
+          const res = await tvMod.tvHttpRequest(tvCfg, '/act', {
             method: 'POST',
             body: {
               action: 'key',
@@ -601,6 +617,17 @@ export class TvRemoteController {
             },
             timeoutMs: 2_500,
           });
+          if (res?.ok === false) {
+            const detail = String(res.detail ?? res.error ?? 'tv_agent_rejected');
+            console.warn(`[tv-remote] nav key "${next.key}"${next.longPress ? ' (longPress)' : ''} returned ok=false: ${detail}`);
+            if (next.longPress) {
+              // Auto-bootstrap friday-tv-helper via executeTvTool when longPress failed
+              await tvMod.executeTvTool('keys', {
+                keys: [{ key: next.key, longPress: true, durationMs: 800, waitChangeMs: 0 }],
+                waitChangeMs: 0,
+              }, { homeDir: this.homeDir });
+            }
+          }
         } catch (err) {
           this.snapshot.lastError = err instanceof Error ? err.message : String(err);
           console.warn(`[tv-remote] nav key "${next.key}" failed: ${this.snapshot.lastError}`);
@@ -646,6 +673,31 @@ export class TvRemoteController {
       }
     } finally {
       this.volumeInFlight = false;
+    }
+  }
+
+  private async runToggleMute(): Promise<void> {
+    this.muteInFlight = true;
+    try {
+      const tvMod = await this.loadTvModule();
+      const tvCfg = tvMod.loadTvMcpConfig(this.homeDir);
+      const media = await tvMod.tvHttpRequest(tvCfg, '/media', { method: 'GET', timeoutMs: 2_500 });
+      const targetMute = !Boolean(media?.muted);
+      await tvMod.tvHttpRequest(tvCfg, '/act', {
+        method: 'POST',
+        body: {
+          action: 'set_volume',
+          mute: targetMute,
+          showUi: true,
+        },
+        timeoutMs: 2_500,
+      });
+      console.log(`[tv-remote] mute -> muted=${targetMute}`);
+    } catch (err) {
+      this.snapshot.lastError = err instanceof Error ? err.message : String(err);
+      console.warn(`[tv-remote] mute toggle failed: ${this.snapshot.lastError}`);
+    } finally {
+      this.muteInFlight = false;
     }
   }
 
@@ -726,8 +778,20 @@ export class TvRemoteController {
     const durationMs = Math.round((samples.length * 1000) / sampleRate);
     const rms = computePcmRms(samples);
 
+    // Save last captured clip for quick audio-quality diagnostics
+    try {
+      const dir = this.dataDir();
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, 'last-voice.wav'), encodeFloat32ToWavBuffer(samples, sampleRate), { mode: 0o600 });
+    } catch {
+      // Best-effort diagnostics clip
+    }
+
     if (durationMs < DEFAULT_MIN_VOICE_DURATION_MS || rms < DEFAULT_MIN_VOICE_RMS) {
-      console.log(`[tv-remote] ignored silent/short utterance dur=${durationMs}ms rms=${rms.toFixed(5)}`);
+      console.log(
+        `[tv-remote] ignored silent/short utterance dur=${durationMs}ms rms=${rms.toFixed(5)} `
+        + `frames=${event.frames ?? 0} sync=${event.syncCount ?? 0} (exact=${event.syncExact ?? 0} resync=${event.syncResyncs ?? 0})`,
+      );
       this.snapshot.voiceState = 'idle';
       this.writeControllerState();
       await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});

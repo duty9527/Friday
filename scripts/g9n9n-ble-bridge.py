@@ -233,6 +233,7 @@ class G9N9NBridge:
         self.voice_last_rx_mono = 0.0
 
         self.voice_open_timer_id: int | None = None
+        self.voice_reopen_timer_id: int | None = None
         self.voice_hold_timer_id: int | None = None
         self.voice_extend_timer_id: int | None = None
         self.voice_max_timer_id: int | None = None
@@ -263,6 +264,7 @@ class G9N9NBridge:
     def _cancel_voice_timers(self) -> None:
         for attr in (
             "voice_open_timer_id",
+            "voice_reopen_timer_id",
             "voice_hold_timer_id",
             "voice_extend_timer_id",
             "voice_max_timer_id",
@@ -511,6 +513,16 @@ class G9N9NBridge:
 
     # ── BlueZ D-Bus signal handlers ─────────────────────────────────────────
 
+    def _on_device_disconnected_signal(
+        self,
+        reason: Any,
+        message: Any,
+        path: str | None = None,
+    ) -> None:
+        if self.stopping or not path or (self.device_path and str(path) != self.device_path):
+            return
+        log_err(f"BlueZ Disconnected signal: reason={reason} message={message}")
+
     def _on_properties_changed(
         self,
         interface: str,
@@ -703,8 +715,8 @@ class G9N9NBridge:
 
         emit({"type": "voice_start", "mode": "hands_free" if enter_handsfree_immediately else "pending", "trigger": trigger})
         self._flush_state()
-        # Brief 25ms head-start so laifen handles SIGUSR1 and halts BLE scan before audio frames fly
-        self.voice_open_timer_id = GLib.timeout_add(25, self._send_mic_open_cb)
+        # Give laifen watcher ~120ms after SIGUSR1 to stop BLE discovery cleanly on Intel 3165
+        self.voice_open_timer_id = GLib.timeout_add(120, self._send_mic_open_cb)
 
     def _send_mic_open_cb(self) -> bool:
         self.voice_open_timer_id = None
@@ -873,6 +885,11 @@ class G9N9NBridge:
             if sys.byteorder != "little":
                 self.voice_samples.byteswap()
             pcm_b64 = base64.b64encode(self.voice_samples.tobytes()).decode("ascii")
+            log_err(
+                f"Voice finalized on disconnect ({reason}) mode={self.voice_mode_label} dur={duration_ms}ms "
+                f"frames={self.voice_rx_frames} sync={self.voice_sync_count} "
+                f"(exact={self.voice_sync_exact} resync={self.voice_sync_resyncs})"
+            )
             emit(
                 {
                     "type": "voice_end",
@@ -924,11 +941,11 @@ class G9N9NBridge:
             return True
 
         if op == 0x08:
-            # START_SEARCH sent by remote on assistant button press
+            # START_SEARCH sent by remote on assistant button press.
+            # Do NOT bypass voice_open_timer_id here so laifen finishes stopping BLE scan first.
             if self.voice_state == "idle":
                 self._start_voice_session(trigger="ctl", enter_handsfree_immediately=False)
-            elif not self.voice_mic_opened:
-                self._cancel_timer("voice_open_timer_id")
+            elif not self.voice_mic_opened and self.voice_open_timer_id is None:
                 self.voice_mic_opened = True
                 self._write_tx([0x0C, 0x00])
             return True
@@ -976,8 +993,10 @@ class G9N9NBridge:
                     self.voice_decoder.reset(0, 0)
                     self.voice_rx_frames = 0
                     self.voice_pending_syncs.clear()
-                    log_err("Re-opening mic for hands-free continuity after button-release AUDIO_STOP")
-                    self._write_tx([0x0C, 0x00])
+                    # G9N9N fw 26.0 stalls DMA if MIC_OPEN is sent <120ms after AUDIO_STOP (remote-buddy #422)
+                    log_err("Scheduling hands-free MIC_OPEN re-open in 150ms after button-release AUDIO_STOP")
+                    self._cancel_timer("voice_reopen_timer_id")
+                    self.voice_reopen_timer_id = GLib.timeout_add(150, self._reopen_handsfree_mic_cb)
                 else:
                     self._finish_voice_cb(False)
             elif self.voice_state in ("ptt_holding", "pressed_starting"):
@@ -986,6 +1005,12 @@ class G9N9NBridge:
 
         log_err(f"ATVV CTL other: {data.hex()}")
         return True
+
+    def _reopen_handsfree_mic_cb(self) -> bool:
+        self.voice_reopen_timer_id = None
+        if self.voice_state == "hands_free" and self.connected:
+            self._write_tx([0x0C, 0x00])
+        return False
 
     def _on_rx_io(self, fd: int, condition: int) -> bool:
         if condition & (GLib.IO_HUP | GLib.IO_ERR):
@@ -1074,6 +1099,15 @@ class G9N9NBridge:
                 dbus_interface=OBJECT_MANAGER_IFACE,
                 signal_name="InterfacesAdded",
                 bus_name=BLUEZ_SERVICE,
+            )
+        )
+        self.receivers.append(
+            self.bus.add_signal_receiver(
+                self._on_device_disconnected_signal,
+                dbus_interface=DEVICE_IFACE,
+                signal_name="Disconnected",
+                bus_name=BLUEZ_SERVICE,
+                path_keyword="path",
             )
         )
 
