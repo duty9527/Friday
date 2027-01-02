@@ -41,7 +41,7 @@ import org.json.JSONException;
 
 public final class TvAgentHttpServer {
     public static final int PORT = 8989;
-    public static final String VERSION = "3.2.0";
+    public static final String VERSION = "3.2.1";
     private static final int MAX_HEADER_LINE_BYTES = 8192;
     private static final int MAX_HEADER_COUNT = 64;
     private static final int MAX_BODY_BYTES = 262_144;
@@ -882,7 +882,12 @@ public final class TvAgentHttpServer {
         boolean allOk = true;
         String lastDetail = "";
         String lastVia = "agent_native";
-        if (!longPress && ("vol_up".equals(rawKey) || "volume_up".equals(rawKey)
+        boolean useFastUinputVolume = fast && !longPress
+                && ("vol_up".equals(rawKey) || "volume_up".equals(rawKey)
+                        || "vol_down".equals(rawKey) || "volume_down".equals(rawKey)
+                        || "mute".equals(rawKey))
+                && TvAgentHelperClient.isUinputReady(ctx);
+        if (!useFastUinputVolume && !longPress && ("vol_up".equals(rawKey) || "volume_up".equals(rawKey)
                 || "vol_down".equals(rawKey) || "volume_down".equals(rawKey)) && count > 1) {
             int delta = ("vol_up".equals(rawKey) || "volume_up".equals(rawKey)) ? count : -count;
             JSONObject volRes = TvAgentMediaMonitor.setVolume(ctx, null, null, delta, null, true);
@@ -891,7 +896,12 @@ public final class TvAgentHttpServer {
             lastVia = volRes.optString("via", "audio_manager");
         } else {
             for (int i = 0; i < count; i++) {
-                JSONObject single = dispatchSingleNativeKey(ctx, svc, rawKey, longPress, durationMs);
+                JSONObject single = useFastUinputVolume
+                        ? TvAgentHelperClient.injectKey(ctx, normalizeHelperVolumeKey(rawKey), false, durationMs)
+                        : dispatchSingleNativeKey(ctx, svc, rawKey, longPress, durationMs);
+                if (single == null) {
+                    single = dispatchSingleNativeKey(ctx, svc, rawKey, longPress, durationMs);
+                }
                 lastDetail = single.optString("detail", "");
                 if (!single.optString("via", "").isEmpty()) {
                     lastVia = single.optString("via", lastVia);
@@ -1130,6 +1140,12 @@ public final class TvAgentHttpServer {
         res.put("ops", ops);
         copyHardwareInto(TvAgentHardwareBridge.getHardwareState(ctx, false), res);
         return res;
+    }
+
+    private static String normalizeHelperVolumeKey(String rawKey) {
+        if ("volume_up".equals(rawKey)) return "vol_up";
+        if ("volume_down".equals(rawKey)) return "vol_down";
+        return rawKey;
     }
 
     private static JSONObject dispatchSingleNativeKey(
