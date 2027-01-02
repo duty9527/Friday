@@ -25,6 +25,7 @@ import json
 import os
 import signal
 import struct
+import subprocess
 import sys
 import time
 from typing import Any
@@ -174,6 +175,7 @@ class G9N9NBridge:
         self.voice_lock_file = (args.voice_lock_file or "").strip()
         self.laifen_state_file = (args.laifen_state_file or "").strip()
         self.state_file = (args.state_file or "").strip()
+        self.lecup_bin = (args.lecup_bin or "").strip()
         self.hold_threshold_ms = max(250, int(args.hold_threshold_ms))
         self.max_handsfree_ms = max(10_000, int(args.max_handsfree_ms))
         self.repeat_delay_ms = max(150, int(args.repeat_delay_ms))
@@ -244,6 +246,7 @@ class G9N9NBridge:
         self.voice_extend_timer_id: int | None = None
         self.voice_max_timer_id: int | None = None
         self.voice_finish_timer_id: int | None = None
+        self.voice_idle_profile_timer_id: int | None = None
 
         self.last_key_at: int | None = None
         self.last_voice_at: int | None = None
@@ -275,8 +278,50 @@ class G9N9NBridge:
             "voice_extend_timer_id",
             "voice_max_timer_id",
             "voice_finish_timer_id",
+            "voice_idle_profile_timer_id",
         ):
             self._cancel_timer(attr)
+
+    def _adapter_dev_id(self) -> str:
+        if self.device_path:
+            adapter = os.path.basename(os.path.dirname(self.device_path))
+            if adapter.startswith("hci") and adapter[3:].isdigit():
+                return adapter[3:]
+        return "0"
+
+    def _set_ble_conn_profile(self, mode: str) -> bool:
+        if not self.lecup_bin or not self.device_mac or not self.connected:
+            return False
+        if not os.access(self.lecup_bin, os.X_OK):
+            return False
+        try:
+            proc = subprocess.run(
+                [self.lecup_bin, mode, self.device_mac, self._adapter_dev_id()],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=0.35,
+            )
+            if proc.returncode == 0:
+                log_err(f"BLE LE connection profile -> {mode} ({self.device_mac})")
+                return True
+            detail = (proc.stderr or proc.stdout or "").strip()
+            log_err(f"BLE LE connection profile {mode} skipped (rc={proc.returncode}): {detail}")
+            return False
+        except Exception as exc:
+            log_err(f"BLE LE connection profile {mode} error: {exc}")
+            return False
+
+    def _schedule_idle_conn_profile(self, delay_ms: int = 3000) -> None:
+        self._cancel_timer("voice_idle_profile_timer_id")
+        if self.lecup_bin and os.access(self.lecup_bin, os.X_OK):
+            self.voice_idle_profile_timer_id = GLib.timeout_add(delay_ms, self._on_idle_conn_profile_cb)
+
+    def _on_idle_conn_profile_cb(self) -> bool:
+        self.voice_idle_profile_timer_id = None
+        if self.voice_state == "idle" and self.connected and not self.stopping:
+            self._set_ble_conn_profile("idle")
+        return False
 
     def _flush_state(self) -> None:
         if not self.state_file:
@@ -370,6 +415,7 @@ class G9N9NBridge:
 
     def _detach_gatt(self, reason: str = "") -> None:
         self._cancel_timer("attach_retry_timer_id")
+        self._cancel_timer("voice_idle_profile_timer_id")
         self._cancel_all_repeat_timers()
         self.pressed_codes.clear()
         for wid in self.io_watches:
@@ -434,7 +480,7 @@ class G9N9NBridge:
                         )
                         try:
                             aprops = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, adapter_path), PROPERTIES_IFACE)
-                            aprops.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(False))
+                            aprops.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(False, variant_level=1))
                             self._cancel_timer("adapter_power_timer_id")
                             self.adapter_power_restore_path = adapter_path
                             self.adapter_power_timer_id = GLib.timeout_add(
@@ -475,7 +521,7 @@ class G9N9NBridge:
         self.adapter_power_restore_path = None
         try:
             aprops = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, adapter_path), PROPERTIES_IFACE)
-            aprops.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(True))
+            aprops.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(True, variant_level=1))
             log_err(f"Powered {adapter_path} back on after zombie HCI reset")
         except Exception as exc:
             log_err(f"Adapter power-on failed: {exc}")
@@ -554,6 +600,8 @@ class G9N9NBridge:
 
         # Query ATVV capabilities (v1.0, 8k+16k ADPCM, On-request+PTT+HTT interaction models)
         self._write_tx([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03])
+        if self._set_ble_conn_profile("voice"):
+            self._schedule_idle_conn_profile(10_000)
         self._flush_state()
         emit(
             {
@@ -779,8 +827,11 @@ class G9N9NBridge:
 
         emit({"type": "voice_start", "mode": "hands_free" if enter_handsfree_immediately else "pending", "trigger": trigger})
         self._flush_state()
-        # Give laifen watcher ~120ms after SIGUSR1 to stop BLE discovery cleanly on Intel 3165
-        self.voice_open_timer_id = GLib.timeout_add(120, self._send_mic_open_cb)
+        # Switch BLE link to 7.5ms/lat=0 (prevents Intel 3165 7-packet buffer 0x3d MIC Failure)
+        # while giving laifen watcher ~120-180ms after SIGUSR1 to stop discovery cleanly.
+        lecup_ok = self._set_ble_conn_profile("voice")
+        open_delay_ms = 180 if lecup_ok else 120
+        self.voice_open_timer_id = GLib.timeout_add(open_delay_ms, self._send_mic_open_cb)
 
     def _send_mic_open_cb(self) -> bool:
         self.voice_open_timer_id = None
@@ -927,6 +978,7 @@ class G9N9NBridge:
             self.voice_state = "stopping_wait_release"
         else:
             self.voice_state = "idle"
+        self._schedule_idle_conn_profile(3000)
         self._flush_state()
         return False
 
@@ -936,6 +988,7 @@ class G9N9NBridge:
         self._release_voice_ble_lock()
         self._reset_voice_buffers()
         self.voice_state = "idle"
+        self._schedule_idle_conn_profile(3000)
         emit({"type": "voice_cancel", "reason": reason})
         self._flush_state()
         log_err(f"Voice cancelled: {reason}")
@@ -1222,6 +1275,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--voice-lock-file", default="", help="Lock file touched during active voice recording for BLE yield")
     p.add_argument("--laifen-state-file", default="", help="Laifen watch-state.json path for instant SIGUSR1 yield")
     p.add_argument("--state-file", default="", help="Optional atomic JSON status file")
+    p.add_argument(
+        "--lecup-bin",
+        default="/usr/local/bin/friday-ble-lecup",
+        help="Optional capability-scoped helper to switch BLE connection interval (voice 7.5ms / idle 20ms)",
+    )
     p.add_argument("--hold-threshold-ms", type=int, default=700)
     p.add_argument("--max-handsfree-ms", type=int, default=120_000)
     p.add_argument("--repeat-delay-ms", type=int, default=380)
