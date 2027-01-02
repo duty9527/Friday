@@ -169,11 +169,18 @@ func TestGATTMissedReleaseRecoveryForSameKey(t *testing.T) {
 	sm.ProcessGATTHIDReport([]byte{0x0B}) // back down
 	time.Sleep(170 * time.Millisecond)
 	sm.ProcessGATTHIDReport([]byte{0x0B}) // back down again after dropped [0x00]
+	sm.ProcessGATTHIDReport([]byte{0x00})
+
+	// Direction keys (repeat keys) must also recover immediately from a dropped [0x00] release!
+	sm.ProcessGATTHIDReport([]byte{0x04}) // down press
+	time.Sleep(170 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x04}) // down pressed again after dropped [0x00]
+	sm.ProcessGATTHIDReport([]byte{0x00})
 
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(events, ",") != "back:press,back:press" {
-		t.Fatalf("got %v, want [back:press back:press]", events)
+	if strings.Join(events, ",") != "back:press,back:press,down:press,down:press" {
+		t.Fatalf("got %v, want [back:press back:press down:press down:press]", events)
 	}
 }
 

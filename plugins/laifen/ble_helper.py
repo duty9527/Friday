@@ -2258,6 +2258,7 @@ class WatchSession(BaseBleSession):
         plugins_root = os.path.dirname(os.path.dirname(os.path.abspath(self.state_file)))
         checks = (
             (os.path.join(plugins_root, "tv-remote", "ble-voice.lock"), 150.0, "遥控器语音收音中，蓝牙礼让"),
+            (os.path.join(plugins_root, "tv-remote", "ble-active.lock"), 180.0, "电视遥控器活跃连接中，暂停扫描"),
             (os.path.join(plugins_root, "netlea", "ble-active.lock"), 40.0, "水草灯蓝牙通讯中，蓝牙礼让"),
         )
         now_ts = time.time()

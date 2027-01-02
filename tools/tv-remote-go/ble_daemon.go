@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -163,6 +164,7 @@ type StandaloneDaemon struct {
 	fridayHome       string
 	repoRoot         string
 	dataDir          string
+	activeLockFile   string
 	voiceLockFile    string
 	laifenStateFile  string
 	stateFile        string
@@ -175,9 +177,11 @@ type StandaloneDaemon struct {
 	voiceIPC *FridayVoiceIPC
 	keys     *KeyStateMachine
 
-	bus      *dbus.Conn
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	bus        *dbus.Conn
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	attachMu   sync.Mutex
+	hidPackets atomic.Uint64
 
 	mu                sync.Mutex
 	stopping          bool
@@ -192,6 +196,7 @@ type StandaloneDaemon struct {
 	sampleRate        int
 	bytesPerFrame     int
 	lecupVoiceApplied bool
+	lastAutoConnect   time.Time
 
 	txPath   dbus.ObjectPath
 	rxPath   dbus.ObjectPath
@@ -316,6 +321,7 @@ func NewStandaloneDaemon(opts DaemonOptions) *StandaloneDaemon {
 		fridayHome:       fridayHome,
 		repoRoot:         repoRoot,
 		dataDir:          dataDir,
+		activeLockFile:   filepath.Join(dataDir, "ble-active.lock"),
 		voiceLockFile:    filepath.Join(dataDir, "ble-voice.lock"),
 		laifenStateFile:  filepath.Join(fridayHome, "plugins", "laifen", "watch-state.json"),
 		stateFile:        filepath.Join(dataDir, "daemon-state.json"),
@@ -439,6 +445,7 @@ func (d *StandaloneDaemon) flushState() {
 		"lastKeyAt":   lastKey,
 		"lastVoiceAt": lastVoice,
 		"lastTvRttMs": d.tvClient.LastRTTMs(),
+		"hidPackets":  d.hidPackets.Load(),
 		"updatedAt":   time.Now().UnixMilli(),
 	}
 	d.mu.Unlock()
@@ -633,6 +640,19 @@ func (d *StandaloneDaemon) signalLaifenWatcher() {
 	if json.Unmarshal(raw, &st) == nil && st.PID > 1 && st.PID != os.Getpid() {
 		_ = syscall.Kill(st.PID, syscall.SIGUSR1)
 	}
+}
+
+func (d *StandaloneDaemon) acquireActiveBLELock(notify bool) {
+	_ = os.MkdirAll(d.dataDir, 0o700)
+	_ = os.WriteFile(d.activeLockFile, []byte(fmt.Sprintf("g9n9n-active pid=%d ts=%d\n", os.Getpid(), time.Now().UnixMilli())), 0o600)
+	if notify {
+		d.signalLaifenWatcher()
+	}
+}
+
+func (d *StandaloneDaemon) releaseActiveBLELock() {
+	_ = os.Remove(d.activeLockFile)
+	d.signalLaifenWatcher()
 }
 
 func (d *StandaloneDaemon) acquireVoiceBLELock() {
@@ -842,12 +862,23 @@ func (d *StandaloneDaemon) discoverGATTPathsLocked() error {
 }
 
 func (d *StandaloneDaemon) attachGATT() {
+	d.attachMu.Lock()
+	defer d.attachMu.Unlock()
+
 	d.mu.Lock()
 	if d.stopping || d.devicePath == "" || !d.connected {
 		d.mu.Unlock()
 		return
 	}
+	// Guard against duplicate Connected + ServicesResolved signals tearing down a live hidFD
+	if d.attached && (d.hidWatcher != nil || d.evdevFD >= 0) && d.ctlWatcher != nil && d.rxWatcher != nil {
+		d.mu.Unlock()
+		return
+	}
 	d.mu.Unlock()
+
+	// Pause laifen active BLE scanning while the remote is connected so Intel 3165 has clean radio slots
+	d.acquireActiveBLELock(true)
 
 	d.detachGATT("")
 	evdevReady := d.tryAttachEvdev()
@@ -908,6 +939,7 @@ func (d *StandaloneDaemon) attachGATT() {
 	var hidW *fdWatcher
 	if hidFD >= 0 {
 		hidW, err = startFDWatcher(hidFD, 64, func(data []byte) {
+			d.hidPackets.Add(1)
 			d.keys.ProcessGATTHIDReport(data)
 		}, func() {
 			log.Printf("HID notify FD closed/errored")
@@ -1247,6 +1279,7 @@ func (d *StandaloneDaemon) onDevicePropertiesChanged(path dbus.ObjectPath, chang
 			d.connected = false
 			mac := d.deviceMAC
 			d.mu.Unlock()
+			d.releaseActiveBLELock()
 			d.detachGATT("ble_disconnected")
 			d.closeEvdev()
 			d.keys.Reset()
@@ -1258,6 +1291,7 @@ func (d *StandaloneDaemon) onDevicePropertiesChanged(path dbus.ObjectPath, chang
 			d.connected = true
 			d.attachRetry = 0
 			d.mu.Unlock()
+			d.acquireActiveBLELock(true)
 			d.tryAttachEvdev()
 			var resolvedVar dbus.Variant
 			if err := d.bus.Object(bluezService, path).Call(propertiesIface+".Get", 0, deviceIface, "ServicesResolved").Store(&resolvedVar); err == nil {
@@ -1278,6 +1312,27 @@ func (d *StandaloneDaemon) onDevicePropertiesChanged(path dbus.ObjectPath, chang
 		if shouldAttach {
 			go d.attachGATT()
 		}
+	}
+
+	// Self-healing auto-connect: if remote is advertising (RSSI updated) while BlueZ shows
+	// Connected=false (e.g. after a manual disconnect cleared kernel LE auto-connect), connect!
+	if _, hasRSSI := changed["RSSI"]; hasRSSI {
+		d.mu.Lock()
+		shouldConnect := !d.stopping && !d.connected && time.Since(d.lastAutoConnect) >= 5*time.Second
+		if shouldConnect {
+			d.lastAutoConnect = time.Now()
+		}
+		d.mu.Unlock()
+		if shouldConnect {
+			go d.tryAutoConnect(path)
+		}
+	}
+}
+
+func (d *StandaloneDaemon) tryAutoConnect(path dbus.ObjectPath) {
+	log.Printf("Detected advertising RSSI while disconnected; initiating BlueZ Connect() self-heal")
+	if err := d.bus.Object(bluezService, path).Call(deviceIface+".Connect", 0).Err; err != nil {
+		log.Printf("Auto-connect note: %v", err)
 	}
 }
 
@@ -1954,6 +2009,7 @@ func (d *StandaloneDaemon) Stop() {
 			d.writeTX([]byte{0x0D, sid})
 		}
 		d.releaseVoiceBLELock()
+		d.releaseActiveBLELock()
 		d.detachGATT("shutdown")
 		d.closeEvdev()
 		inw.Stop(true)
@@ -2028,8 +2084,19 @@ func (d *StandaloneDaemon) Run() error {
 	osSig := make(chan os.Signal, 2)
 	signal.Notify(osSig, syscall.SIGTERM, syscall.SIGINT)
 
+	// Periodically refresh ble-active.lock mtime while remote is connected so laifen stays yielded
+	lockKeepalive := time.NewTicker(60 * time.Second)
+	defer lockKeepalive.Stop()
+
 	for {
 		select {
+		case <-lockKeepalive.C:
+			d.mu.Lock()
+			conn := d.connected && !d.stopping
+			d.mu.Unlock()
+			if conn {
+				d.acquireActiveBLELock(false)
+			}
 		case <-osSig:
 			log.Printf("Shutting down on signal")
 			d.Stop()

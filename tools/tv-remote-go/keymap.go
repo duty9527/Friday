@@ -430,12 +430,14 @@ func (k *KeyStateMachine) ProcessGATTHIDReport(data []byte) {
 		}
 	}
 
-	// Detect same-key press arriving after a dropped [0x00] release packet
+	// Detect same-key press arriving after a dropped [0x00] release packet.
+	// G9N9N hardware sends a single down report and a single [0x00] up report (never periodic
+	// repeat packets), so receiving the same key >= 140ms later proves a missed release!
 	for key := range newKeys {
 		if pressedAt, held := k.pressedKeys[key]; held {
 			heldFor := now.Sub(pressedAt)
 			if (key == "voice" && heldFor >= 450*time.Millisecond) ||
-				(key != "voice" && !isRepeatKey(key) && heldFor >= 140*time.Millisecond) {
+				(key != "voice" && heldFor >= 140*time.Millisecond) {
 				syntheticUps = append(syntheticUps, key)
 			}
 		}
