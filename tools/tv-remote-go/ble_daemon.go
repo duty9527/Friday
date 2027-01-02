@@ -40,6 +40,7 @@ const (
 type DaemonOptions struct {
 	Home             string
 	MAC              string
+	InputMode        string // "gatt" (default, bypasses BlueZ hog-lib EINVAL) or "evdev"
 	LecupBin         string
 	HoldThresholdMs  int
 	MaxHandsfreeMs   int
@@ -303,6 +304,11 @@ func NewStandaloneDaemon(opts DaemonOptions) *StandaloneDaemon {
 		opts.RepeatIntervalMs = rcfg.RepeatIntervalMs
 	}
 
+	inputMode := strings.ToLower(strings.TrimSpace(opts.InputMode))
+	if inputMode != "evdev" {
+		inputMode = "gatt"
+	}
+	opts.InputMode = inputMode
 	_, udevErr := os.Stat(udevRulePath)
 
 	d := &StandaloneDaemon{
@@ -326,7 +332,7 @@ func NewStandaloneDaemon(opts DaemonOptions) *StandaloneDaemon {
 		bytesPerFrame:    240,
 		evdevFD:          -1,
 		inotifyFD:        -1,
-		evdevExpected:    udevErr == nil,
+		evdevExpected:    inputMode == "evdev" && udevErr == nil,
 		voiceState:       "idle",
 		voiceModeLabel:   "ptt",
 		voicePendingSync: make(map[int]syncState),
@@ -494,6 +500,9 @@ func (d *StandaloneDaemon) closeEvdev() {
 }
 
 func (d *StandaloneDaemon) tryAttachEvdev() bool {
+	if d.opts.InputMode != "evdev" {
+		return false
+	}
 	d.mu.Lock()
 	if d.evdevFD >= 0 || d.stopping {
 		already := d.evdevFD >= 0
@@ -1984,7 +1993,9 @@ func (d *StandaloneDaemon) Run() error {
 	sigCh := make(chan *dbus.Signal, 64)
 	bus.Signal(sigCh)
 
-	d.setupInotify()
+	if d.opts.InputMode == "evdev" {
+		d.setupInotify()
+	}
 
 	if path, props := d.locateDevice(); path != "" {
 		d.mu.Lock()
