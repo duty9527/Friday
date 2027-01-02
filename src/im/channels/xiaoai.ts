@@ -2410,6 +2410,9 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     const { channel, targetId, sshTarget } = resolved;
     if (phase === 'listening') {
       bumpXiaoaiSpeechEpoch(channel.id, targetId);
+      // Cancel any active room-mic follow-up capture so speaking into the remote
+      // doesn't double-trigger XiaoAI's own microphone on the same utterance.
+      this.kwsMonitor?.cancelFollowUpCapture(channel.id, targetId);
       if (this.readMusicPlaybackState()?.status === 'playing') {
         void this.ctx.runVoiceFastpath({
           text: '暂停音乐',
@@ -2484,6 +2487,15 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
       await setXiaoaiSpeakerLed(sshTarget, 'off', this.deps?.sshRunner).catch(() => {});
     }
     return res;
+  }
+
+  async transcribeRemoteVoiceLocal(
+    samples: Float32Array,
+    sampleRate: number,
+    hotwords?: readonly string[],
+  ): Promise<string | undefined> {
+    if (this.ctx.isClosing()) return undefined;
+    return this.kwsMonitor?.transcribeExternalUtterance(samples, sampleRate, hotwords, { localOnly: true });
   }
 
   speakRemoteVoiceNotice(

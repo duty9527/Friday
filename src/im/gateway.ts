@@ -182,6 +182,8 @@ export class ImGateway {
       onVoicePhase: (phase, opts) => this.xiaoaiAdapter.notifyRemoteVoicePhase(phase, opts),
       onVoiceUtterance: (input) => this.xiaoaiAdapter.ingestRemoteVoiceUtterance(input),
       onVoiceNotice: (text, opts) => this.xiaoaiAdapter.speakRemoteVoiceNotice(text, opts),
+      transcribeLocalFallback: ({ samples, sampleRate, hotwords }) =>
+        this.xiaoaiAdapter.transcribeRemoteVoiceLocal(samples, sampleRate, hotwords),
     });
   }
 

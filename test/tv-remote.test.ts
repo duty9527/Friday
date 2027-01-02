@@ -300,3 +300,48 @@ test('TvRemoteController routes ATVV voice utterances through ASR into XiaoAI an
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('TvRemoteController falls back to local SenseVoice ASR when cloud Gemini ASR fails', async () => {
+  const home = createTempHome();
+  try {
+    const utterances: string[] = [];
+    const notices: string[] = [];
+
+    const ctrl = new TvRemoteController({
+      homeDir: home,
+      resolveGoogleCredentials: async () => ({ apiKey: 'test-key' }),
+      transcribeAudio: async () => {
+        throw new Error('Gemini Transcribe 请求失败: fetch failed');
+      },
+      transcribeLocalFallback: async ({ sampleRate }) => {
+        assert.equal(sampleRate, 16_000);
+        return '帮我取消静音';
+      },
+      onVoicePhase: () => {},
+      onVoiceUtterance: async (input) => {
+        utterances.push(input.text);
+        return { ok: true, action: 'routed_to_chat' };
+      },
+      onVoiceNotice: (text) => {
+        notices.push(text);
+        return true;
+      },
+    });
+
+    ctrl.handleBridgeEvent({
+      type: 'voice_end',
+      mode: 'ptt',
+      sampleRate: 16_000,
+      durationMs: 900,
+      frames: 30,
+      pcmBase64: makeSinePcm16Base64(900, 16_000, 0.08),
+    });
+
+    await ctrl.close();
+
+    assert.deepEqual(utterances, ['帮我取消静音']);
+    assert.equal(notices.length, 0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

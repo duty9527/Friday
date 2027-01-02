@@ -1614,6 +1614,31 @@ export class XiaoaiKwsMonitor {
     return worker.lastLoopbackActiveAt > 0 && now - worker.lastLoopbackActiveAt < 900;
   }
 
+  cancelFollowUpCapture(channelId: string, targetId: string): boolean {
+    if (this.closed) return false;
+    const worker = this.workers.get(`${channelId}:${targetId}`);
+    if (!worker || worker.stopped) return false;
+    if (worker.mode !== 'capturing' || !worker.isFollowUpCapture) return false;
+    worker.captureEpoch++;
+    this.resetWorkerCapture(worker, this.spotter);
+    return true;
+  }
+
+  async transcribeExternalUtterance(
+    samples: Float32Array,
+    sampleRate: number,
+    hotwords?: readonly string[],
+    options?: { localOnly?: boolean },
+  ): Promise<string | undefined> {
+    if (this.closed) return undefined;
+    const rec = await this.ensureRecognizer();
+    if (!rec) return undefined;
+    return rec.transcribe(samples, sampleRate, {
+      ...(hotwords ? { hotwords } : {}),
+      ...(options?.localOnly ? { localOnly: true } : {}),
+    });
+  }
+
   enterFollowUpCapture(
     channelId: string,
     targetId: string,

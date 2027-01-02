@@ -178,6 +178,7 @@ class G9N9NBridge:
         self.lecup_bin = (args.lecup_bin or "").strip()
         self.hold_threshold_ms = max(250, int(args.hold_threshold_ms))
         self.max_handsfree_ms = max(10_000, int(args.max_handsfree_ms))
+        self.max_ptt_ms = max(5_000, int(args.max_ptt_ms))
         self.repeat_delay_ms = max(150, int(args.repeat_delay_ms))
         self.repeat_interval_ms = max(60, int(args.repeat_interval_ms))
         self.ok_long_press_ms = max(350, int(args.ok_long_press_ms))
@@ -212,7 +213,7 @@ class G9N9NBridge:
         self.last_zombie_disconnect_mono = 0.0
         self.consecutive_zombie_flushes = 0
         self.last_adapter_reset_mono = 0.0
-        self.last_voice_lecup_mono = 0.0
+        self.lecup_voice_applied = False
         self.adapter_power_timer_id: int | None = None
         self.adapter_power_restore_path: str | None = None
 
@@ -241,6 +242,8 @@ class G9N9NBridge:
         self.voice_pending_syncs: dict[int, tuple[int, int]] = {}
         self.voice_v04_mode = False
         self.voice_last_rx_mono = 0.0
+        self.voice_saw_speech = False
+        self.voice_last_speech_mono = 0.0
 
         self.voice_open_timer_id: int | None = None
         self.voice_reopen_timer_id: int | None = None
@@ -248,6 +251,7 @@ class G9N9NBridge:
         self.voice_extend_timer_id: int | None = None
         self.voice_max_timer_id: int | None = None
         self.voice_finish_timer_id: int | None = None
+        self.voice_watchdog_timer_id: int | None = None
 
         self.last_key_at: int | None = None
         self.last_voice_at: int | None = None
@@ -279,6 +283,7 @@ class G9N9NBridge:
             "voice_extend_timer_id",
             "voice_max_timer_id",
             "voice_finish_timer_id",
+            "voice_watchdog_timer_id",
         ):
             self._cancel_timer(attr)
 
@@ -304,7 +309,7 @@ class G9N9NBridge:
             )
             if proc.returncode == 0:
                 if mode == "voice":
-                    self.last_voice_lecup_mono = time.monotonic()
+                    self.lecup_voice_applied = True
                 log_err(f"BLE LE connection profile -> {mode} ({self.device_mac})")
                 return True
             detail = (proc.stderr or proc.stdout or "").strip()
@@ -408,7 +413,7 @@ class G9N9NBridge:
         self._cancel_timer("attach_retry_timer_id")
         self._cancel_all_repeat_timers()
         self.pressed_codes.clear()
-        self.last_voice_lecup_mono = 0.0
+        self.lecup_voice_applied = False
         for wid in self.io_watches:
             try:
                 GLib.source_remove(wid)
@@ -698,6 +703,22 @@ class G9N9NBridge:
         if not data:
             return
         new_codes = {b for b in data if b != 0}
+        # Detect a missed HID release [0x00] when a fresh Voice press [0x09] arrives while
+        # 0x09 is still recorded as held from a previous session.
+        if (
+            0x09 in new_codes
+            and 0x09 in self.pressed_codes
+            and self.voice_state in ("ptt_holding", "hands_free")
+            and (time.monotonic() - self.voice_down_mono) >= 0.45
+        ):
+            self.pressed_codes.discard(0x09)
+            if self.voice_state == "ptt_holding":
+                log_err("Detected fresh HID 0x09 while stuck in ptt_holding (missed release); resetting and starting new session")
+                self._cancel_voice("missed_release_repress")
+            else:
+                self._on_voice_key_down()
+                self.pressed_codes = new_codes
+                return
         down_codes = new_codes - self.pressed_codes
         up_codes = self.pressed_codes - new_codes
         self.pressed_codes = new_codes
@@ -718,8 +739,9 @@ class G9N9NBridge:
             self._on_voice_key_down()
             return
 
-        # Back button during hands-free recording acts as quick cancel
-        if key == "back" and self.voice_state in ("hands_free", "pressed_starting"):
+        # Back button during any active voice recording acts as quick cancel
+        if key == "back" and self.voice_state in ("hands_free", "pressed_starting", "ptt_holding"):
+            self.pressed_codes.discard(0x09)
             self._cancel_voice("back_key")
             return
 
@@ -800,6 +822,8 @@ class G9N9NBridge:
         self.voice_mic_opened = False
         self.voice_stream_id = 0
         self.voice_last_rx_mono = 0.0
+        self.voice_saw_speech = False
+        self.voice_last_speech_mono = 0.0
 
     def _start_voice_session(self, trigger: str, enter_handsfree_immediately: bool = False) -> None:
         self._cancel_voice_timers()
@@ -819,11 +843,9 @@ class G9N9NBridge:
 
         emit({"type": "voice_start", "mode": "hands_free" if enter_handsfree_immediately else "pending", "trigger": trigger})
         self._flush_state()
-        # Ensure BLE link is at 7.5ms/lat=0 before MIC_OPEN; if already switched recently
-        # (e.g. on attach), 120ms suffices for laifen yield, otherwise wait 380ms so an
-        # idle 20ms/latency=10 link completes LL_CONNECTION_UPDATE_IND cleanly first.
-        now_mono = time.monotonic()
-        if (now_mono - self.last_voice_lecup_mono) > 8.0:
+        # Only run HCI_LE_Connection_Update if not already applied on this BLE connection,
+        # avoiding redundant mid-keypress LL_CONNECTION_UPDATE_IND that can drop HID release.
+        if not self.lecup_voice_applied:
             lecup_ok = self._set_ble_conn_profile("voice")
             open_delay_ms = 380 if lecup_ok else 120
         else:
@@ -894,9 +916,10 @@ class G9N9NBridge:
         if 0x09 in self.pressed_codes:
             self.voice_state = "ptt_holding"
             self.voice_mode_label = "ptt"
-            # Also send MIC_EXTEND periodically if user holds > 8s in PTT
+            # Cap PTT at max_ptt_ms (20s) + silence/stall watchdog so a missed HID release can never wedge voice
             self.voice_extend_timer_id = GLib.timeout_add(8000, self._on_mic_extend_tick)
-            self.voice_max_timer_id = GLib.timeout_add(self.max_handsfree_ms, self._on_voice_max_timeout)
+            self.voice_max_timer_id = GLib.timeout_add(self.max_ptt_ms, self._on_voice_max_timeout)
+            self._arm_voice_watchdog()
             emit({"type": "voice_mode", "mode": "ptt", "heldMs": self.hold_threshold_ms})
             self._flush_state()
         else:
@@ -914,6 +937,38 @@ class G9N9NBridge:
         self._cancel_timer("voice_max_timer_id")
         self.voice_extend_timer_id = GLib.timeout_add(8000, self._on_mic_extend_tick)
         self.voice_max_timer_id = GLib.timeout_add(self.max_handsfree_ms, self._on_voice_max_timeout)
+        self._arm_voice_watchdog()
+
+    def _arm_voice_watchdog(self) -> None:
+        self._cancel_timer("voice_watchdog_timer_id")
+        self.voice_watchdog_timer_id = GLib.timeout_add(250, self._on_voice_watchdog_tick)
+
+    def _on_voice_watchdog_tick(self) -> bool:
+        if self.voice_state not in ("ptt_holding", "hands_free"):
+            self.voice_watchdog_timer_id = None
+            return False
+        now_mono = time.monotonic()
+        # 1) RX frame stall watchdog (if remote stopped streaming silently)
+        if self.voice_rx_frames > 0 and self.voice_last_rx_mono > 0.0:
+            if (now_mono - self.voice_last_rx_mono) >= 1.5:
+                log_err(f"Voice RX stalled for >=1.5s in state={self.voice_state}; auto-finishing")
+                self.pressed_codes.discard(0x09)
+                self._finish_voice_cb(False)
+                return False
+        # 2) Missed HID release guard in ptt_holding: auto-finish after post-speech silence
+        if self.voice_state == "ptt_holding":
+            elapsed = now_mono - self.voice_down_mono
+            if elapsed >= 3.0 and self.voice_saw_speech and (now_mono - self.voice_last_speech_mono) >= 2.5:
+                log_err("PTT post-speech silence (>=2.5s) detected (missed release guard); auto-finishing")
+                self.pressed_codes.discard(0x09)
+                self._finish_voice_cb(False)
+                return False
+            if elapsed >= 5.0 and not self.voice_saw_speech:
+                log_err("PTT 5s silence timeout (missed release guard); cancelling")
+                self.pressed_codes.discard(0x09)
+                self._cancel_voice("ptt_silence_timeout")
+                return False
+        return True
 
     def _on_mic_extend_tick(self) -> bool:
         if self.voice_state not in ("hands_free", "ptt_holding"):
@@ -1057,6 +1112,17 @@ class G9N9NBridge:
             # Do NOT bypass voice_open_timer_id here so laifen finishes stopping BLE scan first.
             if self.voice_state == "idle":
                 self._start_voice_session(trigger="ctl", enter_handsfree_immediately=False)
+            elif self.voice_state == "hands_free" and (time.monotonic() - self.voice_down_mono) >= 0.45:
+                # Second press in hands-free mode finishes and sends
+                self._cancel_voice_timers()
+                self.voice_state = "stopping_wait_release"
+                self.voice_finish_timer_id = GLib.timeout_add(80, self._finish_voice_cb, True)
+            elif self.voice_state == "ptt_holding" and (time.monotonic() - self.voice_down_mono) >= 0.45:
+                # A fresh START_SEARCH while in ptt_holding proves the previous HID release was missed
+                log_err("Received fresh START_SEARCH while in ptt_holding (missed release); resetting for new press")
+                self.pressed_codes.discard(0x09)
+                self._cancel_voice("missed_release_repress")
+                self._start_voice_session(trigger="ctl", enter_handsfree_immediately=False)
             elif not self.voice_mic_opened and self.voice_open_timer_id is None:
                 self.voice_mic_opened = True
                 self._write_tx([0x0C, 0x00])
@@ -1084,10 +1150,11 @@ class G9N9NBridge:
                 self.voice_state = "ptt_holding"
                 self.voice_mode_label = "ptt"
                 self._acquire_voice_ble_lock()
-                if (time.monotonic() - self.last_voice_lecup_mono) > 8.0:
+                if not self.lecup_voice_applied:
                     self._set_ble_conn_profile("voice")
                 self.voice_extend_timer_id = GLib.timeout_add(8000, self._on_mic_extend_tick)
-                self.voice_max_timer_id = GLib.timeout_add(self.max_handsfree_ms, self._on_voice_max_timeout)
+                self.voice_max_timer_id = GLib.timeout_add(self.max_ptt_ms, self._on_voice_max_timeout)
+                self._arm_voice_watchdog()
                 emit({"type": "voice_start", "mode": "ptt", "trigger": "audio_start"})
                 self._flush_state()
             log_err(f"ATVV AUDIO_START raw={data.hex()} rate={self.sample_rate} sid={stream_id} state={self.voice_state}")
@@ -1184,6 +1251,12 @@ class G9N9NBridge:
 
         decoded = self.voice_decoder.decode_bytes(data)
         self.voice_samples.extend(decoded)
+        if decoded:
+            # Lightweight energy check (mean abs >= 260 ~= RMS 0.008) for PTT missed-release silence guard
+            mean_abs = sum(abs(s) for s in decoded) / len(decoded)
+            if mean_abs >= 260.0:
+                self.voice_saw_speech = True
+                self.voice_last_speech_mono = self.voice_last_rx_mono
         frame_len = max(20, int(self.bytes_per_frame or 240))
         self.voice_rx_frame_bytes += len(data)
         while self.voice_rx_frame_bytes >= frame_len:
@@ -1296,7 +1369,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional capability-scoped helper to switch BLE connection interval (voice 7.5ms / idle 20ms)",
     )
     p.add_argument("--hold-threshold-ms", type=int, default=700)
-    p.add_argument("--max-handsfree-ms", type=int, default=120_000)
+    p.add_argument("--max-handsfree-ms", type=int, default=60_000)
+    p.add_argument("--max-ptt-ms", type=int, default=20_000)
     p.add_argument("--repeat-delay-ms", type=int, default=380)
     p.add_argument("--repeat-interval-ms", type=int, default=115)
     p.add_argument("--ok-long-press-ms", type=int, default=600)

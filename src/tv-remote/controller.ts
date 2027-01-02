@@ -146,6 +146,11 @@ export interface TvRemoteControllerOptions {
     baseUrl?: string;
     hotwords: readonly string[];
   }) => Promise<{ text: string; latencyMs: number }>;
+  transcribeLocalFallback?: (params: {
+    samples: Float32Array;
+    sampleRate: number;
+    hotwords: readonly string[];
+  }) => Promise<string | undefined>;
   spawnBridge?: (scriptPath: string, args: string[]) => ChildProcessByStdio<null, Readable, Readable>;
   now?: () => number;
   platform?: NodeJS.Platform;
@@ -803,12 +808,12 @@ export class TvRemoteController {
     await Promise.resolve(this.options.onVoicePhase('transcribing', targetOpts)).catch(() => {});
 
     let rawText = '';
+    const hotwords = collectVoiceHotwords(this.homeDir);
     try {
       const creds = await this.options.resolveGoogleCredentials();
       if (!creds?.apiKey) {
         throw new Error('Google Gemini API credentials are not configured');
       }
-      const hotwords = collectVoiceHotwords(this.homeDir);
       const transcribeFn = this.options.transcribeAudio
         ?? ((p: { samples: Float32Array; sampleRate: number; apiKey: string; baseUrl?: string; hotwords: readonly string[] }) =>
           transcribeWithGemini({
@@ -834,13 +839,34 @@ export class TvRemoteController {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.snapshot.lastError = msg;
-      this.snapshot.voiceState = 'idle';
-      this.writeControllerState();
-      console.warn(`[tv-remote] ASR failed: ${msg}`);
-      await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
-      this.options.onVoiceNotice?.('刚刚没听清，语音识别开小差了，再试一次吧。', targetOpts);
-      return;
+      let fallbackText = '';
+      if (this.options.transcribeLocalFallback) {
+        try {
+          const t0 = Date.now();
+          const local = await this.options.transcribeLocalFallback({ samples, sampleRate, hotwords });
+          fallbackText = (local ?? '').trim();
+          if (fallbackText) {
+            console.log(
+              `[tv-remote] ASR cloud failed (${msg}); local SenseVoice fallback succeeded `
+              + `dur=${durationMs}ms rms=${rms.toFixed(4)} asrMs=${Date.now() - t0} text=${JSON.stringify(fallbackText)}`,
+            );
+          }
+        } catch (localErr) {
+          console.warn(
+            `[tv-remote] local ASR fallback also failed: ${localErr instanceof Error ? localErr.message : String(localErr)}`,
+          );
+        }
+      }
+      if (!fallbackText) {
+        this.snapshot.lastError = msg;
+        this.snapshot.voiceState = 'idle';
+        this.writeControllerState();
+        console.warn(`[tv-remote] ASR failed: ${msg}`);
+        await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
+        this.options.onVoiceNotice?.('刚刚没听清，语音识别开小差了，再试一次吧。', targetOpts);
+        return;
+      }
+      rawText = fallbackText;
     }
 
     const cleaned = cleanXiaoaiAsrUtterance(rawText).trim() || rawText;
