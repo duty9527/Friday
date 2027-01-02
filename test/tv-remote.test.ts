@@ -45,7 +45,8 @@ test('pcm16LeToFloat32 and computePcmRms decode signed 16-bit LE audio accuratel
 test('mapRemoteKeyAction matches user button assignments', () => {
   assert.deepEqual(mapRemoteKeyAction('youtube', 'press'), { kind: 'launch_app', app: 'bilibili', sourceKey: 'youtube' });
   assert.deepEqual(mapRemoteKeyAction('netflix', 'press'), { kind: 'launch_app', app: '影视仓', sourceKey: 'netflix' });
-  assert.deepEqual(mapRemoteKeyAction('input', 'press'), { kind: 'toggle_screen_off' });
+  assert.deepEqual(mapRemoteKeyAction('input', 'press'), { kind: 'nav_key', key: 'menu', longPress: false });
+  assert.deepEqual(mapRemoteKeyAction('menu', 'press'), { kind: 'nav_key', key: 'menu', longPress: false });
   assert.deepEqual(mapRemoteKeyAction('power', 'press'), { kind: 'toggle_power' });
   assert.deepEqual(mapRemoteKeyAction('ok', 'press'), { kind: 'nav_key', key: 'ok', longPress: false });
   assert.deepEqual(mapRemoteKeyAction('ok', 'long_press'), { kind: 'nav_key', key: 'ok', longPress: true });
@@ -88,11 +89,11 @@ test('TvRemoteController shouldEnable gates cleanly on platform and config', () 
   }
 });
 
-test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff toggle, and power toggle', async () => {
+test('TvRemoteController dispatches nav, menu (from input with helper fallback), volume coalescing, shortcuts, and power toggle', async () => {
   const home = createTempHome();
   try {
     let clock = 10_000;
-    let screenOffState = false;
+    let helperReadyForMenu = false;
     let mutedState = false;
     const httpCalls: Array<{ path: string; method?: string; body?: unknown }> = [];
     const toolCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];
@@ -111,13 +112,13 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
       }),
       tvHttpRequest: async (_cfg, path, opts) => {
         httpCalls.push({ path, method: opts?.method, body: opts?.body });
-        if (path === '/display' && opts?.method === 'GET') {
-          return { ok: true, screenOff: screenOffState };
-        }
         if (path === '/media' && opts?.method === 'GET') {
           return { ok: true, muted: mutedState };
         }
         const b = opts?.body as Record<string, unknown> | undefined;
+        if (b?.action === 'key' && b?.key === 'menu' && !helperReadyForMenu) {
+          return { ok: false, detail: 'unsupported_native_key:menu' };
+        }
         if (b?.action === 'set_volume' && typeof b?.mute === 'boolean') {
           mutedState = b.mute;
           return { ok: true, muted: mutedState };
@@ -131,8 +132,8 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
       },
       executeTvTool: async (name, rawArgs) => {
         toolCalls.push({ name, args: rawArgs });
-        if (name === 'display' && typeof rawArgs?.screenOff === 'boolean') {
-          screenOffState = rawArgs.screenOff;
+        if (name === 'keys') {
+          helperReadyForMenu = true;
         }
         return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
       },
@@ -164,11 +165,9 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
     clock += 1_000;
     ctrl.handleBridgeEvent({ type: 'key', key: 'netflix', action: 'press' });
 
-    // 4. Input -> screenOff toggle (false -> true, debounced duplicate ignored, then true -> false)
+    // 4. Input -> Menu (first press triggers helper bootstrap fallback, second press succeeds directly)
     ctrl.handleBridgeEvent({ type: 'key', key: 'input', action: 'press' });
-    ctrl.handleBridgeEvent({ type: 'key', key: 'input', action: 'press' }); // debounced
     await new Promise(r => setTimeout(r, 20));
-    clock += 1_000;
     ctrl.handleBridgeEvent({ type: 'key', key: 'input', action: 'press' });
     await new Promise(r => setTimeout(r, 20));
 
@@ -190,6 +189,8 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
     assert.deepEqual(navBodies, [
       { action: 'key', key: 'down', count: 1, waitChangeMs: 0 },
       { action: 'key', key: 'ok', count: 1, longPress: true, durationMs: 800, waitChangeMs: 0 },
+      { action: 'key', key: 'menu', count: 1, waitChangeMs: 0 },
+      { action: 'key', key: 'menu', count: 1, waitChangeMs: 0 },
     ]);
 
     const volDeltas = httpCalls
@@ -207,8 +208,7 @@ test('TvRemoteController dispatches nav, volume coalescing, shortcuts, screenOff
       [
         ['open_app', { app: 'bilibili', waitForegroundMs: 0, settleMs: 0 }],
         ['open_app', { app: '影视仓', waitForegroundMs: 0, settleMs: 0 }],
-        ['display', { screenOff: true }],
-        ['display', { screenOff: false }],
+        ['keys', { keys: [{ key: 'menu', waitChangeMs: 0 }], waitChangeMs: 0 }],
         ['power', { state: 'toggle' }],
       ],
     );

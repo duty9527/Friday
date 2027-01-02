@@ -25,6 +25,7 @@ const NAV_AND_MEDIA_KEYS = new Set([
   'ok',
   'back',
   'home',
+  'menu',
   'play_pause',
 ]);
 
@@ -32,7 +33,6 @@ const VOLUME_KEYS = new Set(['vol_up', 'vol_down']);
 
 const DEFAULT_MAX_NAV_QUEUE = 2;
 const DEFAULT_POWER_DEBOUNCE_MS = 1_500;
-const DEFAULT_SCREEN_OFF_DEBOUNCE_MS = 600;
 const DEFAULT_MUTE_DEBOUNCE_MS = 350;
 const DEFAULT_APP_LAUNCH_DEBOUNCE_MS = 500;
 const DEFAULT_MIN_VOICE_DURATION_MS = 200;
@@ -82,7 +82,6 @@ export type MappedRemoteAction =
   | { kind: 'volume_step'; delta: number }
   | { kind: 'toggle_mute' }
   | { kind: 'launch_app'; app: string; sourceKey: string }
-  | { kind: 'toggle_screen_off' }
   | { kind: 'toggle_power' }
   | { kind: 'ignore' };
 
@@ -243,7 +242,7 @@ export function mapRemoteKeyAction(
     return { kind: 'launch_app', app: config.netflixApp?.trim() || '影视仓', sourceKey: 'netflix' };
   }
   if (k === 'input') {
-    return { kind: 'toggle_screen_off' };
+    return { kind: 'nav_key', key: 'menu', longPress: false };
   }
   if (k === 'power') {
     return { kind: 'toggle_power' };
@@ -280,8 +279,6 @@ export class TvRemoteController {
   // Single-flight / debounced guards for state-toggling keys
   private powerInFlight = false;
   private lastPowerAt = 0;
-  private screenOffInFlight = false;
-  private lastScreenOffAt = 0;
   private muteInFlight = false;
   private lastMuteAt = 0;
   private lastAppLaunchAt = 0;
@@ -622,13 +619,6 @@ export class TvRemoteController {
         void this.track(this.runLaunchApp(mapped.app, mapped.sourceKey));
         return;
       }
-      case 'toggle_screen_off': {
-        const now = this.now();
-        if (this.screenOffInFlight || now - this.lastScreenOffAt < DEFAULT_SCREEN_OFF_DEBOUNCE_MS) return;
-        this.lastScreenOffAt = now;
-        void this.track(this.runToggleScreenOff());
-        return;
-      }
       case 'toggle_power': {
         const now = this.now();
         if (this.powerInFlight || now - this.lastPowerAt < DEFAULT_POWER_DEBOUNCE_MS) return;
@@ -674,10 +664,14 @@ export class TvRemoteController {
           if (res?.ok === false) {
             const detail = String(res.detail ?? res.error ?? 'tv_agent_rejected');
             console.warn(`[tv-remote] nav key "${next.key}"${next.longPress ? ' (longPress)' : ''} returned ok=false: ${detail}`);
-            if (next.longPress) {
-              // Auto-bootstrap friday-tv-helper via executeTvTool when longPress failed
+            if (next.longPress || next.key === 'menu') {
+              // Auto-bootstrap friday-tv-helper (or fall back to IR for menu) via executeTvTool
               await tvMod.executeTvTool('keys', {
-                keys: [{ key: next.key, longPress: true, durationMs: 800, waitChangeMs: 0 }],
+                keys: [{
+                  key: next.key,
+                  ...(next.longPress ? { longPress: true, durationMs: 800 } : {}),
+                  waitChangeMs: 0,
+                }],
                 waitChangeMs: 0,
               }, { homeDir: this.homeDir });
             }
@@ -771,24 +765,6 @@ export class TvRemoteController {
     } catch (err) {
       this.snapshot.lastError = err instanceof Error ? err.message : String(err);
       console.warn(`[tv-remote] shortcut ${sourceKey}->${app} failed: ${this.snapshot.lastError}`);
-    }
-  }
-
-  private async runToggleScreenOff(): Promise<void> {
-    this.screenOffInFlight = true;
-    try {
-      const tvMod = await this.loadTvModule();
-      const tvCfg = tvMod.loadTvMcpConfig(this.homeDir);
-      const disp = await tvMod.tvHttpRequest(tvCfg, '/display', { method: 'GET', timeoutMs: 2_500 });
-      const currentlyOff = Boolean(disp?.screenOff);
-      const targetScreenOff = !currentlyOff;
-      await tvMod.executeTvTool('display', { screenOff: targetScreenOff }, { homeDir: this.homeDir });
-      console.log(`[tv-remote] input -> screenOff=${targetScreenOff}`);
-    } catch (err) {
-      this.snapshot.lastError = err instanceof Error ? err.message : String(err);
-      console.warn(`[tv-remote] input screenOff toggle failed: ${this.snapshot.lastError}`);
-    } finally {
-      this.screenOffInFlight = false;
     }
   }
 
