@@ -197,6 +197,7 @@ type StandaloneDaemon struct {
 	bytesPerFrame     int
 	lecupVoiceApplied bool
 	bleProfile        string
+	bleBoostInFlight  bool
 	lastAutoConnect   time.Time
 	autoConnectTimer  *time.Timer
 	idleProfileTimer  *time.Timer
@@ -376,6 +377,9 @@ func NewStandaloneDaemon(opts DaemonOptions) *StandaloneDaemon {
 			},
 			OnRecoveredRelease: func(key string, held time.Duration) {
 				log.Printf("HID recovered missed release for key=%s (held=%dms)", key, held.Milliseconds())
+			},
+			OnBounceSuppressed: func(key string, gap time.Duration) {
+				log.Printf("HID suppressed switch bounce on key=%s (gap=%dms)", key, gap.Milliseconds())
 			},
 		},
 		opts.OKLongPressMs,
@@ -641,11 +645,13 @@ func (d *StandaloneDaemon) setBLEConnProfile(mode string) bool {
 	return true
 }
 
+const idleProfileRelaxDelay = 12 * time.Second
+
 // scheduleIdleProfileRelax transitions the link to G9N9N's native resilient idle profile
 // (20ms / Latency=10 / 10s supervision timeout) once the remote has been completely quiet
-// (no active voice, no keys held, >=3s since last keypress). Slave latency never delays
-// peripheral-initiated HID keypress notifications (still <=20ms), while preventing idle
-// Connection Timeout drops and reducing battery drain ~29x.
+// (no active voice, no keys held, >=12s since last keypress). During active browsing it
+// stays in crisp 7.5ms / Latency=0 so keys never bunch up and voice opens in ~60ms, while
+// deep idle prevents Connection Timeout drops and cuts idle radio wakeups ~29x.
 func (d *StandaloneDaemon) scheduleIdleProfileRelax(delay time.Duration) {
 	d.mu.Lock()
 	if d.stopping || !d.connected {
@@ -679,19 +685,56 @@ func (d *StandaloneDaemon) tryRelaxToIdleProfile(gen uint64) {
 	}
 	d.mu.Unlock()
 
-	// Never send HCI_LE_Connection_Update while the user is actively pressing keys
+	// Never send HCI_LE_Connection_Update while the user is actively browsing
 	lastKeyMs := d.keys.LastKeyAtMs()
-	if d.keys.HasPressedKeys() || (lastKeyMs > 0 && time.Since(time.UnixMilli(lastKeyMs)) < 3*time.Second) {
-		d.scheduleIdleProfileRelax(3 * time.Second)
+	if d.keys.HasPressedKeys() {
+		d.scheduleIdleProfileRelax(idleProfileRelaxDelay)
 		return
+	}
+	if lastKeyMs > 0 {
+		elapsed := time.Since(time.UnixMilli(lastKeyMs))
+		if elapsed < idleProfileRelaxDelay {
+			rem := idleProfileRelaxDelay - elapsed
+			if rem < 2*time.Second {
+				rem = 2 * time.Second
+			}
+			d.scheduleIdleProfileRelax(rem)
+			return
+		}
 	}
 	if d.setBLEConnProfile("idle") {
 		d.flushState()
 	}
 }
 
+// boostActiveBLEProfileAsync upgrades an idle (20ms/Latency=10) link back to crisp
+// 7.5ms / Latency=0 right after a keypress is released (never mid-hold), eliminating
+// 220ms key bunching and cold voice lag for the rest of the browsing session.
+func (d *StandaloneDaemon) boostActiveBLEProfileAsync() {
+	d.mu.Lock()
+	if d.stopping || !d.connected || d.voiceState != "idle" || d.bleProfile == "voice" || d.bleBoostInFlight {
+		d.mu.Unlock()
+		return
+	}
+	d.bleBoostInFlight = true
+	d.mu.Unlock()
+
+	go func() {
+		defer func() {
+			d.mu.Lock()
+			d.bleBoostInFlight = false
+			d.mu.Unlock()
+		}()
+		if d.setBLEConnProfile("voice") {
+			d.scheduleIdleProfileRelax(idleProfileRelaxDelay)
+			d.flushState()
+		}
+	}()
+}
+
 func (d *StandaloneDaemon) onGATTHIDReport(data []byte) {
 	pktNum := d.hidPackets.Add(1)
+	isRelease := false
 	if len(data) > 0 {
 		var names []string
 		for _, b := range data {
@@ -713,6 +756,7 @@ func (d *StandaloneDaemon) onGATTHIDReport(data []byte) {
 			d.mu.Unlock()
 			log.Printf("HID #%d raw=%x (%s down)", pktNum, data, label)
 		} else {
+			isRelease = true
 			d.mu.Lock()
 			prevKey := d.lastHIDDownKey
 			prevAt := d.lastHIDDownAt
@@ -726,6 +770,18 @@ func (d *StandaloneDaemon) onGATTHIDReport(data []byte) {
 		}
 	}
 	d.keys.ProcessGATTHIDReport(data)
+
+	// Keep link crisp while actively browsing, and boost out of idle right after release.
+	d.mu.Lock()
+	voiceIdle := d.voiceState == "idle"
+	profile := d.bleProfile
+	d.mu.Unlock()
+	if voiceIdle {
+		d.scheduleIdleProfileRelax(idleProfileRelaxDelay)
+		if isRelease && profile != "voice" && !d.keys.HasPressedKeys() {
+			d.boostActiveBLEProfileAsync()
+		}
+	}
 }
 
 func (d *StandaloneDaemon) signalLaifenWatcher() {
@@ -1105,9 +1161,10 @@ func (d *StandaloneDaemon) attachGATT() {
 
 	// Query ATVV capabilities (v1.0, 8k+16k ADPCM, On-request model=0x00)
 	d.writeTX([]byte{0x0A, 0x01, 0x00, 0x00, 0x03, 0x00})
-	// Once initial discovery/keypresses settle, relax to G9N9N's resilient idle profile
-	// (20ms / Latency=10 / 10s supervision timeout); voice upgrades on-demand to 7.5ms/Latency=0.
-	d.scheduleIdleProfileRelax(3 * time.Second)
+	// Start active session in crisp 7.5ms / Latency=0 / 8000ms supervision timeout,
+	// then relax to G9N9N's resilient idle profile (20ms / Latency=10 / 10s) after 12s quiet.
+	d.setBLEConnProfile("voice")
+	d.scheduleIdleProfileRelax(idleProfileRelaxDelay)
 	d.flushState()
 	log.Printf("Attached to %s (%s) input=%s", mac, name, inputSrc)
 }
@@ -1520,10 +1577,10 @@ func (d *StandaloneDaemon) startVoiceSession(trigger string) {
 	d.voiceIPC.NotifyPhaseAsync("listening", ch, tgt)
 	d.flushState()
 
-	openDelay := 100 * time.Millisecond
+	openDelay := 40 * time.Millisecond
 	if !alreadyVoiceProfile {
 		if d.setBLEConnProfile("voice") {
-			openDelay = 380 * time.Millisecond
+			openDelay = 180 * time.Millisecond
 		}
 	}
 
@@ -1780,7 +1837,7 @@ func (d *StandaloneDaemon) finishVoice(gen uint64, waitRelease bool) {
 
 	d.writeTX([]byte{0x0D, sid})
 	d.releaseVoiceBLELock()
-	d.scheduleIdleProfileRelax(15 * time.Second)
+	d.scheduleIdleProfileRelax(idleProfileRelaxDelay)
 
 	ch, tgt := d.voiceRoutingTargets()
 	if len(samples) > 0 && durationMs >= 180 {
@@ -1820,7 +1877,7 @@ func (d *StandaloneDaemon) cancelVoice(reason string) {
 
 	d.writeTX([]byte{0x0D, sid})
 	d.releaseVoiceBLELock()
-	d.scheduleIdleProfileRelax(15 * time.Second)
+	d.scheduleIdleProfileRelax(idleProfileRelaxDelay)
 	ch, tgt := d.voiceRoutingTargets()
 	d.voiceIPC.NotifyPhaseAsync("idle", ch, tgt)
 	d.flushState()

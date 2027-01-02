@@ -220,7 +220,10 @@ type KeyCallbacks struct {
 	IsPhysHeld         func(key string) (held bool, known bool)
 	OnRunawayAbort     func(key string, ticks int)
 	OnRecoveredRelease func(key string, held time.Duration)
+	OnBounceSuppressed func(key string, gap time.Duration)
 }
+
+const defaultBounceWindow = 35 * time.Millisecond
 
 type KeyStateMachine struct {
 	mu              sync.Mutex
@@ -229,10 +232,13 @@ type KeyStateMachine struct {
 	repeatDelay     time.Duration
 	repeatInterval  time.Duration
 	maxRepeatTicks  int
+	bounceWindow    time.Duration
 	pressedKeys     map[string]time.Time
+	lastRealUpAt    map[string]time.Time
 	repeatStopChans map[string]chan struct{}
 	okLongTimer     *time.Timer
 	okLongFired     bool
+	okSuppressed    bool
 	lastKeyAtMs     int64
 }
 
@@ -255,7 +261,9 @@ func NewKeyStateMachine(cb KeyCallbacks, okLongPressMs, repeatDelayMs, repeatInt
 		repeatDelay:     time.Duration(repeatDelayMs) * time.Millisecond,
 		repeatInterval:  time.Duration(repeatIntervalMs) * time.Millisecond,
 		maxRepeatTicks:  maxRepeatTicks,
+		bounceWindow:    defaultBounceWindow,
 		pressedKeys:     make(map[string]time.Time),
+		lastRealUpAt:    make(map[string]time.Time),
 		repeatStopChans: make(map[string]chan struct{}),
 	}
 }
@@ -297,13 +305,36 @@ func (k *KeyStateMachine) Reset() {
 		k.okLongTimer = nil
 	}
 	k.okLongFired = false
+	k.okSuppressed = false
 	clear(k.pressedKeys)
+	clear(k.lastRealUpAt)
 }
 
 func (k *KeyStateMachine) HandleKeyDown(key string) {
 	k.mu.Lock()
 	now := time.Now()
 	k.lastKeyAtMs = now.UnixMilli()
+
+	// Suppress mechanical switch contact chatter (same key re-pressing <45ms after a real release).
+	if key != "voice" && k.bounceWindow > 0 {
+		if prevUp, ok := k.lastRealUpAt[key]; ok {
+			if gap := now.Sub(prevUp); gap >= 0 && gap < k.bounceWindow {
+				k.pressedKeys[key] = now
+				if key == "ok" {
+					k.okSuppressed = true
+				} else if isRepeatKey(key) {
+					k.startRepeatLocked(key)
+				}
+				cb := k.cb.OnBounceSuppressed
+				k.mu.Unlock()
+				if cb != nil {
+					cb(key, gap)
+				}
+				return
+			}
+		}
+	}
+
 	k.pressedKeys[key] = now
 
 	if key == "voice" {
@@ -328,6 +359,7 @@ func (k *KeyStateMachine) HandleKeyDown(key string) {
 			k.okLongTimer.Stop()
 		}
 		k.okLongFired = false
+		k.okSuppressed = false
 		k.okLongTimer = time.AfterFunc(k.okLongPress, func() {
 			k.mu.Lock()
 			if _, held := k.pressedKeys["ok"]; !held {
@@ -366,8 +398,15 @@ func (k *KeyStateMachine) HandleKeyDown(key string) {
 }
 
 func (k *KeyStateMachine) HandleKeyUp(key string) {
+	k.handleKeyUp(key, false)
+}
+
+func (k *KeyStateMachine) handleKeyUp(key string, synthetic bool) {
 	k.mu.Lock()
 	delete(k.pressedKeys, key)
+	if !synthetic {
+		k.lastRealUpAt[key] = time.Now()
+	}
 
 	if key == "voice" {
 		k.mu.Unlock()
@@ -379,13 +418,15 @@ func (k *KeyStateMachine) HandleKeyUp(key string) {
 
 	if key == "ok" {
 		wasLong := k.okLongFired
+		wasSuppressed := k.okSuppressed
 		if k.okLongTimer != nil {
 			k.okLongTimer.Stop()
 			k.okLongTimer = nil
 		}
 		k.okLongFired = false
+		k.okSuppressed = false
 		k.mu.Unlock()
-		if !wasLong && k.cb.OnKey != nil {
+		if !wasLong && !wasSuppressed && k.cb.OnKey != nil {
 			k.cb.OnKey("ok", "press")
 		}
 		return
@@ -460,7 +501,7 @@ func (k *KeyStateMachine) ProcessGATTHIDReport(data []byte) {
 		if k.cb.OnRecoveredRelease != nil {
 			k.cb.OnRecoveredRelease(rec.key, rec.held)
 		}
-		k.HandleKeyUp(rec.key)
+		k.handleKeyUp(rec.key, true)
 	}
 
 	k.mu.Lock()

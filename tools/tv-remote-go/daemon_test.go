@@ -121,6 +121,7 @@ func TestKeyStateMachineOK450msAndRunawayRepeatHardCap(t *testing.T) {
 	mu.Unlock()
 
 	// 2. Long OK hold (>= 260ms) -> long_press once, no extra press on release
+	time.Sleep(50 * time.Millisecond)
 	sm.HandleKeyDown("ok")
 	time.Sleep(320 * time.Millisecond)
 	sm.HandleKeyUp("ok")
@@ -197,6 +198,58 @@ func TestGATTMissedReleaseRecoveryForSameKey(t *testing.T) {
 	}
 	if strings.Join(recovered, ",") != "back,down" {
 		t.Fatalf("recovered=%v, want [back down]", recovered)
+	}
+}
+
+func TestKeyStateMachineSuppressesMechanicalSwitchBounce(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	var bounces []string
+	sm := NewKeyStateMachine(KeyCallbacks{
+		OnKey: func(key, action string) {
+			mu.Lock()
+			events = append(events, key+":"+action)
+			mu.Unlock()
+		},
+		OnBounceSuppressed: func(key string, _ time.Duration) {
+			mu.Lock()
+			bounces = append(bounces, key)
+			mu.Unlock()
+		},
+	}, 450, 380, 115, 25)
+	defer sm.Reset()
+
+	// Reproduces 23:51:16 down switch chatter: down -> 16ms -> up -> 2ms -> down -> 90ms -> up
+	sm.ProcessGATTHIDReport([]byte{0x04})
+	time.Sleep(16 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x00})
+	time.Sleep(2 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x04})
+	time.Sleep(60 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x00})
+
+	// Deliberate second tap >= 60ms after release MUST fire normally
+	time.Sleep(60 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x04})
+	time.Sleep(60 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x00})
+
+	// OK bounce also suppresses duplicate release-triggered short press
+	sm.ProcessGATTHIDReport([]byte{0x07})
+	time.Sleep(15 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x00})
+	time.Sleep(5 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x07})
+	time.Sleep(40 * time.Millisecond)
+	sm.ProcessGATTHIDReport([]byte{0x00})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(events, ",") != "down:press,down:press,ok:press" {
+		t.Fatalf("events=%v, want [down:press down:press ok:press]", events)
+	}
+	if strings.Join(bounces, ",") != "down,ok" {
+		t.Fatalf("bounces=%v, want [down ok]", bounces)
 	}
 }
 
