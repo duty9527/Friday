@@ -201,7 +201,7 @@ class G9N9NBridge:
 
         self.rx_fd: int | None = None
         self.ctl_fd: int | None = None
-        self.hid_fd: int | None = None
+        self.hid_notifying = False
         self.io_watches: list[int] = []
         self.receivers: list[Any] = []
         self.attach_retry_timer_id: int | None = None
@@ -378,7 +378,7 @@ class G9N9NBridge:
             except Exception:
                 pass
         self.io_watches.clear()
-        for attr in ("rx_fd", "ctl_fd", "hid_fd"):
+        for attr in ("rx_fd", "ctl_fd"):
             fd = getattr(self, attr, None)
             if fd is not None:
                 try:
@@ -386,6 +386,13 @@ class G9N9NBridge:
                 except OSError:
                     pass
                 setattr(self, attr, None)
+        if self.hid_notifying and self.hid_path:
+            try:
+                hchar = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.hid_path), GATT_CHAR_IFACE)
+                hchar.StopNotify(timeout=2)
+            except Exception:
+                pass
+        self.hid_notifying = False
         self.tx_path = None
         self.rx_path = None
         self.ctl_path = None
@@ -402,7 +409,11 @@ class G9N9NBridge:
         # link is a stale half-open zombie (common on Intel 3165 after link-layer stalls).
         # Flushing with Disconnect() resets BlueZ; if 2+ consecutive zombie loops occur,
         # power-cycling the HCI adapter clears the wedged Intel 3165 controller state.
-        is_zombie = ("Not connected" in err_msg) or ("NoReply" in err_msg)
+        is_zombie = (
+            ("Not connected" in err_msg)
+            or ("NoReply" in err_msg)
+            or ("Notify acquired" in err_msg)
+        )
         if is_zombie and self.attach_retry_count >= 2 and self.device_path:
             now_mono = time.monotonic()
             if (now_mono - self.last_zombie_disconnect_mono) > 10.0:
@@ -524,14 +535,17 @@ class G9N9NBridge:
             ctl_char = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.ctl_path), GATT_CHAR_IFACE)
             rx_char = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.rx_path), GATT_CHAR_IFACE)
 
-            self.hid_fd = hid_char.AcquireNotify(dbus.Dictionary({}, signature="sv"), timeout=5)[0].take()
+            # Use StartNotify for HID 0x2a4d (low-rate 1B key reports) so BlueZ HoGP
+            # never wedges NotifyAcquired=1 across bridge restarts; use AcquireNotify
+            # exclusively for high-rate ATVV CTL/RX streams.
+            hid_char.StartNotify(timeout=5)
+            self.hid_notifying = True
             self.ctl_fd = ctl_char.AcquireNotify(dbus.Dictionary({}, signature="sv"), timeout=5)[0].take()
             self.rx_fd = rx_char.AcquireNotify(dbus.Dictionary({}, signature="sv"), timeout=5)[0].take()
         except Exception as exc:
             self._schedule_attach_retry(str(exc))
             return
 
-        self.io_watches.append(GLib.io_add_watch(self.hid_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_hid_io))
         self.io_watches.append(GLib.io_add_watch(self.ctl_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_ctl_io))
         self.io_watches.append(GLib.io_add_watch(self.rx_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_rx_io))
         self.attached = True
@@ -583,9 +597,16 @@ class G9N9NBridge:
         _invalidated: Any,
         path: str | None = None,
     ) -> None:
-        if self.stopping or interface != DEVICE_IFACE or not path:
+        if self.stopping or not path:
             return
         spath = str(path)
+        if interface == GATT_CHAR_IFACE:
+            if self.hid_path and spath == self.hid_path and "Value" in changed:
+                raw = bytes(int(b) & 0xFF for b in changed["Value"])
+                self._process_hid_report(raw)
+            return
+        if interface != DEVICE_IFACE:
+            return
         if not self.device_path:
             try:
                 piface = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, spath), PROPERTIES_IFACE)
@@ -632,21 +653,11 @@ class G9N9NBridge:
             if self.connected and bool(props.get("ServicesResolved", False)):
                 self._attach_gatt()
 
-    # ── HID Input Report IO (00002a4d) ──────────────────────────────────────
+    # ── HID Input Report (00002a4d via StartNotify) ─────────────────────────
 
-    def _on_hid_io(self, fd: int, condition: int) -> bool:
-        if condition & (GLib.IO_HUP | GLib.IO_ERR):
-            log_err("HID notify FD closed/errored")
-            if self.connected and not self.stopping:
-                self._schedule_attach_retry("hid_fd_hup")
-            return False
-        try:
-            data = os.read(fd, 64)
-        except OSError:
-            return True
+    def _process_hid_report(self, data: bytes) -> None:
         if not data:
-            return True
-
+            return
         new_codes = {b for b in data if b != 0}
         down_codes = new_codes - self.pressed_codes
         up_codes = self.pressed_codes - new_codes
@@ -656,7 +667,6 @@ class G9N9NBridge:
             self._handle_key_down(code)
         for code in sorted(up_codes):
             self._handle_key_up(code)
-        return True
 
     def _handle_key_down(self, code: int) -> None:
         key = HID_CODE_MAP.get(code)
