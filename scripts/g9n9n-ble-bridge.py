@@ -41,6 +41,7 @@ except Exception:
 BLUEZ_SERVICE = "org.bluez"
 OBJECT_MANAGER_IFACE = "org.freedesktop.DBus.ObjectManager"
 PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+ADAPTER_IFACE = "org.bluez.Adapter1"
 DEVICE_IFACE = "org.bluez.Device1"
 GATT_CHAR_IFACE = "org.bluez.GattCharacteristic1"
 
@@ -207,6 +208,10 @@ class G9N9NBridge:
         self.attach_retry_count = 0
         self.attached = False
         self.last_zombie_disconnect_mono = 0.0
+        self.consecutive_zombie_flushes = 0
+        self.last_adapter_reset_mono = 0.0
+        self.adapter_power_timer_id: int | None = None
+        self.adapter_power_restore_path: str | None = None
 
         # HID button state
         self.pressed_codes: set[int] = set()
@@ -225,6 +230,7 @@ class G9N9NBridge:
         self.voice_decoder = ImaAdpcmDecoder()
         self.voice_samples = array.array("h")
         self.voice_rx_frames = 0
+        self.voice_rx_frame_bytes = 0
         self.voice_sync_count = 0
         self.voice_sync_exact = 0
         self.voice_sync_resyncs = 0
@@ -392,14 +398,49 @@ class G9N9NBridge:
     def _schedule_attach_retry(self, err_msg: str) -> None:
         self._detach_gatt()
         self.attach_retry_count += 1
-        # If BlueZ reports Connected=True while ATT says "Not connected", the link is a
-        # stale half-open zombie (common on Intel 3165 after remote idle sleep). Flushing
-        # with Disconnect() resets BlueZ so the next remote keypress triggers a clean connect.
-        if "Not connected" in err_msg and self.attach_retry_count >= 2 and self.device_path:
+        # If BlueZ reports Connected=True while ATT says "Not connected" / "NoReply", the
+        # link is a stale half-open zombie (common on Intel 3165 after link-layer stalls).
+        # Flushing with Disconnect() resets BlueZ; if 2+ consecutive zombie loops occur,
+        # power-cycling the HCI adapter clears the wedged Intel 3165 controller state.
+        is_zombie = ("Not connected" in err_msg) or ("NoReply" in err_msg)
+        if is_zombie and self.attach_retry_count >= 2 and self.device_path:
             now_mono = time.monotonic()
             if (now_mono - self.last_zombie_disconnect_mono) > 10.0:
+                if (now_mono - self.last_zombie_disconnect_mono) <= 95.0:
+                    self.consecutive_zombie_flushes += 1
+                else:
+                    self.consecutive_zombie_flushes = 1
                 self.last_zombie_disconnect_mono = now_mono
-                log_err("Detected stale BlueZ Connected=True with dead ATT bearer; flushing via Disconnect()")
+
+                if self.consecutive_zombie_flushes >= 2 and (now_mono - self.last_adapter_reset_mono) > 90.0:
+                    adapter_path = os.path.dirname(self.device_path)
+                    if adapter_path.startswith("/org/bluez/hci"):
+                        self.last_adapter_reset_mono = now_mono
+                        self.consecutive_zombie_flushes = 0
+                        log_err(
+                            f"Repeated stale ATT zombie loop on {adapter_path}; "
+                            "power-cycling adapter for 1s to reset wedged HCI state"
+                        )
+                        try:
+                            aprops = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, adapter_path), PROPERTIES_IFACE)
+                            aprops.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(False))
+                            self._cancel_timer("adapter_power_timer_id")
+                            self.adapter_power_restore_path = adapter_path
+                            self.adapter_power_timer_id = GLib.timeout_add(
+                                1000, self._power_on_adapter_cb, adapter_path
+                            )
+                        except Exception as exc:
+                            log_err(f"Adapter power-off failed: {exc}")
+                        self.connected = False
+                        self.attach_retry_count = 0
+                        self._flush_state()
+                        emit({"type": "connection", "connected": False, "mac": self.device_mac, "reason": "hci_reset"})
+                        return
+
+                log_err(
+                    f"Detected stale BlueZ Connected=True with dead ATT bearer "
+                    f"(streak={self.consecutive_zombie_flushes}); flushing via Disconnect()"
+                )
                 try:
                     dev = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.device_path), DEVICE_IFACE)
                     dev.Disconnect(timeout=3)
@@ -417,6 +458,17 @@ class G9N9NBridge:
             log_err(f"GATT attach retry #{self.attach_retry_count} in {delay_ms}ms ({err_msg})")
         self._cancel_timer("attach_retry_timer_id")
         self.attach_retry_timer_id = GLib.timeout_add(delay_ms, self._retry_attach_cb)
+
+    def _power_on_adapter_cb(self, adapter_path: str) -> bool:
+        self.adapter_power_timer_id = None
+        self.adapter_power_restore_path = None
+        try:
+            aprops = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, adapter_path), PROPERTIES_IFACE)
+            aprops.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(True))
+            log_err(f"Powered {adapter_path} back on after zombie HCI reset")
+        except Exception as exc:
+            log_err(f"Adapter power-on failed: {exc}")
+        return False
 
     def _retry_attach_cb(self) -> bool:
         self.attach_retry_timer_id = None
@@ -484,9 +536,10 @@ class G9N9NBridge:
         self.io_watches.append(GLib.io_add_watch(self.rx_fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._on_rx_io))
         self.attached = True
         self.attach_retry_count = 0
+        self.consecutive_zombie_flushes = 0
 
-        # Query ATVV capabilities (v1.0, 8k+16k ADPCM)
-        self._write_tx([0x0A, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00])
+        # Query ATVV capabilities (v1.0, 8k+16k ADPCM, On-request+PTT+HTT interaction models)
+        self._write_tx([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03])
         self._flush_state()
         emit(
             {
@@ -688,6 +741,7 @@ class G9N9NBridge:
         self.voice_decoder.reset(0, 0)
         self.voice_samples = array.array("h")
         self.voice_rx_frames = 0
+        self.voice_rx_frame_bytes = 0
         self.voice_sync_count = 0
         self.voice_sync_exact = 0
         self.voice_sync_resyncs = 0
@@ -808,7 +862,7 @@ class G9N9NBridge:
             self.voice_extend_timer_id = None
             return False
         self._acquire_voice_ble_lock()  # refresh mtime
-        self._write_tx([0x0E])
+        self._write_tx([0x0E, 0x00])
         return True
 
     def _on_voice_max_timeout(self) -> bool:
@@ -992,6 +1046,7 @@ class G9N9NBridge:
                     self.voice_auto_reopens += 1
                     self.voice_decoder.reset(0, 0)
                     self.voice_rx_frames = 0
+                    self.voice_rx_frame_bytes = 0
                     self.voice_pending_syncs.clear()
                     # G9N9N fw 26.0 stalls DMA if MIC_OPEN is sent <120ms after AUDIO_STOP (remote-buddy #422)
                     log_err("Scheduling hands-free MIC_OPEN re-open in 150ms after button-release AUDIO_STOP")
@@ -1039,18 +1094,23 @@ class G9N9NBridge:
             self.voice_rx_frames += 1
             return True
 
-        pending = self.voice_pending_syncs.pop(self.voice_rx_frames, None)
-        if pending is not None:
-            spred, sidx = pending
-            if self.voice_decoder.pred == spred and self.voice_decoder.step_index == sidx:
-                self.voice_sync_exact += 1
-            else:
-                self.voice_sync_resyncs += 1
-                self.voice_decoder.reset(spred, sidx)
+        if self.voice_rx_frame_bytes == 0:
+            pending = self.voice_pending_syncs.pop(self.voice_rx_frames, None)
+            if pending is not None:
+                spred, sidx = pending
+                if self.voice_decoder.pred == spred and self.voice_decoder.step_index == sidx:
+                    self.voice_sync_exact += 1
+                else:
+                    self.voice_sync_resyncs += 1
+                    self.voice_decoder.reset(spred, sidx)
 
         decoded = self.voice_decoder.decode_bytes(data)
         self.voice_samples.extend(decoded)
-        self.voice_rx_frames += 1
+        frame_len = max(20, int(self.bytes_per_frame or 240))
+        self.voice_rx_frame_bytes += len(data)
+        while self.voice_rx_frame_bytes >= frame_len:
+            self.voice_rx_frame_bytes -= frame_len
+            self.voice_rx_frames += 1
         return True
 
     # ── Lifecycle ───────────────────────────────────────────────────────────
@@ -1059,6 +1119,10 @@ class G9N9NBridge:
         if self.stopping:
             return False
         self.stopping = True
+        restore_path = self.adapter_power_restore_path
+        self._cancel_timer("adapter_power_timer_id")
+        if restore_path:
+            self._power_on_adapter_cb(restore_path)
         self._cancel_voice_timers()
         if self.voice_state != "idle":
             self._write_tx([0x0D, 0x00])
