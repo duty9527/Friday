@@ -2252,18 +2252,25 @@ class WatchSession(BaseBleSession):
         except Exception:
             return False
 
-    def _is_peer_ble_lock_active(self) -> bool:
+    def _peer_ble_lock_reason(self) -> str:
         if not self.state_file:
-            return False
+            return ""
         plugins_root = os.path.dirname(os.path.dirname(os.path.abspath(self.state_file)))
-        netlea_lock = os.path.join(plugins_root, "netlea", "ble-active.lock")
-        if not os.path.exists(netlea_lock):
-            return False
-        try:
-            st = os.stat(netlea_lock)
-            return (time.time() - st.st_mtime) < 40.0
-        except OSError:
-            return False
+        checks = (
+            (os.path.join(plugins_root, "tv-remote", "ble-voice.lock"), 150.0, "遥控器语音收音中，蓝牙礼让"),
+            (os.path.join(plugins_root, "netlea", "ble-active.lock"), 40.0, "水草灯蓝牙通讯中，蓝牙礼让"),
+        )
+        now_ts = time.time()
+        for lock_path, max_age_sec, reason in checks:
+            if not os.path.exists(lock_path):
+                continue
+            try:
+                st = os.stat(lock_path)
+                if (now_ts - st.st_mtime) < max_age_sec:
+                    return reason
+            except OSError:
+                continue
+        return ""
 
     def _check_yield(self) -> tuple[bool, str]:
         if self._is_manual_lock_active():
@@ -2274,8 +2281,9 @@ class WatchSession(BaseBleSession):
                 return True, "等待手动监听或同步完成"
         if self._is_active_session_file(self.peer_session_file, 90.0, ("scanning", "connecting", "measuring")):
             return True, "体脂秤测量中，蓝牙礼让"
-        if self._is_peer_ble_lock_active():
-            return True, "水草灯蓝牙通讯中，蓝牙礼让"
+        peer_reason = self._peer_ble_lock_reason()
+        if peer_reason:
+            return True, peer_reason
         return False, ""
 
     def can_accept_candidate(self) -> bool:
@@ -3082,9 +3090,21 @@ class WatchSession(BaseBleSession):
             else:
                 self._after_status_synced(False)
 
+    def _on_yield_wakeup_signal(self) -> bool:
+        if not self.stopping and not self.finished:
+            self._on_tick()
+        return True
+
     def start(self) -> int:
         self.flush(force=True)
         install_signal_handlers(lambda: self.finish("stopped", "已停止后台自动唤醒监听"))
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self._on_yield_wakeup_signal)
+        except Exception:
+            try:
+                signal.signal(signal.SIGUSR1, lambda *_a: GLib.idle_add(lambda: (self._on_tick(), False)[1]))
+            except Exception:
+                pass
         self.install_receivers()
         self.tick_timer_id = GLib.timeout_add(1500, self._on_tick)
         self.begin_scan()

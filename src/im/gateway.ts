@@ -34,6 +34,7 @@ import { TelegramChannelAdapter } from './channels/telegram.js';
 import { WechatIlinkAdapter } from './channels/wechat-ilink.js';
 import { WechatWebhookAdapter } from './channels/wechat-webhook.js';
 import { XiaoaiChannelAdapter } from './channels/xiaoai.js';
+import { TvRemoteController } from '../tv-remote/controller.js';
 import {
   isInstantImCommand,
   parseImSlashCommand,
@@ -107,6 +108,7 @@ export class ImGateway {
   private readonly wechatWebhookAdapter: WechatWebhookAdapter;
   private readonly wechatIlinkAdapter: WechatIlinkAdapter;
   private readonly xiaoaiAdapter: XiaoaiChannelAdapter;
+  private readonly tvRemoteController: TvRemoteController;
 
   private trustedFileRequests = new WeakSet<ImInboundMessage>();
   private trustedMediaRequests = new WeakSet<ImInboundMessage>();
@@ -174,6 +176,13 @@ export class ImGateway {
       isRunning: () => this.started,
     });
     this.xiaoaiAdapter = new XiaoaiChannelAdapter(this.ctx);
+    this.tvRemoteController = new TvRemoteController({
+      homeDir: this.homeDir,
+      resolveGoogleCredentials: () => this.coordinator.modelHub.resolveGoogleApiCredentials(),
+      onVoicePhase: (phase, opts) => this.xiaoaiAdapter.notifyRemoteVoicePhase(phase, opts),
+      onVoiceUtterance: (input) => this.xiaoaiAdapter.ingestRemoteVoiceUtterance(input),
+      onVoiceNotice: (text, opts) => this.xiaoaiAdapter.speakRemoteVoiceNotice(text, opts),
+    });
   }
 
   private get homeDir(): string {
@@ -237,6 +246,7 @@ export class ImGateway {
     }, OUTBOUND_FALLBACK_POLL_MS);
     this.watchTimer.unref();
     this.syncPollers();
+    this.tvRemoteController.start();
     this.scheduleOutboundFlush();
   }
 
@@ -261,6 +271,7 @@ export class ImGateway {
     }
     this.tgTypingSessions.clear();
     this.wechatIlinkAdapter.close();
+    await this.tvRemoteController.close();
     await this.xiaoaiAdapter.close();
   }
 

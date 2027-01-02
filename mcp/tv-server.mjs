@@ -544,7 +544,7 @@ async function sendIrKey(cfg, keyName, deps) {
   };
 }
 
-async function tvHttpRequest(cfg, path, { method = 'GET', body, timeoutMs = AGENT_TIMEOUT_MS } = {}, deps = {}) {
+export async function tvHttpRequest(cfg, path, { method = 'GET', body, timeoutMs = AGENT_TIMEOUT_MS } = {}, deps = {}) {
   if (!cfg.tvHost) {
     throw new Error(`TV host not configured. Set tvHost & tvToken in ${cfg.configPath}`);
   }
@@ -969,7 +969,7 @@ export async function executeTvTool(name, rawArgs, deps = {}) {
       await sleepFn(deps.powerVerifyDelayMs ?? 1800);
       const after = await probeStatus(cfg, deps);
       const afterAwake = after.online && Boolean(after.data?.awake);
-      if (state === 'on' && after.online && !after.data?.helperReady && cfg.adbTarget) {
+      if ((state === 'on' || (state === 'toggle' && !isAwake)) && after.online && !after.data?.helperReady && cfg.adbTarget) {
         void maybeBootstrapHelper(cfg, after, deps);
       }
       return {

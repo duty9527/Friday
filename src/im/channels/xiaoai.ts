@@ -2362,6 +2362,141 @@ export class XiaoaiChannelAdapter implements ImChannelAdapter {
     return controller;
   }
 
+  private resolvePrimaryRemoteXiaoaiTarget(
+    preferredChannelId?: string,
+    preferredTargetId?: string,
+  ): { channel: ImChannelConfig; targetId: string; sshTarget?: XiaoaiSshTarget } | undefined {
+    const channels = this.ctx.coordinator.store
+      .listImChannels()
+      .filter(ch => ch.enabled && ch.platform === 'xiaoai');
+    const channel = preferredChannelId
+      ? channels.find(ch => ch.id === preferredChannelId)
+      : channels.find(ch => parseXiaoaiSshTargets(ch.apiBase).length > 0 && parseXiaoaiApiOptions(ch.apiBase).kws)
+        ?? channels.find(ch => parseXiaoaiSshTargets(ch.apiBase).length > 0)
+        ?? channels[0];
+    if (!channel) return undefined;
+    const sshTargets = parseXiaoaiSshTargets(channel.apiBase);
+    const preferred = preferredTargetId?.trim() || channel.defaultTarget?.trim();
+    const sshTarget = preferred
+      ? sshTargets.find(t => t.id === preferred || t.userHost === preferred) ?? sshTargets[0]
+      : sshTargets[0];
+    const targetId = sshTarget?.id ?? preferred ?? 'default';
+    return { channel, targetId, sshTarget };
+  }
+
+  private resolveRemoteOwnerSpeaker(): XiaoaiMatchedSpeaker | undefined {
+    try {
+      const status = this.getSpeakerManager().getStatus();
+      const owner = status.profiles.find(p => p.role === 'owner') ?? status.profiles[0];
+      if (!owner) return undefined;
+      return {
+        id: owner.id,
+        name: owner.name,
+        role: owner.role,
+        score: 1,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  async notifyRemoteVoicePhase(
+    phase: 'listening' | 'transcribing' | 'idle',
+    options?: { channelId?: string; targetId?: string },
+  ): Promise<void> {
+    if (this.ctx.isClosing()) return;
+    const resolved = this.resolvePrimaryRemoteXiaoaiTarget(options?.channelId, options?.targetId);
+    if (!resolved) return;
+    const { channel, targetId, sshTarget } = resolved;
+    if (phase === 'listening') {
+      bumpXiaoaiSpeechEpoch(channel.id, targetId);
+      if (this.readMusicPlaybackState()?.status === 'playing') {
+        void this.ctx.runVoiceFastpath({
+          text: '暂停音乐',
+          channelId: channel.id,
+          platform: channel.platform,
+          targetId,
+          senderId: targetId,
+          explicitWake: true,
+          allowedPlugins: ['music'],
+        }).catch(() => undefined);
+      }
+      this.notifyCs80Voice({ phase: 'listening', keyword: '遥控器语音', followUp: false });
+      if (sshTarget) {
+        await setXiaoaiSpeakerLed(sshTarget, 'listen', this.deps?.sshRunner).catch(() => {});
+      }
+      return;
+    }
+    if (phase === 'transcribing') {
+      this.notifyCs80Voice({ phase: 'transcribing', keyword: '遥控器语音' });
+      if (sshTarget) {
+        await setXiaoaiSpeakerLed(sshTarget, 'think', this.deps?.sshRunner).catch(() => {});
+      }
+      return;
+    }
+    this.notifyCs80Voice({ phase: 'idle' });
+    if (sshTarget) {
+      await setXiaoaiSpeakerLed(sshTarget, 'off', this.deps?.sshRunner).catch(() => {});
+    }
+  }
+
+  async ingestRemoteVoiceUtterance(input: {
+    text: string;
+    samples?: Float32Array;
+    sampleRate?: number;
+    channelId?: string;
+    targetId?: string;
+  }): Promise<{ ok: boolean; action: string; reason?: string }> {
+    if (this.ctx.isClosing()) return { ok: false, action: 'ignored', reason: 'closing' };
+    const text = input.text.trim();
+    if (!text) return { ok: false, action: 'ignored', reason: 'empty_text' };
+    const resolved = this.resolvePrimaryRemoteXiaoaiTarget(input.channelId, input.targetId);
+    if (!resolved) {
+      console.warn('[tv-remote] No enabled xiaoai channel found for remote voice utterance');
+      return { ok: false, action: 'ignored', reason: 'no_xiaoai_channel' };
+    }
+    const { channel, targetId, sshTarget } = resolved;
+    this.notifyCs80Voice({ phase: 'idle' });
+    try {
+      const latest = this.ctx.coordinator.store.getImChannel(channel.id);
+      if (latest.lastError !== undefined) {
+        latest.lastError = undefined;
+        latest.updatedAt = Date.now();
+        this.ctx.coordinator.store.saveImChannel(latest);
+      }
+    } catch {
+      // Channel may have been deleted concurrently
+    }
+    bumpXiaoaiSpeechEpoch(channel.id, targetId);
+    const ownerSpeaker = this.resolveRemoteOwnerSpeaker();
+    const res = await this.ctx.ingestMessage({
+      channelId: channel.id,
+      externalId: `${targetId}:tv-remote-${randomUUID()}`,
+      senderId: targetId,
+      senderName: targetId,
+      target: targetId,
+      text,
+      explicitWake: true,
+      ...(ownerSpeaker ? { speaker: ownerSpeaker } : {}),
+      ...(input.samples ? { samples: input.samples, sampleRate: input.sampleRate ?? 16_000 } : {}),
+    });
+    if (!res.ok && sshTarget) {
+      await setXiaoaiSpeakerLed(sshTarget, 'off', this.deps?.sshRunner).catch(() => {});
+    }
+    return res;
+  }
+
+  speakRemoteVoiceNotice(
+    text: string,
+    options?: { channelId?: string; targetId?: string },
+  ): boolean {
+    if (this.ctx.isClosing()) return false;
+    const resolved = this.resolvePrimaryRemoteXiaoaiTarget(options?.channelId, options?.targetId);
+    if (!resolved) return false;
+    this.enqueueNotice(resolved.channel.id, resolved.targetId, text);
+    return true;
+  }
+
   private hasPendingWorkerQuestion(msg: ChatMessage): boolean {
     if (!msg.taskIds?.length) return false;
     return msg.taskIds.some((taskId) => {

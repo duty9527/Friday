@@ -1,0 +1,823 @@
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import type { Readable } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveEnv, resolvePluginDataDir } from '../paths.js';
+import {
+  collectVoiceHotwords,
+  transcribeWithGemini,
+} from '../xiaoai/asr-engine.js';
+import { cleanXiaoaiAsrUtterance } from '../xiaoai/utterance-utils.js';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const DEFAULT_BRIDGE_SCRIPT = resolve(REPO_ROOT, 'scripts', 'g9n9n-ble-bridge.py');
+const DEFAULT_TV_SERVER_MODULE = resolve(REPO_ROOT, 'mcp', 'tv-server.mjs');
+
+const NAV_AND_MEDIA_KEYS = new Set([
+  'up',
+  'down',
+  'left',
+  'right',
+  'ok',
+  'back',
+  'home',
+  'play_pause',
+  'mute',
+]);
+
+const VOLUME_KEYS = new Set(['vol_up', 'vol_down']);
+
+const DEFAULT_MAX_NAV_QUEUE = 2;
+const DEFAULT_POWER_DEBOUNCE_MS = 1_500;
+const DEFAULT_SCREEN_OFF_DEBOUNCE_MS = 600;
+const DEFAULT_APP_LAUNCH_DEBOUNCE_MS = 500;
+const DEFAULT_MIN_VOICE_DURATION_MS = 200;
+const DEFAULT_MIN_VOICE_RMS = 0.0025;
+const DEFAULT_RESTART_BACKOFF_MS = [1_500, 3_000, 6_000, 12_000, 25_000];
+
+export interface TvRemoteBridgeEvent {
+  type: 'ready' | 'connection' | 'key' | 'voice_start' | 'voice_mode' | 'voice_end' | 'voice_cancel' | 'error';
+  ts?: number;
+  mac?: string;
+  name?: string;
+  connected?: boolean;
+  attached?: boolean;
+  battery?: number | null;
+  reason?: string;
+  key?: string;
+  action?: 'press' | 'repeat' | 'long_press';
+  code?: number;
+  mode?: 'pending' | 'hands_free' | 'ptt';
+  trigger?: string;
+  heldMs?: number;
+  sampleRate?: number;
+  channels?: number;
+  durationMs?: number;
+  frames?: number;
+  syncCount?: number;
+  syncExact?: number;
+  syncResyncs?: number;
+  pcmBase64?: string;
+  message?: string;
+}
+
+export interface TvRemoteConfig {
+  enabled?: boolean;
+  mac?: string;
+  channelId?: string;
+  targetId?: string;
+  youtubeApp?: string;
+  netflixApp?: string;
+  holdThresholdMs?: number;
+  maxHandsfreeMs?: number;
+}
+
+export type MappedRemoteAction =
+  | { kind: 'nav_key'; key: string; longPress: boolean }
+  | { kind: 'volume_step'; delta: number }
+  | { kind: 'launch_app'; app: string; sourceKey: string }
+  | { kind: 'toggle_screen_off' }
+  | { kind: 'toggle_power' }
+  | { kind: 'ignore' };
+
+export interface TvServerModuleLike {
+  loadTvMcpConfig(homeDir?: string): {
+    homeDir: string;
+    configPath: string;
+    tvHost: string;
+    tvToken: string;
+    agentPort: number;
+    irSshTarget: string;
+    adbTarget: string;
+    appAliases: Record<string, string[]>;
+  };
+  tvHttpRequest(
+    cfg: unknown,
+    path: string,
+    opts?: { method?: string; body?: unknown; timeoutMs?: number },
+    deps?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>;
+  executeTvTool(
+    name: string,
+    rawArgs?: Record<string, unknown>,
+    deps?: Record<string, unknown>,
+  ): Promise<{ isError?: boolean; content: Array<{ type: string; text?: string }> }>;
+}
+
+export interface TvRemoteStatusSnapshot {
+  enabled: boolean;
+  running: boolean;
+  mac: string;
+  name: string;
+  connected: boolean;
+  attached: boolean;
+  battery: number | null;
+  voiceState: 'idle' | 'listening' | 'transcribing';
+  lastKey?: { key: string; action: string; at: number };
+  lastVoice?: { text: string; mode: string; durationMs: number; at: number };
+  lastError?: string;
+}
+
+export interface TvRemoteControllerOptions {
+  homeDir: string;
+  bridgeScriptPath?: string;
+  tvServerModule?: TvServerModuleLike;
+  resolveGoogleCredentials: () => Promise<{ apiKey: string; baseUrl?: string } | undefined>;
+  onVoicePhase: (
+    phase: 'listening' | 'transcribing' | 'idle',
+    opts?: { channelId?: string; targetId?: string },
+  ) => Promise<void> | void;
+  onVoiceUtterance: (input: {
+    text: string;
+    samples?: Float32Array;
+    sampleRate?: number;
+    channelId?: string;
+    targetId?: string;
+  }) => Promise<{ ok: boolean; action: string; reason?: string }>;
+  onVoiceNotice?: (text: string, opts?: { channelId?: string; targetId?: string }) => boolean | void;
+  transcribeAudio?: (params: {
+    samples: Float32Array;
+    sampleRate: number;
+    apiKey: string;
+    baseUrl?: string;
+    hotwords: readonly string[];
+  }) => Promise<{ text: string; latencyMs: number }>;
+  spawnBridge?: (scriptPath: string, args: string[]) => ChildProcessByStdio<null, Readable, Readable>;
+  now?: () => number;
+  platform?: NodeJS.Platform;
+}
+
+/** Decode signed 16-bit little-endian mono PCM bytes into normalized [-1, 1] Float32Array. */
+export function pcm16LeToFloat32(buf: Buffer): Float32Array {
+  const sampleCount = Math.floor(buf.length / 2);
+  const out = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    out[i] = buf.readInt16LE(i * 2) / 32768;
+  }
+  return out;
+}
+
+/** Compute root-mean-square energy of normalized Float32 PCM samples. */
+export function computePcmRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i]!;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / samples.length);
+}
+
+/** Map a G9N9N remote key event to its configured TV action. */
+export function mapRemoteKeyAction(
+  key: string,
+  action: 'press' | 'repeat' | 'long_press' = 'press',
+  config: TvRemoteConfig = {},
+): MappedRemoteAction {
+  const k = key.trim().toLowerCase();
+  if (!k) return { kind: 'ignore' };
+  if (NAV_AND_MEDIA_KEYS.has(k)) {
+    return { kind: 'nav_key', key: k, longPress: k === 'ok' && action === 'long_press' };
+  }
+  if (VOLUME_KEYS.has(k)) {
+    return { kind: 'volume_step', delta: k === 'vol_up' ? 1 : -1 };
+  }
+  if (k === 'youtube') {
+    return { kind: 'launch_app', app: config.youtubeApp?.trim() || 'bilibili', sourceKey: 'youtube' };
+  }
+  if (k === 'netflix') {
+    return { kind: 'launch_app', app: config.netflixApp?.trim() || '影视仓', sourceKey: 'netflix' };
+  }
+  if (k === 'input') {
+    return { kind: 'toggle_screen_off' };
+  }
+  if (k === 'power') {
+    return { kind: 'toggle_power' };
+  }
+  return { kind: 'ignore' };
+}
+
+/**
+ * Supervises `scripts/g9n9n-ble-bridge.py`, dispatches physical TV keys with
+ * ultra-low latency (`waitChangeMs: 0`), handles custom function/power keys,
+ * and routes ATVV 16 kHz voice utterances directly into Friday's XiaoAI pipeline.
+ */
+export class TvRemoteController {
+  private readonly homeDir: string;
+  private readonly bridgeScriptPath: string;
+  private readonly now: () => number;
+  private readonly platform: NodeJS.Platform;
+
+  private tvModulePromise?: Promise<TvServerModuleLike>;
+  private child?: ChildProcessByStdio<null, Readable, Readable>;
+  private restartTimer?: ReturnType<typeof setTimeout>;
+  private restartAttempts = 0;
+  private started = false;
+  private closing = false;
+
+  // Bounded nav key queue so D-pad stops instantly on release without backlog overshoot
+  private navQueue: Array<{ key: string; longPress: boolean }> = [];
+  private navInFlight = false;
+
+  // Coalesced volume delta sender so rapid holds stay smooth
+  private pendingVolumeDelta = 0;
+  private volumeInFlight = false;
+
+  // Single-flight / debounced guards for state-toggling keys
+  private powerInFlight = false;
+  private lastPowerAt = 0;
+  private screenOffInFlight = false;
+  private lastScreenOffAt = 0;
+  private lastAppLaunchAt = 0;
+
+  // Serialized voice processing chain
+  private voiceChain: Promise<void> = Promise.resolve();
+  private inFlightOperations = new Set<Promise<unknown>>();
+
+  private snapshot: TvRemoteStatusSnapshot = {
+    enabled: false,
+    running: false,
+    mac: '',
+    name: '',
+    connected: false,
+    attached: false,
+    battery: null,
+    voiceState: 'idle',
+  };
+
+  constructor(private readonly options: TvRemoteControllerOptions) {
+    this.homeDir = options.homeDir;
+    this.bridgeScriptPath = options.bridgeScriptPath ?? DEFAULT_BRIDGE_SCRIPT;
+    this.now = options.now ?? (() => Date.now());
+    this.platform = options.platform ?? process.platform;
+    if (options.tvServerModule) {
+      this.tvModulePromise = Promise.resolve(options.tvServerModule);
+    }
+  }
+
+  private dataDir(): string {
+    return resolvePluginDataDir(this.homeDir, 'tv-remote');
+  }
+
+  private loadConfig(): TvRemoteConfig {
+    const cfgPath = join(this.dataDir(), 'config.json');
+    let disk: TvRemoteConfig = {};
+    if (existsSync(cfgPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(cfgPath, 'utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          disk = parsed as TvRemoteConfig;
+        }
+      } catch {
+        // Ignore malformed optional config file
+      }
+    }
+    const envMac = resolveEnv('FRIDAY_TV_REMOTE_MAC')?.trim();
+    const envChannel = resolveEnv('FRIDAY_TV_REMOTE_CHANNEL_ID')?.trim();
+    const envTarget = resolveEnv('FRIDAY_TV_REMOTE_TARGET_ID')?.trim();
+    return {
+      ...disk,
+      ...(envMac ? { mac: envMac } : {}),
+      ...(envChannel ? { channelId: envChannel } : {}),
+      ...(envTarget ? { targetId: envTarget } : {}),
+    };
+  }
+
+  shouldEnable(): boolean {
+    const envFlag = resolveEnv('FRIDAY_TV_REMOTE_ENABLED')?.trim().toLowerCase();
+    if (envFlag === '0' || envFlag === 'false' || envFlag === 'off') return false;
+    if (this.platform !== 'linux') return false;
+    const cfg = this.loadConfig();
+    if (cfg.enabled === false) return false;
+    if (envFlag === '1' || envFlag === 'true' || envFlag === 'on' || cfg.enabled === true) {
+      return existsSync(this.bridgeScriptPath);
+    }
+    // Auto-enable when running on a host with TV MCP configured and the bridge script present
+    const tvConfigPath = join(this.homeDir, 'mcp', 'tv', 'config.json');
+    return existsSync(tvConfigPath) && existsSync(this.bridgeScriptPath);
+  }
+
+  getStatus(): TvRemoteStatusSnapshot {
+    return { ...this.snapshot };
+  }
+
+  start(): boolean {
+    if (this.started || this.closing) return false;
+    if (!this.shouldEnable()) {
+      this.snapshot.enabled = false;
+      return false;
+    }
+    this.started = true;
+    this.snapshot.enabled = true;
+    this.spawnBridgeProcess();
+    return true;
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    this.started = false;
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = undefined;
+    }
+    const child = this.child;
+    this.child = undefined;
+    this.snapshot.running = false;
+    this.snapshot.connected = false;
+    this.snapshot.attached = false;
+    if (child && child.exitCode === null && !child.killed) {
+      await new Promise<void>((done) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(killTimer);
+          done();
+        };
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Process may have exited
+          }
+          finish();
+        }, 2_500);
+        killTimer.unref?.();
+        child.once('exit', finish);
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          finish();
+        }
+      });
+    }
+    if (this.inFlightOperations.size > 0) {
+      await Promise.allSettled([...this.inFlightOperations]);
+    }
+  }
+
+  private track<T>(promise: Promise<T>): Promise<T> {
+    this.inFlightOperations.add(promise);
+    void promise.finally(() => this.inFlightOperations.delete(promise));
+    return promise;
+  }
+
+  private loadTvModule(): Promise<TvServerModuleLike> {
+    if (!this.tvModulePromise) {
+      const modUrl = pathToFileURL(DEFAULT_TV_SERVER_MODULE).href;
+      this.tvModulePromise = import(modUrl) as Promise<TvServerModuleLike>;
+    }
+    return this.tvModulePromise;
+  }
+
+  private spawnBridgeProcess(): void {
+    if (this.closing || !this.started) return;
+    const cfg = this.loadConfig();
+    const dir = this.dataDir();
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    } catch {
+      // Ignore directory creation failure
+    }
+    const args = [
+      this.bridgeScriptPath,
+      '--voice-lock-file', join(dir, 'ble-voice.lock'),
+      '--laifen-state-file', join(resolvePluginDataDir(this.homeDir, 'laifen'), 'watch-state.json'),
+      '--state-file', join(dir, 'bridge-state.json'),
+    ];
+    if (cfg.mac?.trim()) {
+      args.push('--mac', cfg.mac.trim());
+    }
+    if (typeof cfg.holdThresholdMs === 'number' && Number.isFinite(cfg.holdThresholdMs)) {
+      args.push('--hold-threshold-ms', String(Math.round(cfg.holdThresholdMs)));
+    }
+    if (typeof cfg.maxHandsfreeMs === 'number' && Number.isFinite(cfg.maxHandsfreeMs)) {
+      args.push('--max-handsfree-ms', String(Math.round(cfg.maxHandsfreeMs)));
+    }
+
+    const child = this.options.spawnBridge
+      ? this.options.spawnBridge(this.bridgeScriptPath, args.slice(1))
+      : spawn('/usr/bin/python3', ['-u', ...args], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, PYTHONUNBUFFERED: '1' },
+        });
+    this.child = child;
+    this.snapshot.running = true;
+
+    const rl = createInterface({ input: child.stdout });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const event = JSON.parse(trimmed) as TvRemoteBridgeEvent;
+        this.handleBridgeEvent(event);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[tv-remote] invalid bridge JSON: ${msg}`);
+      }
+    });
+
+    const errRl = createInterface({ input: child.stderr });
+    errRl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (trimmed) {
+        console.log(trimmed);
+      }
+    });
+
+    child.once('error', (err) => {
+      this.snapshot.lastError = err.message;
+      console.warn(`[tv-remote] bridge spawn error: ${err.message}`);
+    });
+
+    child.once('exit', (code, signal) => {
+      rl.close();
+      errRl.close();
+      if (this.child === child) {
+        this.child = undefined;
+      }
+      this.snapshot.running = false;
+      this.snapshot.connected = false;
+      this.snapshot.attached = false;
+      if (this.closing || !this.started) return;
+      const delayMs = DEFAULT_RESTART_BACKOFF_MS[Math.min(this.restartAttempts, DEFAULT_RESTART_BACKOFF_MS.length - 1)]!;
+      this.restartAttempts += 1;
+      console.warn(`[tv-remote] bridge exited (code=${code}, signal=${signal}); restarting in ${delayMs}ms`);
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = undefined;
+        this.spawnBridgeProcess();
+      }, delayMs);
+      this.restartTimer.unref?.();
+    });
+  }
+
+  /** Exposed for deterministic unit testing as well as live bridge event routing. */
+  handleBridgeEvent(event: TvRemoteBridgeEvent): void {
+    if (this.closing || !event || typeof event !== 'object') return;
+    switch (event.type) {
+      case 'ready': {
+        this.restartAttempts = 0;
+        if (event.mac) this.snapshot.mac = event.mac;
+        if (event.name) this.snapshot.name = event.name;
+        this.snapshot.connected = Boolean(event.connected);
+        this.snapshot.attached = Boolean(event.attached);
+        if (event.battery !== undefined) this.snapshot.battery = event.battery;
+        this.writeControllerState();
+        console.log(
+          `[tv-remote] ready mac=${this.snapshot.mac || 'auto'} connected=${this.snapshot.connected} battery=${this.snapshot.battery ?? '--'}%`,
+        );
+        return;
+      }
+      case 'connection': {
+        if (event.mac) this.snapshot.mac = event.mac;
+        if (event.name) this.snapshot.name = event.name;
+        this.snapshot.connected = Boolean(event.connected);
+        this.snapshot.attached = Boolean(event.connected);
+        if (event.battery !== undefined) this.snapshot.battery = event.battery;
+        this.writeControllerState();
+        return;
+      }
+      case 'key': {
+        if (!event.key) return;
+        const action = event.action ?? 'press';
+        this.snapshot.lastKey = { key: event.key, action, at: this.now() };
+        this.dispatchKey(event.key, action);
+        return;
+      }
+      case 'voice_start': {
+        this.snapshot.voiceState = 'listening';
+        this.writeControllerState();
+        const cfg = this.loadConfig();
+        void this.track(
+          Promise.resolve(
+            this.options.onVoicePhase('listening', {
+              channelId: cfg.channelId,
+              targetId: cfg.targetId,
+            }),
+          ).catch((err) => {
+            console.warn(`[tv-remote] voice_start phase hook failed: ${err instanceof Error ? err.message : String(err)}`);
+          }),
+        );
+        return;
+      }
+      case 'voice_mode': {
+        console.log(`[tv-remote] voice mode=${event.mode} heldMs=${event.heldMs ?? 0}`);
+        return;
+      }
+      case 'voice_cancel': {
+        this.snapshot.voiceState = 'idle';
+        this.writeControllerState();
+        const cfg = this.loadConfig();
+        void this.track(
+          Promise.resolve(
+            this.options.onVoicePhase('idle', {
+              channelId: cfg.channelId,
+              targetId: cfg.targetId,
+            }),
+          ).catch(() => {}),
+        );
+        return;
+      }
+      case 'voice_end': {
+        this.enqueueVoiceUtterance(event);
+        return;
+      }
+      case 'error': {
+        this.snapshot.lastError = event.message ?? 'unknown bridge error';
+        this.writeControllerState();
+        console.warn(`[tv-remote] bridge error: ${this.snapshot.lastError}`);
+        return;
+      }
+    }
+  }
+
+  private dispatchKey(key: string, action: 'press' | 'repeat' | 'long_press'): void {
+    const cfg = this.loadConfig();
+    const mapped = mapRemoteKeyAction(key, action, cfg);
+    switch (mapped.kind) {
+      case 'nav_key': {
+        this.enqueueNavKey(mapped.key, mapped.longPress);
+        return;
+      }
+      case 'volume_step': {
+        this.enqueueVolumeDelta(mapped.delta);
+        return;
+      }
+      case 'launch_app': {
+        const now = this.now();
+        if (now - this.lastAppLaunchAt < DEFAULT_APP_LAUNCH_DEBOUNCE_MS) return;
+        this.lastAppLaunchAt = now;
+        void this.track(this.runLaunchApp(mapped.app, mapped.sourceKey));
+        return;
+      }
+      case 'toggle_screen_off': {
+        const now = this.now();
+        if (this.screenOffInFlight || now - this.lastScreenOffAt < DEFAULT_SCREEN_OFF_DEBOUNCE_MS) return;
+        this.lastScreenOffAt = now;
+        void this.track(this.runToggleScreenOff());
+        return;
+      }
+      case 'toggle_power': {
+        const now = this.now();
+        if (this.powerInFlight || now - this.lastPowerAt < DEFAULT_POWER_DEBOUNCE_MS) return;
+        this.lastPowerAt = now;
+        void this.track(this.runTogglePower());
+        return;
+      }
+      case 'ignore':
+        return;
+    }
+  }
+
+  private enqueueNavKey(key: string, longPress: boolean): void {
+    // Drop oldest queued directional repeat if queue exceeds cap so release stops immediately
+    if (this.navQueue.length >= DEFAULT_MAX_NAV_QUEUE && ['up', 'down', 'left', 'right'].includes(key)) {
+      this.navQueue.shift();
+    }
+    this.navQueue.push({ key, longPress });
+    if (!this.navInFlight) {
+      void this.track(this.drainNavQueue());
+    }
+  }
+
+  private async drainNavQueue(): Promise<void> {
+    this.navInFlight = true;
+    try {
+      while (!this.closing && this.navQueue.length > 0) {
+        const next = this.navQueue.shift()!;
+        try {
+          const tvMod = await this.loadTvModule();
+          const tvCfg = tvMod.loadTvMcpConfig(this.homeDir);
+          await tvMod.tvHttpRequest(tvCfg, '/act', {
+            method: 'POST',
+            body: {
+              action: 'key',
+              key: next.key,
+              count: 1,
+              ...(next.longPress ? { longPress: true, durationMs: 800 } : {}),
+              waitChangeMs: 0,
+            },
+            timeoutMs: 2_500,
+          });
+        } catch (err) {
+          this.snapshot.lastError = err instanceof Error ? err.message : String(err);
+          console.warn(`[tv-remote] nav key "${next.key}" failed: ${this.snapshot.lastError}`);
+          // Clear backlog when TV is asleep/unreachable
+          this.navQueue.length = 0;
+        }
+      }
+    } finally {
+      this.navInFlight = false;
+    }
+  }
+
+  private enqueueVolumeDelta(delta: number): void {
+    this.pendingVolumeDelta = Math.max(-15, Math.min(15, this.pendingVolumeDelta + delta));
+    if (!this.volumeInFlight) {
+      void this.track(this.drainVolumeDelta());
+    }
+  }
+
+  private async drainVolumeDelta(): Promise<void> {
+    this.volumeInFlight = true;
+    try {
+      while (!this.closing && this.pendingVolumeDelta !== 0) {
+        const delta = this.pendingVolumeDelta;
+        this.pendingVolumeDelta = 0;
+        try {
+          const tvMod = await this.loadTvModule();
+          const tvCfg = tvMod.loadTvMcpConfig(this.homeDir);
+          await tvMod.tvHttpRequest(tvCfg, '/act', {
+            method: 'POST',
+            body: {
+              action: 'set_volume',
+              delta,
+              showUi: true,
+            },
+            timeoutMs: 2_500,
+          });
+        } catch (err) {
+          this.snapshot.lastError = err instanceof Error ? err.message : String(err);
+          console.warn(`[tv-remote] volume delta ${delta} failed: ${this.snapshot.lastError}`);
+          this.pendingVolumeDelta = 0;
+        }
+      }
+    } finally {
+      this.volumeInFlight = false;
+    }
+  }
+
+  private async runLaunchApp(app: string, sourceKey: string): Promise<void> {
+    try {
+      const tvMod = await this.loadTvModule();
+      const res = await tvMod.executeTvTool('open_app', {
+        app,
+        waitForegroundMs: 0,
+        settleMs: 0,
+      }, { homeDir: this.homeDir });
+      if (res.isError) {
+        console.warn(`[tv-remote] shortcut ${sourceKey}->${app} error: ${res.content[0]?.text ?? 'unknown'}`);
+      } else {
+        console.log(`[tv-remote] shortcut ${sourceKey} -> open_app(${app}) ok`);
+      }
+    } catch (err) {
+      this.snapshot.lastError = err instanceof Error ? err.message : String(err);
+      console.warn(`[tv-remote] shortcut ${sourceKey}->${app} failed: ${this.snapshot.lastError}`);
+    }
+  }
+
+  private async runToggleScreenOff(): Promise<void> {
+    this.screenOffInFlight = true;
+    try {
+      const tvMod = await this.loadTvModule();
+      const tvCfg = tvMod.loadTvMcpConfig(this.homeDir);
+      const disp = await tvMod.tvHttpRequest(tvCfg, '/display', { method: 'GET', timeoutMs: 2_500 });
+      const currentlyOff = Boolean(disp?.screenOff);
+      const targetScreenOff = !currentlyOff;
+      await tvMod.executeTvTool('display', { screenOff: targetScreenOff }, { homeDir: this.homeDir });
+      console.log(`[tv-remote] input -> screenOff=${targetScreenOff}`);
+    } catch (err) {
+      this.snapshot.lastError = err instanceof Error ? err.message : String(err);
+      console.warn(`[tv-remote] input screenOff toggle failed: ${this.snapshot.lastError}`);
+    } finally {
+      this.screenOffInFlight = false;
+    }
+  }
+
+  private async runTogglePower(): Promise<void> {
+    this.powerInFlight = true;
+    try {
+      const tvMod = await this.loadTvModule();
+      const res = await tvMod.executeTvTool('power', { state: 'toggle' }, { homeDir: this.homeDir });
+      console.log(`[tv-remote] power toggle -> ${res.content[0]?.text?.replace(/\s+/g, ' ').slice(0, 180) ?? 'ok'}`);
+    } catch (err) {
+      this.snapshot.lastError = err instanceof Error ? err.message : String(err);
+      console.warn(`[tv-remote] power toggle failed: ${this.snapshot.lastError}`);
+    } finally {
+      this.powerInFlight = false;
+    }
+  }
+
+  private enqueueVoiceUtterance(event: TvRemoteBridgeEvent): void {
+    this.voiceChain = this.voiceChain
+      .then(() => this.processVoiceUtterance(event))
+      .catch((err) => {
+        console.warn(`[tv-remote] voice pipeline error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    void this.track(this.voiceChain);
+  }
+
+  private async processVoiceUtterance(event: TvRemoteBridgeEvent): Promise<void> {
+    const cfg = this.loadConfig();
+    const targetOpts = { channelId: cfg.channelId, targetId: cfg.targetId };
+    const sampleRate = typeof event.sampleRate === 'number' && event.sampleRate >= 8_000 ? event.sampleRate : 16_000;
+    const rawB64 = event.pcmBase64 ?? '';
+    if (!rawB64) {
+      this.snapshot.voiceState = 'idle';
+      this.writeControllerState();
+      await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
+      return;
+    }
+
+    const pcmBuf = Buffer.from(rawB64, 'base64');
+    const samples = pcm16LeToFloat32(pcmBuf);
+    const durationMs = Math.round((samples.length * 1000) / sampleRate);
+    const rms = computePcmRms(samples);
+
+    if (durationMs < DEFAULT_MIN_VOICE_DURATION_MS || rms < DEFAULT_MIN_VOICE_RMS) {
+      console.log(`[tv-remote] ignored silent/short utterance dur=${durationMs}ms rms=${rms.toFixed(5)}`);
+      this.snapshot.voiceState = 'idle';
+      this.writeControllerState();
+      await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
+      return;
+    }
+
+    this.snapshot.voiceState = 'transcribing';
+    this.writeControllerState();
+    await Promise.resolve(this.options.onVoicePhase('transcribing', targetOpts)).catch(() => {});
+
+    let rawText = '';
+    try {
+      const creds = await this.options.resolveGoogleCredentials();
+      if (!creds?.apiKey) {
+        throw new Error('Google Gemini API credentials are not configured');
+      }
+      const hotwords = collectVoiceHotwords(this.homeDir);
+      const transcribeFn = this.options.transcribeAudio
+        ?? ((p: { samples: Float32Array; sampleRate: number; apiKey: string; baseUrl?: string; hotwords: readonly string[] }) =>
+          transcribeWithGemini({
+            samples: p.samples,
+            sampleRate: p.sampleRate,
+            apiKey: p.apiKey,
+            baseUrl: p.baseUrl,
+            hotwords: p.hotwords,
+          }));
+      const asr = await transcribeFn({
+        samples,
+        sampleRate,
+        apiKey: creds.apiKey,
+        baseUrl: creds.baseUrl,
+        hotwords,
+      });
+      rawText = asr.text.trim();
+      console.log(
+        `[tv-remote] ASR mode=${event.mode ?? 'ptt'} dur=${durationMs}ms rms=${rms.toFixed(4)} `
+        + `frames=${event.frames ?? 0} sync=${event.syncCount ?? 0} `
+        + `(exact=${event.syncExact ?? 0} resync=${event.syncResyncs ?? 0}) `
+        + `asrMs=${asr.latencyMs} text=${JSON.stringify(rawText)}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.snapshot.lastError = msg;
+      this.snapshot.voiceState = 'idle';
+      this.writeControllerState();
+      console.warn(`[tv-remote] ASR failed: ${msg}`);
+      await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
+      this.options.onVoiceNotice?.('刚刚没听清，语音识别开小差了，再试一次吧。', targetOpts);
+      return;
+    }
+
+    const cleaned = cleanXiaoaiAsrUtterance(rawText).trim() || rawText;
+    if (!cleaned) {
+      this.snapshot.voiceState = 'idle';
+      this.writeControllerState();
+      await Promise.resolve(this.options.onVoicePhase('idle', targetOpts)).catch(() => {});
+      return;
+    }
+
+    this.snapshot.lastVoice = {
+      text: cleaned,
+      mode: event.mode ?? 'ptt',
+      durationMs,
+      at: this.now(),
+    };
+    this.snapshot.voiceState = 'idle';
+    this.writeControllerState();
+
+    const res = await this.options.onVoiceUtterance({
+      text: cleaned,
+      samples,
+      sampleRate,
+      channelId: cfg.channelId,
+      targetId: cfg.targetId,
+    });
+    if (!res.ok) {
+      console.warn(`[tv-remote] utterance ingest rejected: action=${res.action} reason=${res.reason ?? 'unknown'}`);
+    }
+  }
+
+  private writeControllerState(): void {
+    try {
+      const dir = this.dataDir();
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, 'controller-state.json'), JSON.stringify({
+        ...this.snapshot,
+        updatedAt: this.now(),
+      }, null, 2), { mode: 0o600 });
+    } catch {
+      // Best-effort diagnostics snapshot
+    }
+  }
+}
