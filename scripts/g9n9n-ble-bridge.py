@@ -32,6 +32,10 @@ from typing import Any
 import dbus
 import dbus.mainloop.glib
 from gi.repository import GLib
+try:
+    from gi.repository import GLibUnix  # type: ignore[attr-defined]
+except Exception:
+    GLibUnix = None
 
 
 BLUEZ_SERVICE = "org.bluez"
@@ -202,6 +206,7 @@ class G9N9NBridge:
         self.attach_retry_timer_id: int | None = None
         self.attach_retry_count = 0
         self.attached = False
+        self.last_zombie_disconnect_mono = 0.0
 
         # HID button state
         self.pressed_codes: set[int] = set()
@@ -385,13 +390,29 @@ class G9N9NBridge:
     def _schedule_attach_retry(self, err_msg: str) -> None:
         self._detach_gatt()
         self.attach_retry_count += 1
-        delays = (200, 450, 1000, 2000, 3500, 5000)
-        if self.attach_retry_count > len(delays):
-            log_err(f"GATT attach exhausted retries: {err_msg}")
-            emit({"type": "error", "message": f"GATT attach failed: {err_msg}"})
-            return
-        delay_ms = delays[self.attach_retry_count - 1]
-        log_err(f"GATT attach retry #{self.attach_retry_count} in {delay_ms}ms ({err_msg})")
+        # If BlueZ reports Connected=True while ATT says "Not connected", the link is a
+        # stale half-open zombie (common on Intel 3165 after remote idle sleep). Flushing
+        # with Disconnect() resets BlueZ so the next remote keypress triggers a clean connect.
+        if "Not connected" in err_msg and self.attach_retry_count >= 2 and self.device_path:
+            now_mono = time.monotonic()
+            if (now_mono - self.last_zombie_disconnect_mono) > 10.0:
+                self.last_zombie_disconnect_mono = now_mono
+                log_err("Detected stale BlueZ Connected=True with dead ATT bearer; flushing via Disconnect()")
+                try:
+                    dev = dbus.Interface(self.bus.get_object(BLUEZ_SERVICE, self.device_path), DEVICE_IFACE)
+                    dev.Disconnect(timeout=3)
+                except Exception as exc:
+                    log_err(f"Zombie Disconnect() note: {exc}")
+                self.connected = False
+                self.attach_retry_count = 0
+                self._flush_state()
+                emit({"type": "connection", "connected": False, "mac": self.device_mac, "reason": "stale_att_flushed"})
+                return
+
+        delays = (250, 600, 1500, 3000, 5000, 10000)
+        delay_ms = delays[min(self.attach_retry_count - 1, len(delays) - 1)]
+        if self.attach_retry_count <= 4 or self.attach_retry_count % 6 == 0:
+            log_err(f"GATT attach retry #{self.attach_retry_count} in {delay_ms}ms ({err_msg})")
         self._cancel_timer("attach_retry_timer_id")
         self.attach_retry_timer_id = GLib.timeout_add(delay_ms, self._retry_attach_cb)
 
@@ -1031,7 +1052,10 @@ class G9N9NBridge:
     def run(self) -> int:
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
-                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
+                if GLibUnix is not None and hasattr(GLibUnix, "signal_add"):
+                    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
+                else:
+                    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.stop)
             except Exception:
                 signal.signal(sig, lambda *_a: GLib.idle_add(self.stop))
 
