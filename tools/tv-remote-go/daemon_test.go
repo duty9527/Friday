@@ -26,7 +26,7 @@ func TestNavKeyQueueNeverDropsManualAndCoalescesBursts(t *testing.T) {
 	}
 	var got []string
 	for {
-		k, cnt, lp, ok := q.PopBatch()
+		k, _, cnt, lp, ok := q.PopBatch()
 		if !ok {
 			break
 		}
@@ -46,15 +46,15 @@ func TestNavKeyQueueNeverDropsManualAndCoalescesBursts(t *testing.T) {
 		q.Enqueue("vol_up", "press", false)
 	}
 
-	k, cnt, _, _ := q.PopBatch()
+	k, _, cnt, _, _ := q.PopBatch()
 	if k != "left" || cnt != 4 {
 		t.Fatalf("got (%s, %d), want (left, 4)", k, cnt)
 	}
-	k, cnt, _, _ = q.PopBatch()
+	k, _, cnt, _, _ = q.PopBatch()
 	if k != "ok" || cnt != 1 {
 		t.Fatalf("got (%s, %d), want (ok, 1)", k, cnt)
 	}
-	k, cnt, _, _ = q.PopBatch()
+	k, _, cnt, _, _ = q.PopBatch()
 	if k != "vol_up" || cnt != 3 {
 		t.Fatalf("got (%s, %d), want (vol_up, 3)", k, cnt)
 	}
@@ -72,11 +72,11 @@ func TestNavKeyQueueNeverDropsManualAndCoalescesBursts(t *testing.T) {
 	if !q.Enqueue("ok", "press", false) {
 		t.Fatal("manual ok after repeat dropped")
 	}
-	k, cnt, _, _ = q.PopBatch()
+	k, _, cnt, _, _ = q.PopBatch()
 	if k != "down" || cnt != 2 {
 		t.Fatalf("got (%s, %d), want (down, 2)", k, cnt)
 	}
-	k, cnt, _, _ = q.PopBatch()
+	k, _, cnt, _, _ = q.PopBatch()
 	if k != "ok" || cnt != 1 {
 		t.Fatalf("got (%s, %d), want (ok, 1)", k, cnt)
 	}
@@ -157,16 +157,25 @@ func TestKeyStateMachineOK450msAndRunawayRepeatHardCap(t *testing.T) {
 func TestGATTMissedReleaseRecoveryForSameKey(t *testing.T) {
 	var mu sync.Mutex
 	var events []string
+	var recovered []string
 	sm := NewKeyStateMachine(KeyCallbacks{
 		OnKey: func(key, action string) {
 			mu.Lock()
 			events = append(events, key+":"+action)
 			mu.Unlock()
 		},
+		OnRecoveredRelease: func(key string, _ time.Duration) {
+			mu.Lock()
+			recovered = append(recovered, key)
+			mu.Unlock()
+		},
 	}, 450, 380, 115, 25)
 	defer sm.Reset()
 
 	sm.ProcessGATTHIDReport([]byte{0x0B}) // back down
+	if !sm.HasPressedKeys() {
+		t.Fatal("expected HasPressedKeys() == true while back is pressed")
+	}
 	time.Sleep(170 * time.Millisecond)
 	sm.ProcessGATTHIDReport([]byte{0x0B}) // back down again after dropped [0x00]
 	sm.ProcessGATTHIDReport([]byte{0x00})
@@ -177,10 +186,17 @@ func TestGATTMissedReleaseRecoveryForSameKey(t *testing.T) {
 	sm.ProcessGATTHIDReport([]byte{0x04}) // down pressed again after dropped [0x00]
 	sm.ProcessGATTHIDReport([]byte{0x00})
 
+	if sm.HasPressedKeys() {
+		t.Fatal("expected HasPressedKeys() == false after release")
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(events, ",") != "back:press,back:press,down:press,down:press" {
 		t.Fatalf("got %v, want [back:press back:press down:press down:press]", events)
+	}
+	if strings.Join(recovered, ",") != "back,down" {
+		t.Fatalf("recovered=%v, want [back down]", recovered)
 	}
 }
 
@@ -289,13 +305,13 @@ func TestTVFastClientKeepAliveNativeVolumeAndFallbacks(t *testing.T) {
 
 	var sawVol, sawMenu, sawMute, sawLaunch bool
 	for _, b := range bodies {
-		if b["action"] == "key" && b["key"] == "vol_up" && b["fast"] == true {
+		if b["action"] == "key" && b["key"] == "vol_up" && b["fast"] == true && b["durationMs"] == float64(45) {
 			sawVol = true
 		}
-		if b["action"] == "key" && b["key"] == "menu" && b["fast"] == true {
+		if b["action"] == "key" && b["key"] == "menu" && b["fast"] == true && b["durationMs"] == float64(45) {
 			sawMenu = true
 		}
-		if b["action"] == "key" && b["key"] == "mute" && b["fast"] == true {
+		if b["action"] == "key" && b["key"] == "mute" && b["fast"] == true && b["durationMs"] == float64(45) {
 			sawMute = true
 		}
 		if b["action"] == "launch_app" && b["package"] == "com.bili.tv.bili_tv_app" {

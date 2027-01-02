@@ -196,7 +196,12 @@ type StandaloneDaemon struct {
 	sampleRate        int
 	bytesPerFrame     int
 	lecupVoiceApplied bool
+	bleProfile        string
 	lastAutoConnect   time.Time
+	autoConnectTimer  *time.Timer
+	idleProfileTimer  *time.Timer
+	lastHIDDownAt     time.Time
+	lastHIDDownKey    string
 
 	txPath   dbus.ObjectPath
 	rxPath   dbus.ObjectPath
@@ -369,6 +374,9 @@ func NewStandaloneDaemon(opts DaemonOptions) *StandaloneDaemon {
 			OnRunawayAbort: func(key string, ticks int) {
 				log.Printf("Safety cap stopped runaway repeat on key=%s after %d ticks", key, ticks)
 			},
+			OnRecoveredRelease: func(key string, held time.Duration) {
+				log.Printf("HID recovered missed release for key=%s (held=%dms)", key, held.Milliseconds())
+			},
 		},
 		opts.OKLongPressMs,
 		opts.RepeatDelayMs,
@@ -446,6 +454,7 @@ func (d *StandaloneDaemon) flushState() {
 		"lastVoiceAt": lastVoice,
 		"lastTvRttMs": d.tvClient.LastRTTMs(),
 		"hidPackets":  d.hidPackets.Load(),
+		"bleProfile":  d.bleProfile,
 		"updatedAt":   time.Now().UnixMilli(),
 	}
 	d.mu.Unlock()
@@ -611,6 +620,10 @@ func (d *StandaloneDaemon) setBLEConnProfile(mode string) bool {
 	mac := d.deviceMAC
 	conn := d.connected
 	devID := d.adapterDevIDLocked()
+	if mode == "voice" && d.idleProfileTimer != nil {
+		d.idleProfileTimer.Stop()
+		d.idleProfileTimer = nil
+	}
 	d.mu.Unlock()
 	if mac == "" || !conn {
 		return false
@@ -620,13 +633,99 @@ func (d *StandaloneDaemon) setBLEConnProfile(mode string) bool {
 		log.Printf("BLE LE connection profile %s skipped: %v", mode, err)
 		return false
 	}
-	if mode == "voice" {
-		d.mu.Lock()
-		d.lecupVoiceApplied = true
-		d.mu.Unlock()
-	}
+	d.mu.Lock()
+	d.lecupVoiceApplied = (mode == "voice")
+	d.bleProfile = mode
+	d.mu.Unlock()
 	log.Printf("BLE LE connection profile -> %s (%s via %s)", mode, mac, via)
 	return true
+}
+
+// scheduleIdleProfileRelax transitions the link to G9N9N's native resilient idle profile
+// (20ms / Latency=10 / 10s supervision timeout) once the remote has been completely quiet
+// (no active voice, no keys held, >=3s since last keypress). Slave latency never delays
+// peripheral-initiated HID keypress notifications (still <=20ms), while preventing idle
+// Connection Timeout drops and reducing battery drain ~29x.
+func (d *StandaloneDaemon) scheduleIdleProfileRelax(delay time.Duration) {
+	d.mu.Lock()
+	if d.stopping || !d.connected {
+		d.mu.Unlock()
+		return
+	}
+	if d.idleProfileTimer != nil {
+		d.idleProfileTimer.Stop()
+	}
+	gen := d.attachGen
+	d.idleProfileTimer = time.AfterFunc(delay, func() {
+		d.tryRelaxToIdleProfile(gen)
+	})
+	d.mu.Unlock()
+}
+
+func (d *StandaloneDaemon) tryRelaxToIdleProfile(gen uint64) {
+	d.mu.Lock()
+	if d.stopping || !d.connected || d.attachGen != gen {
+		d.mu.Unlock()
+		return
+	}
+	if d.voiceState != "idle" {
+		d.mu.Unlock()
+		return
+	}
+	if d.bleProfile == "idle" {
+		d.idleProfileTimer = nil
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Unlock()
+
+	// Never send HCI_LE_Connection_Update while the user is actively pressing keys
+	lastKeyMs := d.keys.LastKeyAtMs()
+	if d.keys.HasPressedKeys() || (lastKeyMs > 0 && time.Since(time.UnixMilli(lastKeyMs)) < 3*time.Second) {
+		d.scheduleIdleProfileRelax(3 * time.Second)
+		return
+	}
+	if d.setBLEConnProfile("idle") {
+		d.flushState()
+	}
+}
+
+func (d *StandaloneDaemon) onGATTHIDReport(data []byte) {
+	pktNum := d.hidPackets.Add(1)
+	if len(data) > 0 {
+		var names []string
+		for _, b := range data {
+			if b == 0 {
+				continue
+			}
+			if name, ok := hidCodeMap[b]; ok {
+				names = append(names, name)
+			} else {
+				names = append(names, fmt.Sprintf("0x%02x", b))
+			}
+		}
+		now := time.Now()
+		if len(names) > 0 {
+			label := strings.Join(names, "+")
+			d.mu.Lock()
+			d.lastHIDDownAt = now
+			d.lastHIDDownKey = label
+			d.mu.Unlock()
+			log.Printf("HID #%d raw=%x (%s down)", pktNum, data, label)
+		} else {
+			d.mu.Lock()
+			prevKey := d.lastHIDDownKey
+			prevAt := d.lastHIDDownAt
+			d.lastHIDDownKey = ""
+			d.mu.Unlock()
+			if prevKey != "" && !prevAt.IsZero() {
+				log.Printf("HID #%d raw=%x (%s up held=%dms)", pktNum, data, prevKey, now.Sub(prevAt).Milliseconds())
+			} else {
+				log.Printf("HID #%d raw=%x (up)", pktNum, data)
+			}
+		}
+	}
+	d.keys.ProcessGATTHIDReport(data)
 }
 
 func (d *StandaloneDaemon) signalLaifenWatcher() {
@@ -791,10 +890,15 @@ func (d *StandaloneDaemon) detachGATT(reason string) {
 		d.evdevFallbackTimer.Stop()
 		d.evdevFallbackTimer = nil
 	}
+	if d.idleProfileTimer != nil {
+		d.idleProfileTimer.Stop()
+		d.idleProfileTimer = nil
+	}
 	if d.evdevFD < 0 {
 		d.keys.Reset()
 	}
 	d.lecupVoiceApplied = false
+	d.bleProfile = ""
 	hw, cw, rw := d.hidWatcher, d.ctlWatcher, d.rxWatcher
 	d.hidWatcher, d.ctlWatcher, d.rxWatcher = nil, nil, nil
 	d.attached = false
@@ -938,10 +1042,7 @@ func (d *StandaloneDaemon) attachGATT() {
 
 	var hidW *fdWatcher
 	if hidFD >= 0 {
-		hidW, err = startFDWatcher(hidFD, 64, func(data []byte) {
-			d.hidPackets.Add(1)
-			d.keys.ProcessGATTHIDReport(data)
-		}, func() {
+		hidW, err = startFDWatcher(hidFD, 64, d.onGATTHIDReport, func() {
 			log.Printf("HID notify FD closed/errored")
 			go d.onGATTFDHup(gen, "hid_fd_hup")
 		})
@@ -1004,8 +1105,9 @@ func (d *StandaloneDaemon) attachGATT() {
 
 	// Query ATVV capabilities (v1.0, 8k+16k ADPCM, On-request model=0x00)
 	d.writeTX([]byte{0x0A, 0x01, 0x00, 0x00, 0x03, 0x00})
-	// Apply 7.5ms / Latency=0 / 8000ms supervision timeout once per BLE connection
-	d.setBLEConnProfile("voice")
+	// Once initial discovery/keypresses settle, relax to G9N9N's resilient idle profile
+	// (20ms / Latency=10 / 10s supervision timeout); voice upgrades on-demand to 7.5ms/Latency=0.
+	d.scheduleIdleProfileRelax(3 * time.Second)
 	d.flushState()
 	log.Printf("Attached to %s (%s) input=%s", mac, name, inputSrc)
 }
@@ -1043,9 +1145,7 @@ func (d *StandaloneDaemon) onEvdevFallbackTimeout() {
 		log.Printf("GATT HID fallback attach failed: %v", err)
 		return
 	}
-	hidW, err := startFDWatcher(hidFD, 64, func(data []byte) {
-		d.keys.ProcessGATTHIDReport(data)
-	}, func() {
+	hidW, err := startFDWatcher(hidFD, 64, d.onGATTHIDReport, func() {
 		go d.onGATTFDHup(gen, "hid_fd_hup")
 	})
 	if err != nil {
@@ -1290,6 +1390,10 @@ func (d *StandaloneDaemon) onDevicePropertiesChanged(path dbus.ObjectPath, chang
 		if nowConn {
 			d.connected = true
 			d.attachRetry = 0
+			if d.autoConnectTimer != nil {
+				d.autoConnectTimer.Stop()
+				d.autoConnectTimer = nil
+			}
 			d.mu.Unlock()
 			d.acquireActiveBLELock(true)
 			d.tryAttachEvdev()
@@ -1314,18 +1418,26 @@ func (d *StandaloneDaemon) onDevicePropertiesChanged(path dbus.ObjectPath, chang
 		}
 	}
 
-	// Self-healing auto-connect: if remote is advertising (RSSI updated) while BlueZ shows
-	// Connected=false (e.g. after a manual disconnect cleared kernel LE auto-connect), connect!
+	// Delayed self-healing auto-connect: wait 1.5s so Linux kernel's own passive LE
+	// auto-connect completes first without colliding (avoids le-connection-abort-by-local).
+	// Only call Device1.Connect() if BlueZ is still disconnected after 1.5s.
 	if _, hasRSSI := changed["RSSI"]; hasRSSI {
 		d.mu.Lock()
-		shouldConnect := !d.stopping && !d.connected && time.Since(d.lastAutoConnect) >= 5*time.Second
-		if shouldConnect {
-			d.lastAutoConnect = time.Now()
+		if !d.stopping && !d.connected && d.autoConnectTimer == nil && time.Since(d.lastAutoConnect) >= 6*time.Second {
+			d.autoConnectTimer = time.AfterFunc(1500*time.Millisecond, func() {
+				d.mu.Lock()
+				d.autoConnectTimer = nil
+				stillNeed := !d.stopping && !d.connected && time.Since(d.lastAutoConnect) >= 6*time.Second
+				if stillNeed {
+					d.lastAutoConnect = time.Now()
+				}
+				d.mu.Unlock()
+				if stillNeed {
+					d.tryAutoConnect(path)
+				}
+			})
 		}
 		d.mu.Unlock()
-		if shouldConnect {
-			go d.tryAutoConnect(path)
-		}
 	}
 }
 
@@ -1396,6 +1508,10 @@ func (d *StandaloneDaemon) startVoiceSession(trigger string) {
 	d.voiceHoldTimer = time.AfterFunc(time.Duration(d.opts.HoldThresholdMs)*time.Millisecond, func() {
 		d.onVoiceHoldThreshold(gen)
 	})
+	if d.idleProfileTimer != nil {
+		d.idleProfileTimer.Stop()
+		d.idleProfileTimer = nil
+	}
 	alreadyVoiceProfile := d.lecupVoiceApplied
 	d.mu.Unlock()
 
@@ -1664,6 +1780,7 @@ func (d *StandaloneDaemon) finishVoice(gen uint64, waitRelease bool) {
 
 	d.writeTX([]byte{0x0D, sid})
 	d.releaseVoiceBLELock()
+	d.scheduleIdleProfileRelax(15 * time.Second)
 
 	ch, tgt := d.voiceRoutingTargets()
 	if len(samples) > 0 && durationMs >= 180 {
@@ -1703,6 +1820,7 @@ func (d *StandaloneDaemon) cancelVoice(reason string) {
 
 	d.writeTX([]byte{0x0D, sid})
 	d.releaseVoiceBLELock()
+	d.scheduleIdleProfileRelax(15 * time.Second)
 	ch, tgt := d.voiceRoutingTargets()
 	d.voiceIPC.NotifyPhaseAsync("idle", ch, tgt)
 	d.flushState()
@@ -1994,6 +2112,14 @@ func (d *StandaloneDaemon) Stop() {
 		if d.adapterRestoreTimer != nil {
 			d.adapterRestoreTimer.Stop()
 			d.adapterRestoreTimer = nil
+		}
+		if d.autoConnectTimer != nil {
+			d.autoConnectTimer.Stop()
+			d.autoConnectTimer = nil
+		}
+		if d.idleProfileTimer != nil {
+			d.idleProfileTimer.Stop()
+			d.idleProfileTimer = nil
 		}
 		voiceActive := d.voiceState != "idle"
 		sid := d.voiceStreamID

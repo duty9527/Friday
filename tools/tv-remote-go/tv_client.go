@@ -71,9 +71,9 @@ func (q *NavKeyQueue) Enqueue(key, action string, longPress bool) bool {
 	return true
 }
 
-func (q *NavKeyQueue) PopBatch() (key string, count int, longPress bool, ok bool) {
+func (q *NavKeyQueue) PopBatch() (key string, action string, count int, longPress bool, ok bool) {
 	if len(q.items) == 0 {
-		return "", 0, false, false
+		return "", "", 0, false, false
 	}
 	first := q.items[0]
 	q.items = q.items[1:]
@@ -84,7 +84,7 @@ func (q *NavKeyQueue) PopBatch() (key string, count int, longPress bool, ok bool
 			count++
 		}
 	}
-	return first.Key, count, first.LongPress, true
+	return first.Key, first.Action, count, first.LongPress, true
 }
 
 type TVFastClient struct {
@@ -315,7 +315,7 @@ func (c *TVFastClient) workerLoop() {
 			c.mu.Unlock()
 			return
 		}
-		key, count, longPress, ok := c.navQueue.PopBatch()
+		key, action, count, longPress, ok := c.navQueue.PopBatch()
 		c.mu.Unlock()
 		if !ok {
 			continue
@@ -325,7 +325,7 @@ func (c *TVFastClient) workerLoop() {
 		if isVolumeKey(key) {
 			intervalMs = 45
 		}
-		durationMs := 25
+		durationMs := 45
 		if longPress {
 			durationMs = 800
 		}
@@ -349,7 +349,7 @@ func (c *TVFastClient) workerLoop() {
 		rtt := time.Since(t0).Milliseconds()
 
 		if err != nil {
-			log.Printf("key=%s x%d failed (%dms): %v", key, count, rtt, err)
+			log.Printf("key=%s action=%s x%d failed (%dms): %v", key, action, count, rtt, err)
 			c.mu.Lock()
 			if c.navQueue.Len() > 2 {
 				c.navQueue.Clear()
@@ -364,6 +364,8 @@ func (c *TVFastClient) workerLoop() {
 		suffix := ""
 		if longPress {
 			suffix += " (long)"
+		} else if action == "repeat" {
+			suffix += " (repeat)"
 		}
 		if count > 1 {
 			suffix += fmt.Sprintf(" x%d", count)
@@ -398,7 +400,7 @@ func (c *TVFastClient) runToggleMute() {
 		"action":       "key",
 		"key":          "mute",
 		"count":        1,
-		"durationMs":   25,
+		"durationMs":   45,
 		"waitChangeMs": 0,
 		"fast":         true,
 	})

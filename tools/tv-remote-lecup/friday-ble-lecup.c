@@ -17,7 +17,7 @@
  *   sudo setcap cap_net_raw,cap_net_admin=ep /usr/local/bin/friday-ble-lecup
  *
  * Usage:
- *   friday-ble-lecup <voice|idle> <AA:BB:CC:DD:EE:FF> [hci_dev_id]
+ *   friday-ble-lecup <voice|nav|idle> <AA:BB:CC:DD:EE:FF> [hci_dev_id]
  */
 
 #include <bluetooth/bluetooth.h>
@@ -57,7 +57,7 @@ static void put_le16(uint8_t *dst, uint16_t v) {
 
 int main(int argc, char **argv) {
     if (argc < 3 || argc > 4) {
-        fprintf(stderr, "Usage: %s <voice|idle> <AA:BB:CC:DD:EE:FF> [hci_dev_id]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <voice|nav|idle> <AA:BB:CC:DD:EE:FF> [hci_dev_id]\n", argv[0]);
         return 2;
     }
 
@@ -72,14 +72,20 @@ int main(int argc, char **argv) {
         max_interval = 6;
         latency = 0;
         timeout = 800;
+    } else if (strcmp(argv[1], "nav") == 0) {
+        /* 15.0ms (12 * 1.25ms), latency=4, supervision timeout=10000ms */
+        min_interval = 12;
+        max_interval = 12;
+        latency = 4;
+        timeout = 1000;
     } else if (strcmp(argv[1], "idle") == 0) {
-        /* 20.0ms (16 * 1.25ms), latency=10, supervision timeout=10000ms */
+        /* 20.0ms (16 * 1.25ms), latency=10, supervision timeout=10000ms (G9N9N native PPCP) */
         min_interval = 16;
         max_interval = 16;
         latency = 10;
         timeout = 1000;
     } else {
-        fprintf(stderr, "Invalid mode: %s (expected 'voice' or 'idle')\n", argv[1]);
+        fprintf(stderr, "Invalid mode: %s (expected 'voice', 'nav', or 'idle')\n", argv[1]);
         return 2;
     }
 

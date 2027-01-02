@@ -212,13 +212,14 @@ func readTrimmed(path string) string {
 }
 
 type KeyCallbacks struct {
-	OnKey          func(key, action string)
-	OnVoiceDown    func()
-	OnVoiceUp      func()
-	IsVoiceActive  func() bool
-	OnVoiceCancel  func(reason string)
-	IsPhysHeld     func(key string) (held bool, known bool)
-	OnRunawayAbort func(key string, ticks int)
+	OnKey              func(key, action string)
+	OnVoiceDown        func()
+	OnVoiceUp          func()
+	IsVoiceActive      func() bool
+	OnVoiceCancel      func(reason string)
+	IsPhysHeld         func(key string) (held bool, known bool)
+	OnRunawayAbort     func(key string, ticks int)
+	OnRecoveredRelease func(key string, held time.Duration)
 }
 
 type KeyStateMachine struct {
@@ -270,6 +271,12 @@ func (k *KeyStateMachine) IsPressed(key string) bool {
 	defer k.mu.Unlock()
 	_, ok := k.pressedKeys[key]
 	return ok
+}
+
+func (k *KeyStateMachine) HasPressedKeys() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.pressedKeys) > 0
 }
 
 func (k *KeyStateMachine) ClearPressed(key string) {
@@ -406,7 +413,11 @@ func (k *KeyStateMachine) ProcessGATTHIDReport(data []byte) {
 		}
 	}
 
-	var syntheticUps []string
+	type recoveredKey struct {
+		key  string
+		held time.Duration
+	}
+	var syntheticUps []recoveredKey
 	var downs []string
 	var ups []string
 
@@ -438,15 +449,18 @@ func (k *KeyStateMachine) ProcessGATTHIDReport(data []byte) {
 			heldFor := now.Sub(pressedAt)
 			if (key == "voice" && heldFor >= 450*time.Millisecond) ||
 				(key != "voice" && heldFor >= 140*time.Millisecond) {
-				syntheticUps = append(syntheticUps, key)
+				syntheticUps = append(syntheticUps, recoveredKey{key: key, held: heldFor})
 			}
 		}
 	}
 	k.mu.Unlock()
 
-	sort.Strings(syntheticUps)
-	for _, key := range syntheticUps {
-		k.HandleKeyUp(key)
+	sort.Slice(syntheticUps, func(i, j int) bool { return syntheticUps[i].key < syntheticUps[j].key })
+	for _, rec := range syntheticUps {
+		if k.cb.OnRecoveredRelease != nil {
+			k.cb.OnRecoveredRelease(rec.key, rec.held)
+		}
+		k.HandleKeyUp(rec.key)
 	}
 
 	k.mu.Lock()

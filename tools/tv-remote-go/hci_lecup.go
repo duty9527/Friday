@@ -54,8 +54,10 @@ func ApplyBLEConnUpdateNative(mode, mac string, devID int) error {
 	switch mode {
 	case "voice":
 		minInt, maxInt, latency, timeout = 6, 6, 0, 800 // 7.5ms, latency=0, 8000ms timeout
+	case "nav":
+		minInt, maxInt, latency, timeout = 12, 12, 4, 1000 // 15ms, latency=4, 10000ms timeout
 	case "idle":
-		minInt, maxInt, latency, timeout = 16, 16, 10, 1000 // 20ms, latency=10, 10000ms timeout
+		minInt, maxInt, latency, timeout = 16, 16, 10, 1000 // 20ms, latency=10, 10000ms timeout (G9N9N native PPCP)
 	default:
 		return fmt.Errorf("invalid BLE profile mode %q", mode)
 	}
@@ -161,13 +163,24 @@ func ApplyBLEConnUpdate(mode, mac string, devID int, fallbackBin string) (via st
 	nativeErr := err
 	if fallbackBin != "" {
 		if info, statErr := os.Stat(fallbackBin); statErr == nil && !info.IsDir() {
-			ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, fallbackBin, mode, mac, strconv.Itoa(devID))
-			if out, runErr := cmd.CombinedOutput(); runErr == nil {
+			runHelper := func(m string) (string, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, fallbackBin, m, mac, strconv.Itoa(devID))
+				out, runErr := cmd.CombinedOutput()
+				return strings.TrimSpace(string(out)), runErr
+			}
+			if out, runErr := runHelper(mode); runErr == nil {
 				return "helper-bin", nil
+			} else if mode == "nav" && strings.Contains(out, "Invalid mode") {
+				// Graceful compatibility with pre-installed friday-ble-lecup binaries that only accept voice|idle
+				if out2, runErr2 := runHelper("idle"); runErr2 == nil {
+					return "helper-bin(idle)", nil
+				} else {
+					return "", fmt.Errorf("native(%v); helper(%v: %s)", nativeErr, runErr2, out2)
+				}
 			} else {
-				return "", fmt.Errorf("native(%v); helper(%v: %s)", nativeErr, runErr, strings.TrimSpace(string(out)))
+				return "", fmt.Errorf("native(%v); helper(%v: %s)", nativeErr, runErr, out)
 			}
 		}
 	}
